@@ -1395,8 +1395,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                     }
                 }
             }
-            all_resident_ = all_ok;
-            if (all_ok) strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
+            // QuantLab v6: the device planners write untagged blob pointers, and a per-expert K layer's groups need
+            // their tag (tq_mix.hpp) - such a pack plans on the host
+            all_resident_ = all_ok && !strata::kernels::cpu::expert_layout().any_mixed();
+            if (all_resident_) strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
             else strata::dispatch::note("init: all-resident graph declined: some expert is not resident (doorbell graph with CPU / PCIe experts)");
         } else
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
@@ -1418,12 +1420,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
         if (v == nullptr) v = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         // (not with set_always_publish: the device table may lag the host's while windows are in flight)
-        device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && std::atoi(v) != 0);
+        device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && std::atoi(v) != 0) &&
+                       !strata::kernels::cpu::expert_layout().any_mixed();   // (QuantLab v6: as all_resident_)
 #if defined(STRATA_GPU_METAL)
         device_hits_ = false;
 #else
         device_hits_ = !all_resident_ && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
-                       device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS"));
+                       device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS")) &&
+                       !strata::kernels::cpu::expert_layout().any_mixed();   // (QuantLab v6: the device writes untagged pointers)
 #endif
         if (device_hits_) device_plan_ = false;
     }
@@ -2817,6 +2821,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
+                // QuantLab v6: a per-expert K layer - each group's pointer carries its K (the host plan tags it)
+                if (lay.layer_mixed(l)) L.gu_type = L.d_type = strata::kernels::kTqMixedType;
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
             } else {
