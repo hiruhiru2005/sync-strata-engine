@@ -21,6 +21,8 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/core/native_dense.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -574,6 +576,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
         sample_ = b.take<float>(T * N);
+        trot_ = strata::core::ql_dense_tq_active() ? b.take<float>(T * N) : nullptr;   // QuantLab
         {
             const strata::kernels::GrShapes gsh{g.n_embd, g.hc, g.hc_lr};
             uint8_t* gr_mem = b.take<uint8_t>(strata::kernels::gr_workspace_bytes(gsh));
