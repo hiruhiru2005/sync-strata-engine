@@ -318,6 +318,8 @@ macro(strata_cpu_native_experts)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/tq_cpu.cpp)
   endif()
   target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
+  # QuantLab (11/4): the trellis codebook the engine decodes with (built-in, or a pack's tq_lut_f16.bin)
+  target_sources(strata_kernels_cpu PRIVATE src/kernels/tq_lut.cpp)
   if(MSVC)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
                                 PROPERTIES COMPILE_OPTIONS "/arch:AVX512")

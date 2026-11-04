@@ -128,10 +128,18 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         // (the rebase onto upstream 0.2.23, 11/28: the decode window and the drafter do not rotate the head's input here - upstream
         // rewrote those spots (q8_head) and no shipped pack names output.weight in STRATA_QL_DENSE_TQ - so a trellis head is refused)
         if (tq) { err = "native head: a trellis output head (STRATA_QL_DENSE_TQ names output.weight) is not wired in this build"; return false; }
-        const int up_type = tq ? tq_type : (int) tensor->type;
+        // QuantLab (11/4): or dense_nq names it in another ordinary type (no rotation)
+        int nq_type = -1;
+        std::vector<uint8_t> nq_host;
+        const bool nq = !tq && ql_dense_nq_read("output.weight", n_in, n_out, nq_type, nq_host, err);
+        if (!err.empty()) return false;
+        const int up_type = tq ? tq_type : nq ? nq_type : (int) tensor->type;
+        // (the rebase onto upstream 0.2.23: upstream's paths below - the two-card split, the host head, the upload - read the
+        // head's bytes through this one pointer and its type through up_type, so dense_nq's replacement reaches all of them)
+        const void* const head_src = nq ? (const void*) nq_host.data() : gguf.tensor_data(*tensor);
         const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes(up_type, (int) n_in, (int) n_out);
         const uint64_t payload = gguf.file_size() - gguf.data_start();
-        if (!tq && (tensor->offset > payload || bytes > payload - tensor->offset)) {
+        if (!tq && !nq && (tensor->offset > payload || bytes > payload - tensor->offset)) {
             err = "native head: truncated output.weight payload";
             return false;
         }
@@ -145,7 +153,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         const char* sp = std::getenv("STRATA_PEER_HEAD_SPLIT");
         const char* np = std::getenv("STRATA_PEER_NO_P2P");
         if (sp != nullptr && std::atoi(sp) != 0 && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
-            !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && std::getenv("STRATA_Q8_SM60") != nullptr) &&
+            !strata::kernels::native_q6_k_packed_enabled() && !(up_type == 8 && std::getenv("STRATA_Q8_SM60") != nullptr) &&
             n_out >= 2 && !(np != nullptr && std::atoi(np) != 0)) {
             int p01 = 0, p10 = 0;
             cudaDeviceCanAccessPeer(&p01, dev0, peer_device);
@@ -196,8 +204,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                         if (ok1) ok1 = cudaMemset(peer_arg_scratch_, 0, strata::kernels::argmax_rows_scratch_bytes(max_st)) == cudaSuccess;
                     }
                     if (ok0 && ok1) {
-                        const auto* raw = static_cast<const uint8_t*>(gguf.tensor_data(*tensor));
-                        strata::platform::advise_willneed(raw, bytes);
+                        const auto* raw = static_cast<const uint8_t*>(head_src);
+                        if (!nq) strata::platform::advise_willneed(raw, bytes);
                         ok0 = cudaMemcpy(weights_, raw, bytes0, cudaMemcpyHostToDevice) == cudaSuccess;
                         if (ok0) {
                             ScopedDev on1(peer_device);
@@ -211,11 +219,11 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                         bytes_ = bytes;
                         n_in_ = (int) n_in;
                         n_out_ = (int) n_out;
-                        type_ = (int) tensor->type;
+                        type_ = up_type;
                         std::fprintf(stderr,
                                      "strata generate: STRATA_PEER_HEAD_SPLIT=1: split output head (%s) across GPU %d (%d rows, %.1f MiB) "
                                      "and peer GPU %d (%d rows, %.1f MiB) over P2P\n",
-                                     strata::ggml_type_name(tensor->type), dev0, rows0, (double) bytes0 / 1048576.0,
+                                     strata::ggml_type_name(up_type), dev0, rows0, (double) bytes0 / 1048576.0,
                                      peer_device, rows1, (double) bytes1 / 1048576.0);
                         return true;
                     }
@@ -240,7 +248,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             void* hp = nullptr;
             void* dp = nullptr;
             if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
-                std::memcpy(hp, gguf.tensor_data(*tensor), bytes);
+                std::memcpy(hp, head_src, bytes);
                 host = hp;
                 weights = dp;
                 status = cudaSuccess;
@@ -253,9 +261,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
-        strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
+        if (!nq) strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
         if (status == cudaSuccess && host == nullptr)
-            status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
+            status = cudaMemcpy(weights, head_src, bytes, cudaMemcpyHostToDevice);
         if (status != cudaSuccess) {
             if (host) cudaFreeHost(host);
             weights = host ? nullptr : weights;
@@ -275,6 +283,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (tq)
             std::fprintf(stderr, "strata: QuantLab: STRATA_QL_DENSE_TQ: the output head as trellis type %d (%.1f MiB)\n",
                          type_, bytes / 1048576.0);
+        if (nq)
+            std::fprintf(stderr, "strata: QuantLab: dense_nq: the output head as type %d (%.1f MiB)\n", type_, bytes / 1048576.0);
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
