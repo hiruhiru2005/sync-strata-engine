@@ -763,6 +763,9 @@ private:
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
     void raise_flag_b_ordered(uint32_t want);
+    /// QuantLab (11/9): flag B's raise - with STRATA_QL_DMA_GPUFLAG=1 and --pcie-mode dma a kernel on the copy stream
+    /// (after the layer's copies, or alone for a layer with none: every raise in order there), else upstream's ordered raise
+    void raise_flagB(uint32_t want);
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)
