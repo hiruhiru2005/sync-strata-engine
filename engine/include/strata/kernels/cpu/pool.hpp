@@ -391,6 +391,8 @@ private:
     int mode_ = 0;
     void (*range_fn_)(void*, int) = nullptr;
     void* range_ctx_ = nullptr;
+    // QuantLab (11/13) STRATA_QL_UNPACK_ONCE: this batch's activation generation (process-wide, never reused; tq_cpu.hpp)
+    uint64_t act_gen_ = 0;
     int parts_a_ = 1, parts_b_ = 1;
     struct SplitBuf {
         alignas(64) float ff[FF];
