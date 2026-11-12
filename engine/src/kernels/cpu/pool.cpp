@@ -1399,6 +1399,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             w.busy.fetch_add(now_ns() - dg_t0, std::memory_order_relaxed);
             w.tasks.fetch_add(1, std::memory_order_relaxed);
         }
+        if (ql_busy_on && mode_ >= 5)
+            (mode_ == 5 ? ql_busy_gu_ns : ql_busy_down_ns).fetch_add((long long) (now_ns() - ql_t0), std::memory_order_relaxed);
         if (sliced) {
             NodeSync& ns = nsync_[(size_t) s];
             const uint32_t t = (uint32_t) ns.tasks;
