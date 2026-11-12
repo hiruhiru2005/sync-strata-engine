@@ -1367,8 +1367,14 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             // Task j of T over R rows of `h` per expert from matrix row `row0`: the whole phase (R = mrows_, h = per,
             // row0 = 0) or, under the NUMA split, this thread's slice (slice-local row g -> expert g / h, matrix row
             // row0 + g % h)
-            const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
+            // QuantLab (11/13) mode 7 (STRATA_QL_POOL_ONEPHASE): both phases in one batch, `m` the task's own phase
+            int m = mode_;
             int64_t R = mrows_, T = mtasks_, j = i;
+            if (mode_ == 7) {
+                if ((int) i < t5_) { m = 5; R = mrows5_; T = t5_; }
+                else { m = 6; R = mrows6_; T = t6_; j = (int64_t) i - t5_; }
+            }
+            const int per = m == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
             int h = per, row0 = 0;
             if (sliced) {
                 const NodeSync& ns = nsync_[(size_t) s];
@@ -1408,7 +1414,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             w.tasks.fetch_add(1, std::memory_order_relaxed);
         }
         if (ql_busy_on && mode_ >= 5)
-            (mode_ == 5 ? ql_busy_gu_ns : ql_busy_down_ns).fetch_add((long long) (now_ns() - ql_t0), std::memory_order_relaxed);
+            (mode_ == 5 || (mode_ == 7 && (int) i < t5_) ? ql_busy_gu_ns : ql_busy_down_ns).fetch_add((long long) (now_ns() - ql_t0), std::memory_order_relaxed);
         if (sliced) {
             NodeSync& ns = nsync_[(size_t) s];
             const uint32_t t = (uint32_t) ns.tasks;
@@ -1570,6 +1576,11 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
+    // QuantLab (11/13) STRATA_QL_POOL_ONEPHASE=1: gate/up and down in one batch (mode 7) - no barrier and no serial
+    // quantization between them: each expert's intermediate is quantized by the task that completes its gate/up rows (the
+    // same native_quant_h call as the host's, STRATA_QL_FUSED_QUANT), and its down tasks start as soon as that is done.
+    // The same rows from the same inputs: the same bits.  Not under the NUMA split (its slices keep their phases).
+    static const bool one_phase = [] { const char* v = std::getenv("STRATA_QL_POOL_ONEPHASE"); return v != nullptr && std::atoi(v) != 0; }();
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
