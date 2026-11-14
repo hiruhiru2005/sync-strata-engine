@@ -87,6 +87,7 @@
 // STRATA_QL_PCIE_AUTO_LO and _HI (0.2 .. 1.0); the share is remembered across requests (a request's own pcie_frac wins).
 // Single GPU only.  STRATA_QL_PCIE_AUTO_VERBOSE=1 prints each move.
 namespace strata::core {   // QuantLab (11/15) E-B2 (expert_source.cpp)
+void ql_apply_priority();   // STRATA_QL_PRIO_CPU / _GPU
 bool ql_pcie_layer_on();
 double ql_pcie_layer_beta();
 void ql_pcie_layer_beta_add(double d);
@@ -17158,6 +17159,7 @@ int main(int argc, char** argv) {
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        strata::core::ql_apply_priority();   // QuantLab (11/15) STRATA_QL_PRIO_CPU / _GPU (nothing unless set)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
