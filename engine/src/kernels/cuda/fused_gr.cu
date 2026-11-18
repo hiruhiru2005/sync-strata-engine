@@ -10,6 +10,7 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/dp4a.hpp"   // QuantLab (11/18): STRATA_DP4A - __dp4a from sm_61, four vmad below it (sm_60 P100, upstream)
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "s26_tsum.cuh"
