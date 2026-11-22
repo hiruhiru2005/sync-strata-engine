@@ -814,9 +814,14 @@ int ql_prefetch_m();
 int ql_prefetch_mode();   ///< 0 A (STRATA_QL_PREFETCH_MODE unset), 1 B
 bool ql_prefetch_verify();
 int ql_prefetch_pick(int64_t layer, const int32_t* e0, int n_tok, int k, int m, int32_t* ex, const uint8_t** src,
-                     size_t* bytes);
+                     size_t* bytes, uint8_t* unpinned = nullptr);
 void ql_prefetch_set(int64_t layer, const int32_t* ex, const unsigned long long* ptr, int n);
 void ql_prefetch_late();
+/// QuantLab (11/23) STRATA_QL_PF_BOUNCE=1: ql_prefetch_pick also takes a miss outside the pinned prefix (in the RAM copy;
+/// unpinned[j] = 1), which the verifier copies through its page-locked ring; the plan sends a prefetched expert over PCIe
+/// even when unpinned.  ql_prefetch_bounced: n such copies, us of the host's memcpy (the stats line).
+bool ql_pf_bounce();
+void ql_prefetch_bounced(int n, double us);
 void ql_prefetch_verified(int ok, int bad);
 
 /// **THE HITS, LAUNCHED AFTER THE MISSES ARE STAGED AND BEFORE `post[l]`.**  Same shape as `PoolFn` and for the

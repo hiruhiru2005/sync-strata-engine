@@ -747,6 +747,8 @@ private:
     float* pf_inj_ = nullptr;   float* pf_logits_ = nullptr; float* pf_w_ = nullptr; int32_t* pf_ids_ = nullptr;
     uint8_t* pf_slots_ = nullptr;                                     ///< 2 x m slots of max_blob bytes (group 0, group 1)
     int32_t* h_pf_ids_ = nullptr; int32_t* m_pf_ids_ = nullptr;      ///< T * k
+    bool pf_pending_ = false;   ///< QuantLab (11/23) STRATA_QL_PF_HOSTFLAG: this step's prefetch copies were issued
+    uint8_t* h_pfb_ = nullptr;   ///< QuantLab (11/23) STRATA_QL_PF_BOUNCE: page-locked ring [2 banks][2 groups][m][max_blob]
     uint32_t* h_pf_flag_ = nullptr; uint32_t* m_pf_flag_ = nullptr;
     cudaStream_t pf_cs_ = nullptr;
     cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;

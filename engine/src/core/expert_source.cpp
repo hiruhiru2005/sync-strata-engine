@@ -7652,8 +7652,8 @@ thread_local int tl_pf_n = 0;
 thread_local int32_t tl_pf_ex[kQlPrefetchMax];
 thread_local unsigned long long tl_pf_ptr[kQlPrefetchMax];
 struct QlPfSum {
-    int64_t windows = 0, layers = 0, issued = 0, used = 0, late = 0, verify_ok = 0, verify_bad = 0;
-    double issued_bytes = 0, used_bytes = 0;
+    int64_t windows = 0, layers = 0, issued = 0, used = 0, late = 0, verify_ok = 0, verify_bad = 0, bounced = 0;
+    double issued_bytes = 0, used_bytes = 0, bounce_us = 0;
 };
 QlPfSum g_pf_req, g_pf_all;
 void ql_pf_add(int64_t QlPfSum::*f, int64_t v) { g_pf_req.*f += v; g_pf_all.*f += v; }
@@ -7662,19 +7662,30 @@ void ql_pf_print(const char* what, const QlPfSum& s) {
     std::fprintf(stderr,
                  "strata ql prefetch: %s %lld windows, %lld layer-steps: copied ahead %lld (%.2f/layer-step, %.1f MB), used %lld "
                  "(%.2f/layer-step, %.1f%%), wasted %lld; DMA saved %lld experts %.1f MB; E0 after the doorbell %lld layer-steps "
-                 "(%.1f%%)%s\n",
+                 "(%.1f%%); bounced %lld (host copies %.2f ms/window)%s\n",
                  what, (long long) s.windows, (long long) s.layers, (long long) s.issued, (double) s.issued / L,
                  s.issued_bytes / 1e6, (long long) s.used, (double) s.used / L,
                  s.issued > 0 ? 100.0 * (double) s.used / (double) s.issued : 0.0, (long long) (s.issued - s.used),
                  (long long) s.used, s.used_bytes / 1e6, (long long) s.late,
                  100.0 * (double) s.late / (double) std::max<int64_t>(1, s.layers + s.late),
+                 (long long) s.bounced, s.windows > 0 ? s.bounce_us / 1e3 / (double) s.windows : 0.0,
                  ql_prefetch_verify() ? (std::string("; verified ") + std::to_string(s.verify_ok) + " ok / " +
                                          std::to_string(s.verify_bad) + " BAD").c_str() : "");
 }
 }  // namespace
 
+bool ql_pf_bounce() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_BOUNCE"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+void ql_prefetch_bounced(int n, double us) {
+    ql_pf_add(&QlPfSum::bounced, n);
+    g_pf_req.bounce_us += us;
+    g_pf_all.bounce_us += us;
+}
+
 int ql_prefetch_pick(int64_t layer, const int32_t* e0, int n_tok, int k, int m, int32_t* ex, const uint8_t** src,
-                     size_t* bytes) {
+                     size_t* bytes, uint8_t* unpinned) {
     ExpertDispatch* dp = tl_pf_d;
     if (dp == nullptr || dp->src == nullptr || dp->host_res == nullptr || e0 == nullptr || n_tok < 1 || k < 1 ||
         n_tok * k > 128 || m < 1 || layer < 0)
@@ -7722,9 +7733,12 @@ int ql_prefetch_pick(int64_t layer, const int32_t* e0, int n_tok, int k, int m, 
     int got = 0;
     for (int j = 0; j < nmiss && got < m && got < kQlPrefetchMax; ++j) {
         const int32_t e = dist[miss[order[j]]];
-        if (!d.src->pinned(layer, e)) continue;
+        const bool pin = d.src->pinned(layer, e);
+        // QuantLab (11/23) STRATA_QL_PF_BOUNCE: an unpinned miss in the RAM copy too (the verifier bounces it)
+        if (!pin && !(unpinned != nullptr && ql_pf_bounce() && d.src->in_ram(layer, e))) continue;
         const uint8_t* b = d.src->blob(layer, e);
         if (b == nullptr) continue;
+        if (unpinned != nullptr) unpinned[got] = pin ? 0 : 1;
         ex[got] = e;
         src[got] = b;
         bytes[got] = (size_t) lay.expert_bytes(layer, e);
@@ -8343,6 +8357,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     }
                     if (to_pcie && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+                        // QuantLab (11/23) STRATA_QL_PF_BOUNCE: an unpinned expert already in a prefetch slot reads it
+                        if (src == nullptr && pf_here && ql_pf_bounce() && pf_find(e) >= 0) src = d.src->blob(d.layers, e);
                         if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;

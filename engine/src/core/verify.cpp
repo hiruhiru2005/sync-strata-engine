@@ -526,6 +526,14 @@ bool ql_dma_gpuflag() {
     return on;
 }
 
+// QuantLab (11/23) STRATA_QL_PF_HOSTFLAG=1: the prefetch (STRATA_QL_PREFETCH) with flag B raised by host functions
+// (STRATA_QL_DMA_GPUFLAG=0, the Windows launcher's form): a step with prefetch copies raises its flag B behind them on the
+// copy stream even when its plan has no DMA (fetch_dma's n == 0).  Off: the prefetch needs STRATA_QL_DMA_GPUFLAG=1.
+bool ql_pf_hostflag() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_HOSTFLAG"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+
 // QuantLab (11/9): STRATA_QL_PCIE_GROUP_ROWS=N - the PCIe groups' launch with N block rows (1..16) in place of
 // kPcieGroupRows (4).  The rows stride over the groups, so a layer with more than 4 PCIe experts ran them 4 at a time:
 // on the RTX 3080 (pcie-frac 0.85, ~4 PCIe experts a layer on average) the PCIe gate/up took 61.5 us a layer against
@@ -924,7 +932,7 @@ Verifier::~Verifier() {
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_pids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_qe_, h_qe_flag_, h_pf_ids_, h_pf_flag_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_qe_, h_qe_flag_, h_pf_ids_, h_pf_flag_, h_pfb_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -1170,6 +1178,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     if (h_pf_flag_ != nullptr) *(volatile uint32_t*) h_pf_flag_ = 0;
+    if (pf_m_ > 0 && strata::core::ql_pf_bounce() && h_pfb_ == nullptr) {   // QuantLab (11/23) STRATA_QL_PF_BOUNCE: the ring
+        const size_t sz = (size_t) 4 * (size_t) pf_m_ * strata::kernels::cpu::expert_layout().max_blob;
+        if (cudaHostAlloc((void**) &h_pfb_, sz, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            h_pfb_ = nullptr;
+            std::fprintf(stderr, "strata ql prefetch: the bounce ring (%.1f MiB) could not be page-locked: no bounce\n", (double) sz / 1048576.0);
+        } else {
+            std::fprintf(stderr, "strata ql prefetch: STRATA_QL_PF_BOUNCE: a %.1f MiB page-locked ring for E0's unpinned misses\n",
+                         (double) sz / 1048576.0);
+        }
+    }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
@@ -4291,7 +4310,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // QuantLab (11/13) STRATA_QL_PREFETCH=m: on only where flag B is raised in the copy stream's order (the DMA mode with
     // STRATA_QL_DMA_GPUFLAG=1, no DMA thread), so a prefetch copy issued before a layer's plan lands before its flag B
     const bool pf_live = pf_m_ > 0 && h_pf_flag_ != nullptr && pf_slots_ != nullptr && sink_.pcie_mode == 0 &&
-                         ql_dma_gpuflag() && !ql_dma_thread_on();
+                         (ql_dma_gpuflag() || ql_pf_hostflag()) && !ql_dma_thread_on();
     if (pf_m_ > 0 && !pf_live) {
         static bool said = false;
         if (!said) {
@@ -4343,18 +4362,33 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const int tb = gtb[grp], n = gte[grp] - gtb[grp];
             const uint8_t* srcs[kQlPrefetchMax];
             size_t bytes[kQlPrefetchMax];
-            pf_n = ql_prefetch_pick(l, h_pf_ids_ + (size_t) tb * ss.k, n, (int) ss.k, pf_m_, pf_ex, srcs, bytes);
+            uint8_t unp[kQlPrefetchMax] = {};
+            pf_n = ql_prefetch_pick(l, h_pf_ids_ + (size_t) tb * ss.k, n, (int) ss.k, pf_m_, pf_ex, srcs, bytes,
+                                    h_pfb_ != nullptr ? unp : nullptr);
             const size_t mb = strata::kernels::cpu::expert_layout().max_blob;
+            int nb = 0;
+            const auto tb0 = std::chrono::steady_clock::now();
             for (int i = 0; i < pf_n; ++i) {
                 uint8_t* dst = pf_slots_ + ((size_t) grp * (size_t) pf_m_ + (size_t) i) * mb;
                 pf_ptr[i] = (unsigned long long) dst;
-                if (cudaMemcpyAsync(dst, srcs[i], bytes[i], cudaMemcpyHostToDevice, copy_) != cudaSuccess) {
+                const void* from = srcs[i];
+                if (unp[i] && h_pfb_ != nullptr) {   // QuantLab (11/23) STRATA_QL_PF_BOUNCE: through the ring (bank by layer parity:
+                    // the slot's last DMA, two layer steps back, ended before that step's flag B and so before this E0)
+                    uint8_t* r = h_pfb_ + ((size_t) ((l & 1) * 2 + grp) * (size_t) pf_m_ + (size_t) i) * mb;
+                    std::memcpy(r, srcs[i], bytes[i]);
+                    from = r;
+                    ++nb;
+                }
+                if (cudaMemcpyAsync(dst, from, bytes[i], cudaMemcpyHostToDevice, copy_) != cudaSuccess) {
                     std::fprintf(stderr, "strata ql prefetch: a copy could not be issued: %s\n", cudaGetErrorString(cudaGetLastError()));
                     std::fflush(stderr);
                     release_gpu_waits(5000);
                     std::abort();
                 }
             }
+            if (pf_n > 0) pf_pending_ = true;   // QuantLab (11/23) STRATA_QL_PF_HOSTFLAG: fetch_dma raises flag B behind them
+            if (nb > 0)
+                strata::core::ql_prefetch_bounced(nb, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tb0).count());
             if (pf_n > 0) copy_used_ = true;   // the window's end syncs the copy stream
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
             // QuantLab (11/23): WDDM keeps a stream's work in the driver until something pushes it; the layer's flag B is
@@ -4812,12 +4846,18 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
             g_ql_flagb_calls.fetch_add(1, std::memory_order_relaxed);
             if (v->sink_.counts[2] == 0 && !v->device_plan_ && v->m_bal_ == nullptr && !v->ar_on()) {
                 g_ql_flagb_skips.fetch_add(1, std::memory_order_relaxed);
+                v->pf_pending_ = false;
                 return;
             }
         }
+        // (QuantLab 11/23 STRATA_QL_PF_HOSTFLAG: flag B behind the prefetch copies of this group.  Upstream's ordered raise
+        // (#5096, raise_flag_b_ordered) is that host function on the copy stream whenever copies are queued (copy_used_, which
+        // pf_issue sets), so the switch needs no branch of its own here.)
+        v->pf_pending_ = false;
         v->raise_flagB(want);   // an empty plan stays behind the copies already queued (upstream's ordered raise, or the GPU's)
         return;
     }
+    v->pf_pending_ = false;   // (the copies below are behind the prefetch ones on the same stream)
     if (ql_flagb_skip0_on()) g_ql_flagb_calls.fetch_add(1, std::memory_order_relaxed);
     v->copy_used_ = true;
     uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
