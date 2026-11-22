@@ -1571,11 +1571,29 @@ __global__ void wait_flag_ge_stamped_kernel(const volatile uint32_t* flag, uint3
     if (t_out != nullptr) *t_out = strata_now_ns();
     ql_lag_note(flag, t0);
 }
+// QuantLab (11/23): E0's ids into mapped host memory, then its flag - one kernel, no copy-engine node in the window's graph
+// (on Windows the 0.1.4 E0 branch with a DtoH memcpy node stopped the window at layer 1 or 2, #267, with or without the
+// prefetch copies).  Each thread fences its own writes before the barrier; thread 0 raises the flag after it.
+__global__ void ids_to_mapped_flag_kernel(int32_t* dst, const int32_t* src, int n, uint32_t* flag, uint32_t value) {
+    volatile int32_t* d = dst;
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) d[i] = src[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile uint32_t*) flag = value;
+        __threadfence_system();
+    }
+}
 }  // namespace
 
 void set_flag_on_stream(uint32_t* flag, uint32_t value, void* stream) {
     set_flag_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
     check("set_flag_on_stream");
+}
+
+void ids_to_mapped_flag(int32_t* dst, const int32_t* src, int n, uint32_t* flag, uint32_t value, void* stream) {
+    ids_to_mapped_flag_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, src, n, flag, value);
+    check("ids_to_mapped_flag");
 }
 
 void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream) {

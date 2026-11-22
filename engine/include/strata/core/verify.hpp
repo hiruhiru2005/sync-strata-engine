@@ -551,8 +551,8 @@ private:
     std::vector<cudaGraphNode_t> prio_forks_;
     std::vector<std::pair<cudaGraphNode_t, int>> prio_tails_;
 #endif
-    void note_prio_fork(cudaStream_t from);
-    void note_prio_tail(cudaStream_t on, int prio);
+    void note_prio_fork(cudaStream_t from, bool force = false);
+    void note_prio_tail(cudaStream_t on, int prio, bool force = false);
     void apply_node_priorities(cudaGraph_t graph, int T);
     void collect_profile();   ///< STRATA_VERIFY_PROFILE: add the last window's stamps to prof_sum_
     void accumulate_profile(const unsigned long long* stamps);

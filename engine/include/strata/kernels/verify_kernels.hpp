@@ -104,6 +104,9 @@ struct L2PrefetchSet {
     }
 };
 void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream);
+/// QuantLab (11/23): dst[0, n) = src[0, n) into mapped host memory (dst = its device alias), then *flag = value, one
+/// kernel on `stream` (E0's ids and its landed flag without a memcpy node)
+void ids_to_mapped_flag(int32_t* dst, const int32_t* src, int n, uint32_t* flag, uint32_t value, void* stream);
 /// wait_flag_ge and copy_i32_from_mapped in ONE launch (143-amdk): thread 0 spins on *flag >= value, the block then
 /// copies dst[0, n) = src[0, n) (mapped host memory, volatile reads).  One kernel node fewer per layer: a dependent
 /// kernel costs ~2.4 us on a gfx1201 graph whatever it does.  n <= 128 * k for any k (a strided loop).

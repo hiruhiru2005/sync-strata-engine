@@ -258,6 +258,23 @@ inline bool g_qfuse_hc() {
     return on;
 #endif
 }
+// QuantLab (11/23) STRATA_QL_PF_PRIO=1: the E0 prefetch stream at the device's highest priority; its nodes are noted at the
+// capture and the window graph is instantiated with the node priorities (as STRATA_GRAPH_PRIO's), so E0's blocks are
+// dispatched ahead of the mixer's queued ones and E0 ends long before its join.  Unset / 0: as before.
+[[maybe_unused]] inline bool ql_pf_prio() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+#endif
+}
+// QuantLab (11/23) STRATA_QL_PF_SRC=e1: E0's router on the attention-side read's mixed (already made for the mixer) instead
+// of its own FFN-side read of R - one GEMV and the top-10 (11/14's hit rate 65% against E0's 83%).  Unset: E0 as before.
+inline bool ql_pf_e1() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_SRC"); return v != nullptr && (v[0] == 'e' || v[0] == 'E') && v[1] == '1'; }();
+    return on;
+}
 // STRATA_GRAPH_PRIO: the capture and graph queries by CUDA version (13 renamed the edge-data forms: the same split as
 // verify_kernels.cu's and the PDL edge check above).  Nothing is returned for the edge data.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -1471,8 +1488,23 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: event create failed";
         return false;
     }
+    auto make_pf_stream = [&]() -> cudaError_t {   // QuantLab (11/23) STRATA_QL_PF_PRIO: E0's stream at the highest priority
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (ql_pf_prio()) {
+            int lo = 0, hi = 0;
+            if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess &&
+                cudaStreamCreateWithPriority(&pf_cs_, cudaStreamNonBlocking, hi) == cudaSuccess) {
+                std::fprintf(stderr, "strata ql prefetch: E0's stream at priority %d (the device's highest; its lowest %d)%s\n", hi, lo,
+                             ql_pf_e1() ? ", E0 = the router on the attention-side mixed (STRATA_QL_PF_SRC=e1)" : "");
+                return cudaSuccess;
+            }
+            (void) cudaGetLastError();
+        }
+#endif
+        return cudaStreamCreateWithFlags(&pf_cs_, cudaStreamNonBlocking);
+    };
     if (pf_m_ > 0 && pf_cs_ == nullptr &&   // QuantLab (11/13) STRATA_QL_PREFETCH: E0's side stream
-        (cudaStreamCreateWithFlags(&pf_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+        (make_pf_stream() != cudaSuccess ||
          cudaEventCreateWithFlags(&pf_fork_, cudaEventDisableTiming) != cudaSuccess ||
          cudaEventCreateWithFlags(&pf_join_, cudaEventDisableTiming) != cudaSuccess)) {
         err = "verify: the prefetch stream could not be created";
@@ -1952,6 +1984,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             native_router_enabled()) {
             const WeightRef* wr = v.get("ffn_gate_inp.weight");
             if (wr != nullptr) {
+                if (ql_pf_prio()) note_prio_fork(cs, true);   // QuantLab (11/23) STRATA_QL_PF_PRIO: where E0 leaves cs
                 if (!branch(pf_fork_, cs, pf_cs_, "fork (prefetch)")) return false;
                 pf_forked = true;
                 FusedGrArgs fa[kFusedGrMaxT];
@@ -1968,15 +2001,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     a.inject_out = pf_inj_ + (t - tb) * HC; a.mixed = pf_mixed_ + (t - tb) * N;
                 }
                 try {
-                    fused_gr_read_multi(fa, n, pf_xn_, pf_cs_);
-                    bf16_gemv_fp32_mmvf_multi(pf_mixed_, N, (const uint16_t*) wr->data, pf_logits_, NE, N, NE, n, pf_cs_);
+                    const float* pf_in = pf_mixed_;
+                    if (ql_pf_e1()) pf_in = mixed_ + (size_t) tb * N;   // QuantLab (11/23) STRATA_QL_PF_SRC=e1: read before the join
+                    else fused_gr_read_multi(fa, n, pf_xn_, pf_cs_);
+                    bf16_gemv_fp32_mmvf_multi(pf_in, N, (const uint16_t*) wr->data, pf_logits_, NE, N, NE, n, pf_cs_);
                     native_router_top10_multi(pf_logits_, pf_ids_ + tb * K, pf_w_ + tb * K, n, pf_cs_);
-                    if (cudaMemcpyAsync(h_pf_ids_ + (size_t) tb * K, pf_ids_ + tb * K, (size_t) n * K * sizeof(int32_t),
-                                        cudaMemcpyDeviceToHost, pf_cs_) != cudaSuccess) {
-                        err = "verify ql prefetch: the ids' copy failed";
-                        return false;
+                    // QuantLab (11/23): the ids by a kernel into the mapped buffer and the flag after them (no memcpy node:
+                    // the 0.1.4 form stopped Windows windows, #267); STRATA_QL_PF_MEMCPY=1 keeps that form
+                    static const bool pf_memcpy = [] { const char* e = std::getenv("STRATA_QL_PF_MEMCPY"); return e != nullptr && e[0] == '1'; }();
+                    if (!pf_memcpy) {
+                        strata::kernels::ids_to_mapped_flag((int32_t*) m_pf_ids_ + (size_t) tb * K, pf_ids_ + tb * K, (int) (n * K),
+                                                            m_pf_flag_, (uint32_t) ((l - lb_) * G + grp + 1), pf_cs_);
+                    } else {
+                        if (cudaMemcpyAsync(h_pf_ids_ + (size_t) tb * K, pf_ids_ + tb * K, (size_t) n * K * sizeof(int32_t),
+                                            cudaMemcpyDeviceToHost, pf_cs_) != cudaSuccess) {
+                            err = "verify ql prefetch: the ids' copy failed";
+                            return false;
+                        }
+                        strata::kernels::set_flag_on_stream(m_pf_flag_, (uint32_t) ((l - lb_) * G + grp + 1), pf_cs_);
                     }
-                    strata::kernels::set_flag_on_stream(m_pf_flag_, (uint32_t) ((l - lb_) * G + grp + 1), pf_cs_);
+                    if (ql_pf_prio()) note_prio_tail(pf_cs_, 1, true);   // QuantLab (11/23) STRATA_QL_PF_PRIO: E0's nodes high
                 } catch (const std::exception& e) { err = "verify ql prefetch: " + std::string(e.what()); return false; }
             }
         }
@@ -3653,7 +3697,7 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     unsigned long long iflags = 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (graph_prio_on()) {   // STRATA_GRAPH_PRIO: the nodes run at their own (captured or repaired) priorities
+    if (graph_prio_on() || ql_pf_prio()) {   // STRATA_GRAPH_PRIO (or QL_PF_PRIO): the nodes at their own (captured or repaired) priorities
         apply_node_priorities(graph, T);
         iflags = cudaGraphInstantiateFlagUseNodePriority;
     }
@@ -4312,6 +4356,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             }
             if (pf_n > 0) copy_used_ = true;   // the window's end syncs the copy stream
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            // QuantLab (11/23): WDDM keeps a stream's work in the driver until something pushes it; the layer's flag B is
+            // raised behind these copies on the copy stream, so they are pushed now (#267: the 0.1.4 prefetch stopped at
+            // layer 1 on Windows, the copies never sent while the window's graph waited for that flag)
+            if (pf_n > 0) (void) cudaStreamQuery(copy_);
+#endif
             if (pf_n > 0 && ql_prefetch_verify()) {   // test mode: the slots hold the experts' own bytes
                 cudaStreamSynchronize(copy_);
                 int ok = 0, bad = 0;
@@ -5604,9 +5654,9 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
 // STRATA_GRAPH_PRIO: the capture-time notes.  A fork note keeps cs's current tail (the node the branch's first kernel
 // will depend on); a tail note keeps a priority stream's current tail and the priority its nodes should run at
 // (1 = the device's highest, -1 = its lowest).  No-ops with the switch off, outside a capture, and on HIP / Metal.
-void Verifier::note_prio_fork(cudaStream_t from) {
+void Verifier::note_prio_fork(cudaStream_t from, bool force) {   // (force: STRATA_QL_PF_PRIO's E0 without STRATA_GRAPH_PRIO)
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (!graph_prio_on()) return;
+    if (!graph_prio_on() && !force) return;
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     const cudaGraphNode_t* deps = nullptr;
     size_t nd = 0;
@@ -5616,13 +5666,13 @@ void Verifier::note_prio_fork(cudaStream_t from) {
     }
     for (size_t i = 0; i < nd; ++i) prio_forks_.push_back(deps[i]);
 #else
-    (void) from;
+    (void) from; (void) force;
 #endif
 }
 
-void Verifier::note_prio_tail(cudaStream_t on, int prio) {
+void Verifier::note_prio_tail(cudaStream_t on, int prio, bool force) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (!graph_prio_on()) return;
+    if (!graph_prio_on() && !force) return;
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     const cudaGraphNode_t* deps = nullptr;
     size_t nd = 0;
@@ -5632,7 +5682,7 @@ void Verifier::note_prio_tail(cudaStream_t on, int prio) {
     }
     for (size_t i = 0; i < nd; ++i) prio_tails_.push_back({deps[i], prio});
 #else
-    (void) on; (void) prio;
+    (void) on; (void) prio; (void) force;
 #endif
 }
 
