@@ -541,6 +541,12 @@ bool ql_pf_late() {
     return on;
 }
 
+// QuantLab (11/23) STRATA_QL_PF_LAND=1: the prefetched experts' own flag (see the GPU's wait after flag B)
+bool ql_pf_land() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_LAND"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+
 bool ql_pf_hostflag() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_HOSTFLAG"); return v != nullptr && v[0] == '1'; }();
     return on;
@@ -947,7 +953,7 @@ Verifier::~Verifier() {
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_pids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_qe_, h_qe_flag_, h_pf_ids_, h_pf_flag_, h_pfb_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_qe_, h_qe_flag_, h_pf_ids_, h_pf_flag_, h_pfb_, h_pfland_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -1188,11 +1194,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // QuantLab (11/13) STRATA_QL_PREFETCH=m: E0's ids and its landed flag (mapped)
     pf_m_ = ql_prefetch_m();
     if (pf_m_ > 0 && (!mapped(T * K * 4, (void**) &h_pf_ids_, (void**) &m_pf_ids_) ||
-                      !mapped(64, (void**) &h_pf_flag_, (void**) &m_pf_flag_))) {
+                      !mapped(64, (void**) &h_pf_flag_, (void**) &m_pf_flag_) ||
+                      (ql_pf_land() && !mapped(64, (void**) &h_pfland_, (void**) &m_pfland_)))) {
         err = "verify: mapped prefetch allocation failed " + strata::core::pin_exhausted_hint();
         return false;
     }
     if (h_pf_flag_ != nullptr) *(volatile uint32_t*) h_pf_flag_ = 0;
+    if (h_pfland_ != nullptr) *(volatile uint32_t*) h_pfland_ = 0;
     if (pf_m_ > 0 && strata::core::ql_pf_bounce() && h_pfb_ == nullptr) {   // QuantLab (11/23) STRATA_QL_PF_BOUNCE: the ring
         const size_t sz = (size_t) 4 * (size_t) pf_m_ * strata::kernels::cpu::expert_layout().max_blob;
         if (cudaHostAlloc((void**) &h_pfb_, sz, cudaHostAllocPortable) != cudaSuccess) {
@@ -3230,6 +3238,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
             else if (ql_flagb_skip0_on()) wait_flag_ge_unless0(m_flagB_, ring, pl + 2, cs);   // QuantLab (11/15): pl[2] = the PCIe count
             else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+            // QuantLab (11/23) STRATA_QL_PF_LAND: the prefetched experts (PCIe groups reading the prefetch slots) also wait for
+            // their own flag - raised behind this step's prefetch copies, or at once by the host when it copied nothing ahead
+            if (ql_pf_land() && m_pfland_ != nullptr && !batch_rec_ && pf_m_ > 0 && h_pf_flag_ != nullptr && pf_slots_ != nullptr &&
+                sink_.pcie_mode == 0 && (ql_dma_gpuflag() || ql_pf_hostflag()) && !ql_dma_thread_on())
+                wait_flag_ge(m_pfland_, ring, cs);
             if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
@@ -4401,7 +4414,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const size_t mb = strata::kernels::cpu::expert_layout().max_blob;
             int nb = 0;
             const auto tb0 = std::chrono::steady_clock::now();
-            if (pf_copy_ != nullptr && pf_n > 0) {   // QuantLab (11/23) STRATA_QL_PF_THREAD: the thread issues them
+            if (pf_copy_ != nullptr && pf_n > 0 && !ql_pf_land()) {   // QuantLab (11/23) STRATA_QL_PF_THREAD: the thread issues them
                 QlPfJob j;
                 j.n = pf_n;
                 for (int i = 0; i < pf_n; ++i) {
@@ -4437,6 +4450,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             }
             if (pf_n > 0) pf_pending_ = true;   // QuantLab (11/23) STRATA_QL_PF_HOSTFLAG: fetch_dma raises flag B behind them
+            if (pf_n > 0 && h_pfland_ != nullptr && ql_pf_land()) {   // QuantLab (11/23) STRATA_QL_PF_LAND: its own flag behind them
+                FlagSet& fs = pf_land_sets_[want % (sizeof pf_land_sets_ / sizeof pf_land_sets_[0])];
+                fs.flag = h_pfland_;
+                fs.value = want;
+                cudaLaunchHostFunc(copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
+            }
             if (nb > 0)
                 strata::core::ql_prefetch_bounced(nb, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tb0).count());
             if (pf_n > 0) copy_used_ = true;   // the window's end syncs the copy stream
@@ -4528,6 +4547,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const Clock::time_point b = Clock::now();
         if (qe_flag != nullptr && qe_state == 0 && *qe_flag >= want) { qe_state = 1; qe_t = b; }
         if (pf_flag != nullptr && !pf_seen) ql_prefetch_late();   // E0 after the doorbell: nothing copied ahead
+        if (pf_flag != nullptr && h_pfland_ != nullptr && ql_pf_land() && !(pf_seen && pf_n > 0))
+            raise_flag(h_pfland_, want);   // QuantLab (11/23) STRATA_QL_PF_LAND: no prefetch copies this step - the GPU's wait passes
         if (probe_this && k == 0)
             std::fprintf(stderr, "strata tdr-probe: window %d T=%d: the first doorbell (layer %lld) seen %.2f ms after the launch began\n", probe_idx, T,
                          (long long) l, ms_since(probe_t0));
@@ -4597,6 +4618,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // main stream before the router), so the flags start the next window at 0 (a window launched ahead of this point
     // would find a step-1 flag lost: that step counts as late)
     if (h_pf_flag_ != nullptr) *(volatile uint32_t*) h_pf_flag_ = 0;
+    if (h_pfland_ != nullptr) *(volatile uint32_t*) h_pfland_ = 0;   // QuantLab (11/23) STRATA_QL_PF_LAND
     if (h_qe_flag_ != nullptr) *(volatile uint32_t*) h_qe_flag_ = 0;
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
     if (chain) {

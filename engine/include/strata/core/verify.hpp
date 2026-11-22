@@ -750,6 +750,7 @@ private:
     bool pf_pending_ = false;   ///< QuantLab (11/23) STRATA_QL_PF_HOSTFLAG: this step's prefetch copies were issued
     uint8_t* h_pfb_ = nullptr;   ///< QuantLab (11/23) STRATA_QL_PF_BOUNCE: page-locked ring [2 banks][2 groups][m][max_blob]
     uint32_t* h_pf_flag_ = nullptr; uint32_t* m_pf_flag_ = nullptr;
+    uint32_t* h_pfland_ = nullptr; uint32_t* m_pfland_ = nullptr;   ///< QuantLab (11/23) STRATA_QL_PF_LAND: the prefetch landed
     cudaStream_t pf_cs_ = nullptr;
     cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
@@ -779,6 +780,7 @@ private:
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
     FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
+    FlagSet pf_land_sets_[2 * 64 * 2] = {};                       // QuantLab (11/23) STRATA_QL_PF_LAND: the prefetch flag's
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
