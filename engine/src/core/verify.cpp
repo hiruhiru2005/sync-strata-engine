@@ -20,6 +20,15 @@
 #include "strata/core/pin_budget.hpp"
 #if defined(STRATA_VERIFY_HGL)
 #include "strata/core/host_graph_launch.hpp"
+#elif !defined(STRATA_HIP_GFX906)   // (11/30: the HIP builds without HGL - Linux; Windows HIP has upstream's, above)
+// QuantLab (11/22) STRATA_QL_HIP_ASYNC_LAUNCH=1 (HIP, default off): the window graph is launched by HostGraphLaunch from a
+// thread of its own, as STRATA_VERIFY_ASYNC_LAUNCH does on CUDA, so the host serves layer 0's plan while hipGraphLaunch
+// has not returned yet.  On Windows HIP (RX 6900 XT, GitHub issue #2) the launch held the host 3.1 ms a window while the
+// GPU had already rung for layer 0's plan (verify trace: WINDOW -> LAUNCHED 3.10 / 3.13 ms, RANG L0 1 us after; ql lag:
+// the GPU waited 2.9 ms a window for the plan, 0.13 ms on an RTX 3080).  Unset: the direct cudaGraphLaunch as before.
+// Meant with --pcie-mode kernel: under dma the host's per-layer copies (hipMemcpyAsync) would wait on the launch's lock.
+#define QL_HIP_ASYNC_LAUNCH 1
+#include "strata/core/host_graph_launch.hpp"
 #endif
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -4457,8 +4466,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
     }
-#if defined(STRATA_VERIFY_HGL)
-    std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
+#if defined(STRATA_VERIFY_HGL) || defined(QL_HIP_ASYNC_LAUNCH)
+    std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already; on the
+                                               // HIP builds without HGL only with STRATA_QL_HIP_ASYNC_LAUNCH=1)
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     // QuantLab (11/27, engine 2): whether this window can run again (a released one that cannot waits longer, verify_wait_s;
@@ -4511,6 +4521,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {
             const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
+#if defined(STRATA_USE_HIP)   // QuantLab (11/30): 11/22's STRATA_QL_HIP_ASYNC_LAUNCH=1 is this on the Windows HIP build (upstream's HGL)
+            if (value == nullptr) value = std::getenv("STRATA_QL_HIP_ASYNC_LAUNCH");
+#endif
             return value != nullptr && value[0] == '1';
         }();
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
@@ -4548,6 +4561,21 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                          probe_idx, T, threaded_launch ? "handed to the helper" : "returned", ms_since(probe_t0),
                          h_seq_ ? *(volatile uint32_t*) h_seq_ : 0u, h_flag_ ? *(volatile uint32_t*) h_flag_ : 0u);
         }
+#elif defined(QL_HIP_ASYNC_LAUNCH)   // (11/30: the HIP builds without HGL - Linux; the Windows one has upstream's)
+        strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);   // (as the #else below)
+        // QuantLab (11/22) STRATA_QL_HIP_ASYNC_LAUNCH=1: HostGraphLaunch, threaded (see the header); unset: as before
+        static const bool ql_hip_async = [] {
+            const char* value = std::getenv("STRATA_QL_HIP_ASYNC_LAUNCH");
+            const bool on = value != nullptr && value[0] == '1';
+            if (on) std::fprintf(stderr, "strata verify: QuantLab STRATA_QL_HIP_ASYNC_LAUNCH=1: the window graph is launched "
+                                         "from a thread of its own (the host serves the first layers meanwhile)\n");
+            return on;
+        }();
+        if (ql_hip_async)
+            launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, true,
+                             [this] { (void) release_gpu_waits(5000); });
+        const cudaError_t le = launch_o ? launch_o->status()
+                                        : cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
 #else
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
@@ -4557,6 +4585,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
 #if defined(STRATA_VERIFY_HGL)
         (void) launch_o->query();
+#elif defined(QL_HIP_ASYNC_LAUNCH)
+        (void) (launch_o ? launch_o->query() : cudaStreamQuery(cs_));
 #else
         (void) cudaStreamQuery(cs_);
 #endif
@@ -4791,6 +4821,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 last_flush = now;
 #if defined(STRATA_VERIFY_HGL)
                 const cudaError_t q = launch_o ? launch_o->query() : cudaStreamQuery(cs_);
+#elif defined(QL_HIP_ASYNC_LAUNCH)
+                const cudaError_t q = launch_o ? launch_o->query() : cudaStreamQuery(cs_);
 #else
                 const cudaError_t q = cudaStreamQuery(cs_);
 #endif
@@ -4838,6 +4870,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 if (now - a <= verify_timeout + std::chrono::seconds(5)) continue;
                 // #267: the caller ends the engine; no spin kernel may outlive it
 #if defined(STRATA_VERIFY_HGL)
+                trace_ev("TIMEOUT", k, l, (int64_t) (launch_o ? launch_o->query() : cudaStreamQuery(cs_)));
+#elif defined(QL_HIP_ASYNC_LAUNCH)
                 trace_ev("TIMEOUT", k, l, (int64_t) (launch_o ? launch_o->query() : cudaStreamQuery(cs_)));
 #else
                 trace_ev("TIMEOUT", k, l, (int64_t) cudaStreamQuery(cs_));
@@ -4981,7 +5015,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // spin kernel outlives the process - the case that left Windows GPUs "lost" until a power cycle.  The wait
     // itself stays a blocking sync: a cudaStreamQuery poll here cost IQ3_S ~3% decode (a core calling the driver
     // beside the expert workers).
-#if defined(STRATA_VERIFY_HGL)
+#if defined(STRATA_VERIFY_HGL) || defined(QL_HIP_ASYNC_LAUNCH)
     const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
     if (launch_result != cudaSuccess) {
         err = std::string("verify: launch: ") + cudaGetErrorString(launch_result);
