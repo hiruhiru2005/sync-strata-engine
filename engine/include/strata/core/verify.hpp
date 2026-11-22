@@ -783,6 +783,8 @@ private:
     FlagSet pf_land_sets_[2 * 64 * 2] = {};                       // QuantLab (11/23) STRATA_QL_PF_LAND: the prefetch flag's
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
+    /// QuantLab (11/23) STRATA_QL_PF_LAND: the prefetch flag to 0, once the window and the copy stream are synced
+    void pf_land_reset();
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
     void raise_flag_b_ordered(uint32_t want);
     /// QuantLab (11/9): flag B's raise - with STRATA_QL_DMA_GPUFLAG=1 and --pcie-mode dma a kernel on the copy stream

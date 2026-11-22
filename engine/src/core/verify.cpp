@@ -878,6 +878,8 @@ void Verifier::diag(std::FILE* f) const {
     std::fprintf(f, "  verify window%s: %d tokens at position %lld, host at layer step %u; the GPU rang %u; flags: "
                     "served %u, plan (A) %u, copies (B) %u\n", current ? "" : " (last window, not the current stage)",
                  last_t_, (long long) last_pos0_, cur_layer_ + 1, rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_));
+    if (h_pfland_ != nullptr || h_pf_flag_ != nullptr)   // QuantLab (11/23): the prefetch's flags (E0 ids landed, PF_LAND)
+        std::fprintf(f, "  prefetch flags: E0 ids landed %u, prefetch landed (PF_LAND) %u\n", rd(h_pf_flag_), rd(h_pfland_));
     trace_dump(f);   // #649: STRATA_VERIFY_TRACE=1 only
 }
 
@@ -4618,7 +4620,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // main stream before the router), so the flags start the next window at 0 (a window launched ahead of this point
     // would find a step-1 flag lost: that step counts as late)
     if (h_pf_flag_ != nullptr) *(volatile uint32_t*) h_pf_flag_ = 0;
-    if (h_pfland_ != nullptr) *(volatile uint32_t*) h_pfland_ = 0;   // QuantLab (11/23) STRATA_QL_PF_LAND
+    // QuantLab (11/23) STRATA_QL_PF_LAND: NOT reset here.  The GPU waits for this flag right after each step's flag B,
+    // so at this point it can still be at the last step's wait; a 0 written now is never raised again and the window
+    // never ends (step 12: all 12 arms stopped with the host at step 48, the GPU past its 48th doorbell, flags A/B at
+    // 48).  It is reset once the window and the copy stream are synced (pf_land_reset below).
     if (h_qe_flag_ != nullptr) *(volatile uint32_t*) h_qe_flag_ = 0;
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
     if (chain) {
@@ -4635,6 +4640,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             cudaStreamSynchronize(copy_);
             copy_used_ = false;
         }
+        pf_land_reset();   // QuantLab (11/23) STRATA_QL_PF_LAND: this stage's window and its copies are done
         if (!ok) return false;
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
@@ -4681,6 +4687,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
         copy_used_ = false;
     }
+    pf_land_reset();   // QuantLab (11/23) STRATA_QL_PF_LAND: the window and its copies are done
     if (ql_hostsplit_on()) ql_hostsplit_add(5, ql_hs_ns(ql_hs_d0));
     if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, G);
     if (prof_on_ && G == 1) collect_profile();   // the window's GPU stage stamps
@@ -4872,6 +4879,12 @@ void Verifier::set_plan_slot(int grp) {
     sink_.hit_out_dev = (p2p_scatter && hit_out_ != nullptr && ss_ != nullptr && g_ != nullptr)
                             ? hit_out_ + (size_t) tb * ss_->k * g_->n_embd
                             : nullptr;
+}
+
+// QuantLab (11/23) STRATA_QL_PF_LAND: the prefetch flag back to 0 for the next window - only once the window's stream
+// and the copy stream are synced (the GPU's last wait has passed, no host function behind the copies is left)
+void Verifier::pf_land_reset() {
+    if (h_pfland_ != nullptr) *(volatile uint32_t*) h_pfland_ = 0;
 }
 
 // Flag B only rises: a host function of an earlier layer may run after a later layer already raised it directly.
