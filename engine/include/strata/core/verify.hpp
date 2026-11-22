@@ -810,6 +810,30 @@ private:
     void ql_dma_loop();
     void ql_dma_stop();
     void ql_dma_submit(const QlDmaJob& j);
+    // QuantLab (11/23) STRATA_QL_PF_THREAD=1: the prefetch copies on their own thread and stream
+    struct QlPfJob {
+        void* dst[8] = {};
+        const void* src[8] = {};
+        uint8_t* ring[8] = {};   ///< non-null: the bounce - the host copies src there first, the DMA reads it
+        size_t bytes[8] = {};
+        int n = 0;
+        uint32_t slot = 0;       ///< its event
+    };
+    static constexpr uint32_t kQlPfRing = 8;
+    QlPfJob ql_pf_jobs_[kQlPfRing];
+    std::atomic<uint32_t> ql_pf_head_{0};
+    std::atomic<uint32_t> ql_pf_done_{0};
+    std::atomic<bool> ql_pf_quit_{false};
+    std::thread ql_pf_thr_;
+    cudaStream_t pf_copy_ = nullptr;
+    cudaEvent_t pf_ev_[kQlPfRing] = {};
+    bool pf_job_live_ = false;   ///< this step's prefetch went to the thread (fetch_dma waits for its event)
+    uint32_t pf_job_ = 0;        ///< that job's number (it is done when ql_pf_done_ > pf_job_)
+    std::atomic<long long> ql_pf_bounced_n_{0};
+    std::atomic<long long> ql_pf_bounce_ns_{0};
+    void ql_pf_push(const QlPfJob& j);
+    void ql_pf_loop();
+    void ql_pf_stop();
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)

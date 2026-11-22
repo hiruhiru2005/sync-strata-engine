@@ -529,6 +529,12 @@ bool ql_dma_gpuflag() {
 // QuantLab (11/23) STRATA_QL_PF_HOSTFLAG=1: the prefetch (STRATA_QL_PREFETCH) with flag B raised by host functions
 // (STRATA_QL_DMA_GPUFLAG=0, the Windows launcher's form): a step with prefetch copies raises its flag B behind them on the
 // copy stream even when its plan has no DMA (fetch_dma's n == 0).  Off: the prefetch needs STRATA_QL_DMA_GPUFLAG=1.
+// QuantLab (11/23) STRATA_QL_PF_THREAD=1: the prefetch copies from their own thread (see Verifier::ql_pf_loop)
+bool ql_pf_thread() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_THREAD"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+
 bool ql_pf_hostflag() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_HOSTFLAG"); return v != nullptr && v[0] == '1'; }();
     return on;
@@ -876,6 +882,9 @@ Verifier::~Verifier() {
         slot.compare_exchange_strong(me, nullptr);
     }
     ql_dma_stop();   // QuantLab STRATA_QL_DMA_THREAD: nothing more is submitted on the copy stream
+    ql_pf_stop();    // QuantLab (11/23) STRATA_QL_PF_THREAD
+    if (pf_copy_) { cudaStreamSynchronize(pf_copy_); cudaStreamDestroy(pf_copy_); pf_copy_ = nullptr; }
+    for (cudaEvent_t& e : pf_ev_) if (e) { cudaEventDestroy(e); e = nullptr; }
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
     for (auto& row : exec_)
@@ -1528,6 +1537,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
          cudaEventCreateWithFlags(&pf_join_, cudaEventDisableTiming) != cudaSuccess)) {
         err = "verify: the prefetch stream could not be created";
         return false;
+    }
+    if (pf_m_ > 0 && ql_pf_thread() && pf_copy_ == nullptr) {   // QuantLab (11/23) STRATA_QL_PF_THREAD: its stream and events
+        bool ok = cudaStreamCreateWithFlags(&pf_copy_, cudaStreamNonBlocking) == cudaSuccess;
+        for (uint32_t i = 0; ok && i < kQlPfRing; ++i) ok = cudaEventCreateWithFlags(&pf_ev_[i], cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            err = "verify: the prefetch thread's stream could not be created";
+            return false;
+        }
+        std::fprintf(stderr, "strata ql prefetch: STRATA_QL_PF_THREAD: the prefetch copies from their own thread and stream\n");
     }
     {   // STRATA_DF_BRANCH=1 (opt-in): the mixer's side branches.  Off by default: on Linux (open modules, GSP) a
         // stage's window with the branches stopped inside its graph when an NVML query (nvidia-smi) came between
@@ -4368,6 +4386,23 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const size_t mb = strata::kernels::cpu::expert_layout().max_blob;
             int nb = 0;
             const auto tb0 = std::chrono::steady_clock::now();
+            if (pf_copy_ != nullptr && pf_n > 0) {   // QuantLab (11/23) STRATA_QL_PF_THREAD: the thread issues them
+                QlPfJob j;
+                j.n = pf_n;
+                for (int i = 0; i < pf_n; ++i) {
+                    uint8_t* dst = pf_slots_ + ((size_t) grp * (size_t) pf_m_ + (size_t) i) * mb;
+                    pf_ptr[i] = (unsigned long long) dst;
+                    j.dst[i] = dst;
+                    j.src[i] = srcs[i];
+                    j.bytes[i] = bytes[i];
+                    j.ring[i] = unp[i] && h_pfb_ != nullptr
+                                    ? h_pfb_ + ((size_t) ((l & 1) * 2 + grp) * (size_t) pf_m_ + (size_t) i) * mb : nullptr;
+                }
+                ql_pf_push(j);
+                pf_job_live_ = true;
+                pf_pending_ = true;
+                return;
+            }
             for (int i = 0; i < pf_n; ++i) {
                 uint8_t* dst = pf_slots_ + ((size_t) grp * (size_t) pf_m_ + (size_t) i) * mb;
                 pf_ptr[i] = (unsigned long long) dst;
@@ -4840,6 +4875,14 @@ void Verifier::raise_flagB(uint32_t want) {
 // groups).  Staging is split between the two token groups of a split window.
 void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
     Verifier* v = (Verifier*) ctx;
+    if (v->pf_job_live_) {   // QuantLab (11/23) STRATA_QL_PF_THREAD: this step's prefetch copies first on the copy stream
+        v->pf_job_live_ = false;
+        const uint32_t job = v->pf_job_;
+        for (uint32_t d = v->ql_pf_done_.load(std::memory_order_acquire); d <= job; d = v->ql_pf_done_.load(std::memory_order_acquire))
+            v->ql_pf_done_.wait(d, std::memory_order_acquire);
+        cudaStreamWaitEvent(v->copy_, v->pf_ev_[job % kQlPfRing], 0);
+        v->copy_used_ = true;
+    }
     const uint32_t want = v->cur_layer_ + 1;
     if (n <= 0) {
         if (ql_flagb_skip0_on()) {   // QuantLab (11/15) (B): the window's wait is skipped for this group (the same test there)
@@ -4928,6 +4971,86 @@ void Verifier::ql_dma_drain() {
     const uint32_t h = ql_dma_head_.load(std::memory_order_acquire);
     for (uint32_t d = ql_dma_done_.load(std::memory_order_acquire); d != h; d = ql_dma_done_.load(std::memory_order_acquire))
         ql_dma_done_.wait(d, std::memory_order_acquire);
+    if (pf_copy_ != nullptr) {   // QuantLab (11/23) STRATA_QL_PF_THREAD: its queued copies issued, then landed
+        const uint32_t ph = ql_pf_head_.load(std::memory_order_acquire);
+        for (uint32_t d = ql_pf_done_.load(std::memory_order_acquire); d != ph; d = ql_pf_done_.load(std::memory_order_acquire))
+            ql_pf_done_.wait(d, std::memory_order_acquire);
+        cudaStreamSynchronize(pf_copy_);
+        pf_job_live_ = false;
+    }
+}
+
+// QuantLab (11/23) STRATA_QL_PF_THREAD: the verifier's thread pushes a step's prefetch job (its experts picked), this thread
+// copies a bounced blob into its ring slot, issues the H2D copies on pf_copy_, records the job's event and pushes the stream
+// (WDDM); fetch_dma waits for the job, then makes the copy stream wait for its event.
+void Verifier::ql_pf_push(const QlPfJob& j) {
+    if (!ql_pf_thr_.joinable()) {
+        ql_pf_quit_.store(false, std::memory_order_relaxed);
+        ql_pf_thr_ = std::thread([this] { ql_pf_loop(); });
+    }
+    const uint32_t h = ql_pf_head_.load(std::memory_order_relaxed);
+    for (uint32_t d = ql_pf_done_.load(std::memory_order_acquire); h - d >= kQlPfRing; d = ql_pf_done_.load(std::memory_order_acquire))
+        ql_pf_done_.wait(d, std::memory_order_acquire);
+    ql_pf_jobs_[h % kQlPfRing] = j;
+    ql_pf_jobs_[h % kQlPfRing].slot = h % kQlPfRing;
+    pf_job_ = h;
+    ql_pf_head_.store(h + 1, std::memory_order_release);
+    ql_pf_head_.notify_one();
+}
+
+void Verifier::ql_pf_loop() {
+    if (device_ >= 0) cudaSetDevice(device_);
+    uint32_t next = ql_pf_done_.load(std::memory_order_acquire);
+    for (;;) {
+        uint32_t h = ql_pf_head_.load(std::memory_order_acquire);
+        while (h == next) {
+            if (ql_pf_quit_.load(std::memory_order_acquire)) return;
+            ql_pf_head_.wait(h, std::memory_order_acquire);
+            h = ql_pf_head_.load(std::memory_order_acquire);
+        }
+        if (ql_pf_quit_.load(std::memory_order_acquire)) return;
+        const QlPfJob& j = ql_pf_jobs_[next % kQlPfRing];
+        int nb = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < j.n; ++i) {
+            const void* from = j.src[i];
+            if (j.ring[i] != nullptr) {
+                std::memcpy(j.ring[i], j.src[i], j.bytes[i]);
+                from = j.ring[i];
+                ++nb;
+            }
+            if (cudaMemcpyAsync(j.dst[i], from, j.bytes[i], cudaMemcpyHostToDevice, pf_copy_) != cudaSuccess) {
+                std::fprintf(stderr, "strata ql prefetch (thread): a copy could not be issued: %s\n", cudaGetErrorString(cudaGetLastError()));
+                std::fflush(stderr);
+                release_gpu_waits(5000);
+                std::abort();
+            }
+        }
+        if (nb > 0) {
+            ql_pf_bounced_n_.fetch_add(nb, std::memory_order_relaxed);
+            ql_pf_bounce_ns_.fetch_add((long long) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
+                                       std::memory_order_relaxed);
+        }
+        cudaEventRecord(pf_ev_[j.slot], pf_copy_);
+        (void) cudaStreamQuery(pf_copy_);   // (WDDM: the copies sent now)
+        ++next;
+        ql_pf_done_.store(next, std::memory_order_release);
+        ql_pf_done_.notify_all();
+    }
+}
+
+void Verifier::ql_pf_stop() {
+    if (!ql_pf_thr_.joinable()) return;
+    const uint32_t ph = ql_pf_head_.load(std::memory_order_acquire);
+    for (uint32_t d = ql_pf_done_.load(std::memory_order_acquire); d != ph; d = ql_pf_done_.load(std::memory_order_acquire))
+        ql_pf_done_.wait(d, std::memory_order_acquire);
+    ql_pf_quit_.store(true, std::memory_order_release);
+    ql_pf_head_.fetch_add(1, std::memory_order_release);
+    ql_pf_head_.notify_all();
+    ql_pf_thr_.join();
+    if (ql_pf_bounced_n_.load() > 0)
+        std::fprintf(stderr, "strata ql prefetch (thread): bounced %lld, host copies %.1f ms in all\n", ql_pf_bounced_n_.load(),
+                     (double) ql_pf_bounce_ns_.load() / 1e6);
 }
 
 void Verifier::ql_dma_submit(const QlDmaJob& j) {
