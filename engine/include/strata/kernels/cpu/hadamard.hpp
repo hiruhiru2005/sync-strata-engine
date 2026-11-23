@@ -46,6 +46,16 @@ const float* hadamard_signs(int width);
 
 /// In place: x[i] *= signs[i] (when signs is not null), then each block of `block` values -> H_block x / sqrt(block).
 /// `n` must be a multiple of `block`.
+/// QuantLab (11/23) STRATA_QL_HAD_SIMD (opt-in, off by default; the same bytes): 1 = the AVX-512 form where the CPU has it,
+/// else the AVX2 form; avx2 = the AVX2 form.  STRATA_QL_HAD_CHECK=1 also runs the scalar form on a copy of every input
+/// and counts the calls whose bytes differ (the scalar result is kept; printed at exit).
 void hadamard_rotate(float* x, int n, int block, const float* signs);
+/// The original scalar loops (the reference of the SIMD forms).
+void hadamard_rotate_scalar(float* x, int n, int block, const float* signs);
+/// The SIMD forms (x86 only; hadamard_avx2.cpp / hadamard_avx512.cpp): every value from the scalar form's operations in its
+/// order (the sign product, each butterfly's a + c and a - c, the scale product), only side by side.  False (x untouched)
+/// for a block they do not take: not a power of two, smaller than one vector (8 / 16 floats), or not dividing n.
+bool hadamard_rotate_avx2(float* x, int n, int block, const float* signs);
+bool hadamard_rotate_avx512(float* x, int n, int block, const float* signs);
 
 }  // namespace strata::kernels::cpu
