@@ -7450,6 +7450,21 @@ void ql_pcie_layer_beta_add(double d) {
     const double b = std::max(-4.0, std::min(4.0, g_ql_pl_beta.load(std::memory_order_relaxed) + d));
     g_ql_pl_beta.store(b, std::memory_order_relaxed);
 }
+// QuantLab (11/24) STRATA_QL_PIN_STATS=1 (off by default): the decode's misses (neither in VRAM nor on a helper) by where
+// they live - pinned, RAM only (not pinned), file only - and of the misses the share picked for PCIe, how many were not
+// pinned and so stayed on the CPU (no other expert is picked in their place).  Read by generate.cpp's request line; it tells
+// how many CPU experts a copy into pinned memory could move (release\audit-1121\sync-transfer-design-1123.md 10.2).
+static bool ql_pin_stats_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_PIN_STATS"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+static std::atomic<long long> g_ql_pin_n[5];
+static inline void ql_pin_count(int k) { g_ql_pin_n[k].fetch_add(1, std::memory_order_relaxed); }
+bool ql_pin_stats(long long* out5) {
+    if (!ql_pin_stats_on()) return false;
+    for (int k = 0; k < 5; ++k) out5[k] = g_ql_pin_n[k].load(std::memory_order_relaxed);
+    return true;
+}
 
 // QuantLab (11/15) STRATA_QL_PRIO_CPU=high|above and STRATA_QL_PRIO_GPU=high|above (Windows; off by default): once the engine
 // is loaded (serve's READY), the process's CPU priority class (SetPriorityClass) and its GPU scheduling priority class
@@ -8345,6 +8360,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
+                    if (ql_pin_stats_on())   // QuantLab (11/24) STRATA_QL_PIN_STATS
+                        ql_pin_count(d.src->pinned(d.layers, e) ? 0 : d.src->in_ram(d.layers, e) ? 1 : 2);
                     bool to_pcie = fetch_on ? pick[q] : miss_rank >= nmiss - m;
                     if (pl_on) {   // E-B2: among the pinned misses only, the last m of them
                         const bool pin = d.src->pinned(d.layers, e);
@@ -8359,6 +8376,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         // QuantLab (11/23) STRATA_QL_PF_BOUNCE: an unpinned expert already in a prefetch slot reads it
                         if (src == nullptr && pf_here && ql_pf_bounce() && pf_find(e) >= 0) src = d.src->blob(d.layers, e);
+                        if (ql_pin_stats_on()) {   // QuantLab (11/24) STRATA_QL_PIN_STATS: picked; picked but not pinned
+                            ql_pin_count(3);
+                            if (src == nullptr) ql_pin_count(4);
+                        }
                         if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;

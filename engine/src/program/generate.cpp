@@ -103,6 +103,24 @@
 //  (c) the first STRATA_QL_PCIE_AUTO_FAST decisions after the start (default 4; 0 = off) come every
 //      STRATA_QL_PCIE_AUTO_FAST_EVERY windows (default 4) instead of every 16.
 // Only the measured gap is used: upstream's STRATA_PCIE_BALANCE (an estimate from a cost model) lost 4-8%.
+// QuantLab (11/24) STRATA_QL_PCIE_AUTO_OBJ=1 (with STRATA_QL_PCIE_AUTO=1; default off = the gap rule above, unchanged): the
+// share moves by the window's own time instead of the gap.  On an RTX 3080 (Windows, one copy engine) the gap's zero is not
+// the fastest share: with the adaptive tier's copies paced (STRATA_QL_SWAP_PACE=1) the CPU waits less, the gap rule moves
+// Sync-M from 0.73 to about 0.91, and the decode is 6% slower there than at 0.73 held (release\audit-1121\
+// sync-transfer-design-1123.md 8.12): a PCIe expert costs its copy on the one copy engine (about 55 us a window each,
+// before flag B), a CPU expert only part of its time (the pool's seven run side by side).  So the share is found by
+// extremum seeking on J = the verify run's ms per window (dt_run), over blocks of STRATA_QL_PCIE_AUTO_EVERY windows:
+//   - each block runs at center +- STRATA_QL_PCIE_AUTO_DITHER (default 0.0625), in the order + - - + (two pairs; a slow
+//     drift of the text cancels), and a pair's difference J(+) - J(-) is kept;
+//   - J is corrected for the block's misses (CPU + PCIe experts a window, which the text sets and the share does not):
+//     J - beta (x - mean x), beta the least-squares slope of J on x over all blocks so far (0 until 8 blocks);
+//   - after STRATA_QL_PCIE_AUTO_PAIRS pairs (default 4) the center moves STRATA_QL_PCIE_AUTO_OBJ_STEP (default 0.0625)
+//     toward the faster side when the mean difference is more than STRATA_QL_PCIE_AUTO_OBJ_Z (default 2.0) standard
+//     errors from 0, else it stays (and the dither halves, down to 1/32; a move doubles it back, up to the default);
+//   - a gap beyond STRATA_QL_PCIE_AUTO_ESCAPE ms/window (default 8.0: a load took the CPU or the GPU away; the daily's gap
+//     is 0-3) in two blocks running still moves the center by the gap rule's step, and the pairs start again.
+// The state file (a) keeps the center as before (the moving average of the shares measured at).  The blocks and pairs are
+// kept across requests (a short request adds what it has); a block a request ends inside is dropped.
 namespace strata::core {   // QuantLab (11/15) E-B2 (expert_source.cpp)
 void ql_apply_priority();   // STRATA_QL_PRIO_CPU / _GPU
 bool ql_hostsplit_on();     // QuantLab (11/15) STRATA_QL_HOSTSPLIT (expert_source.cpp)
@@ -112,6 +130,7 @@ void ql_flagb_skip0_counts(long long& calls, long long& skips);
 bool ql_pcie_layer_on();
 double ql_pcie_layer_beta();
 void ql_pcie_layer_beta_add(double d);
+bool ql_pin_stats(long long* out5);   // QuantLab (11/24) STRATA_QL_PIN_STATS (expert_source.cpp): false when off
 }
 struct QlPcieAuto {
     bool on = false, verbose = false;
@@ -129,6 +148,19 @@ struct QlPcieAuto {
     int saved_num = -1;                   // what the file holds for this key (or was last written to it)
     double avg = -1.0;                    // (a) the moving average of the share (1/256), what the file gets
     bool state_warned = false;
+    // QuantLab (11/24) STRATA_QL_PCIE_AUTO_OBJ=1: extremum seeking on the window's time (see above)
+    bool obj = false;
+    int dither0 = 16, dither = 16, obj_step = 16, pairs = 4;   // in 1/256
+    double escape = 8.0, obj_z = 2.0;
+    int esc_n = 0;                        // blocks running with the gap beyond the escape
+    int center = -1;                      // 1/256; -1: the share in use when the first block starts
+    int blk = 0;                          // blocks since the pairs started again (the side: + - - + by blk % 4)
+    double first_j = 0;                   // the pair's first block's corrected J
+    std::vector<double> diffs;            // this round's J(+) - J(-)
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;   // all blocks: x = misses a window, y = J
+    long long sn = 0;
+    int obj_moves = 0, obj_rounds = 0;
+    int side(int b) const { const int k = b & 3; return (k == 0 || k == 3) ? 1 : -1; }
 };
 static QlPcieAuto& ql_pcie_auto() {
     static QlPcieAuto a = [] {
@@ -147,6 +179,19 @@ static QlPcieAuto& ql_pcie_auto() {
         if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_FAST")) x.fast_n = std::max(0, std::atoi(e));
         if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_FAST_EVERY")) x.fast_every = std::max(2, std::atoi(e));
         if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_STATE")) x.state_path = e;
+        if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_OBJ")) x.obj = x.on && e[0] == '1' && !strata::core::ql_pcie_layer_on();
+        auto frac = [](const char* e, int lo1) { return std::max(lo1, std::min(128, (int) (std::atof(e) * 256.0 + 0.5))); };
+        if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_DITHER")) x.dither0 = frac(e, 1);
+        if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_OBJ_STEP")) x.obj_step = frac(e, 1);
+        if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_PAIRS")) x.pairs = std::max(2, std::atoi(e));
+        if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_OBJ_Z")) x.obj_z = std::max(0.0, std::atof(e));
+        if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_ESCAPE")) x.escape = std::max(0.0, std::atof(e));
+        x.dither = x.dither0;
+        if (x.obj)
+            std::fprintf(stderr, "strata: QuantLab STRATA_QL_PCIE_AUTO_OBJ=1: the share seeks the shortest verify run a window: "
+                                 "blocks of %d windows at the center +- %.4f (+ - - +), %d pairs a round, a step of %.4f "
+                                 "when the mean difference is over %.2f standard errors; a gap beyond %.2f ms/window moves it "
+                                 "at once\n", x.every, x.dither0 / 256.0, x.pairs, x.obj_step / 256.0, x.obj_z, x.escape);
         if (x.on)
             std::fprintf(stderr, "strata: QuantLab STRATA_QL_PCIE_AUTO=1: the PCIe share follows the measured lag every %d "
                                  "windows (the first %d decisions every %d), band %.2f ms, %.3f .. %.3f, step 1/32%s (at most "
@@ -23516,6 +23561,8 @@ int main(int argc, char** argv) {
             const int64_t tail_cold0 = drive.d.ql_tail_cold;   // QuantLab (11/15) STRATA_QL_TAIL_SKIP_COLD
             strata::kernels::QlLag lag0{};   // QuantLab (11/15) STRATA_QL_LAG: the counters as this request's decode starts
             if (strata::kernels::QlLag* L = strata::kernels::ql_lag_host()) std::memcpy(&lag0, (const void*) L, sizeof lag0);
+            long long pin0[5] = {0, 0, 0, 0, 0};   // QuantLab (11/24) STRATA_QL_PIN_STATS: the counters as the decode starts
+            strata::core::ql_pin_stats(pin0);
             DecSnap ql_sw_prev = ds0;   // QuantLab (11/23) STRATA_QL_SWAP_TIMING: the last window's counters
             strata::kernels::QlLag ql_lag_prev = lag0;
             double ql_resup_prev = ql_resup_ms;
@@ -23526,6 +23573,7 @@ int main(int argc, char** argv) {
             DecSnap pa_snap = ds0;
             int pa_n = 0, pa_moves = 0;
             const int pa_start = drive.d.pcie_num;
+            double pa_run0 = 0;   // QuantLab (11/24) STRATA_QL_PCIE_AUTO_OBJ: dt_run as the block started (dt_run starts at 0)
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
@@ -24792,7 +24840,7 @@ int main(int argc, char** argv) {
                 strata::kernels::ql_lag_window_begin();   // QuantLab (11/15) STRATA_QL_LAG (nothing when off)
                 // QuantLab (11/20, 0.1.3) (c): the first decisions after the start come sooner
                 if (ql_pcie_auto().on && !req_pcie_set && split_drive.n <= 1 &&
-                    ++pa_n >= (ql_pcie_auto().decisions < ql_pcie_auto().fast_n
+                    ++pa_n >= (!ql_pcie_auto().obj && ql_pcie_auto().decisions < ql_pcie_auto().fast_n
                                    ? std::min(ql_pcie_auto().every, ql_pcie_auto().fast_every) : ql_pcie_auto().every)) {
                     // E-B: the GPU's wait for the CPU rows against the host's wait for the GPU's experts over the last
                     // windows (both per window); the slower side gives up 1/32 of the missed experts, inside a dead band
@@ -24811,7 +24859,74 @@ int main(int argc, char** argv) {
                         const int mult = A.band > 0.0 ? std::max(1, std::min(4, (int) (std::fabs(gap) / A.band))) : 1;
                         const int cur = num;
                         const char* how = "";
-                        if (strata::core::ql_pcie_layer_on()) {   // E-B2: the share stays, the per-layer offset moves
+                        if (A.obj) {   // QuantLab (11/24) STRATA_QL_PCIE_AUTO_OBJ=1: extremum seeking on the run's ms a window
+                            const double x = (double) ((s1.misses - pa_snap.misses) + (s1.pcie - pa_snap.pcie)) / nw;
+                            const double J = (dt_run - pa_run0) / nw;
+                            A.sx += x; A.sy += J; A.sxx += x * x; A.sxy += x * J; ++A.sn;
+                            double beta = 0.0, xm = 0.0;
+                            if (A.sn >= 8) {
+                                const double n0 = (double) A.sn;
+                                xm = A.sx / n0;
+                                const double vx = A.sxx / n0 - xm * xm;
+                                if (vx > 1e-9) beta = std::max(0.0, (A.sxy / n0 - xm * (A.sy / n0)) / vx);
+                            }
+                            const double jc = J - beta * (x - xm);
+                            bool restart = false;
+                            if (!(std::fabs(gap) > A.escape)) A.esc_n = 0;
+                            if (A.center < 0) {   // the first block ran at the start's share: the center, no pair yet
+                                A.center = cur;
+                                restart = true;
+                                how = " (obj: start)";
+                            } else if (A.escape > 0.0 && std::fabs(gap) > A.escape && ++A.esc_n >= 2) {   // a load came or went
+                                A.esc_n = 0;
+                                A.center += (gap > 0.0 ? 1 : -1) * A.step * mult;
+                                restart = true;
+                                how = " (obj: escape by the gap)";
+                            } else if ((A.blk & 1) == 0) {
+                                A.first_j = jc;
+                                ++A.blk;
+                            } else {   // the pair's second block: J(+) - J(-)
+                                A.diffs.push_back(A.side(A.blk - 1) > 0 ? A.first_j - jc : jc - A.first_j);
+                                ++A.blk;
+                                if ((int) A.diffs.size() >= A.pairs) {
+                                    const double k = (double) A.diffs.size();
+                                    double mean = 0.0, var = 0.0;
+                                    for (double v : A.diffs) mean += v;
+                                    mean /= k;
+                                    for (double v : A.diffs) var += (v - mean) * (v - mean);
+                                    const double se = std::sqrt(var / (k - 1.0) / k);
+                                    int dir = 0;
+                                    if (mean > A.obj_z * se) dir = -1;          // the + side is slower: down
+                                    else if (mean < -A.obj_z * se) dir = 1;     // the - side is slower: up
+                                    ++A.obj_rounds;
+                                    if (dir != 0) {
+                                        A.center += dir * A.obj_step;
+                                        A.dither = std::min(A.dither0, A.dither * 2);
+                                        ++A.obj_moves;
+                                        how = dir > 0 ? " (obj: up)" : " (obj: down)";
+                                    } else {
+                                        A.dither = std::max(std::min(8, A.dither0), A.dither / 2);
+                                        how = " (obj: stay)";
+                                    }
+                                    if (A.verbose)
+                                        std::fprintf(stderr, "strata ql pcie obj: round %d, %d pairs, J(+) - J(-) %.3f +- %.3f ms/window "
+                                                             "(beta %.4f ms an expert) -> center %.3f, dither %.4f\n", A.obj_rounds,
+                                                     (int) A.diffs.size(), mean, se, beta,
+                                                     std::max(A.lo, std::min(A.hi, A.center)) / 256.0, A.dither / 256.0);
+                                    restart = true;
+                                }
+                            }
+                            if (restart) {
+                                A.diffs.clear();
+                                A.blk = 0;
+                            }
+                            A.center = std::max(A.lo, std::min(A.hi, A.center));
+                            num = A.center + A.side(A.blk) * A.dither;
+                            if (A.verbose)
+                                std::fprintf(stderr, "strata ql pcie obj: block at %.3f, J %.3f (corrected %.3f, %.1f experts a "
+                                                     "window), gap %.2f -> next block at %.3f%s\n", cur / 256.0, J, jc, x, gap,
+                                             std::max(A.lo, std::min(A.hi, num)) / 256.0, how);
+                        } else if (strata::core::ql_pcie_layer_on()) {   // E-B2: the share stays, the per-layer offset moves
                             if (gap > A.band) strata::core::ql_pcie_layer_beta_add(-0.125 * mult);      // the GPU waits: more over PCIe
                             else if (-gap > A.band) strata::core::ql_pcie_layer_beta_add(0.125 * mult);  // the CPU waits: fewer
                         } else if (std::fabs(gap) > A.band) {
@@ -24864,6 +24979,7 @@ int main(int argc, char** argv) {
                         pa_snap = s1;
                     }
                     pa_n = 0;
+                    pa_run0 = dt_run;
                 }
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
@@ -25305,6 +25421,21 @@ int main(int argc, char** argv) {
                                      pa_start / 256.0, drive.d.pcie_num / 256.0, pa_moves,
                                      strata::core::ql_pcie_layer_on() ? ", layer mode beta " : "",
                                      strata::core::ql_pcie_layer_on() ? strata::core::ql_pcie_layer_beta() : 0.0);
+                    if (ql_pcie_auto().on && !req_pcie_set && ql_pcie_auto().obj) {   // QuantLab (11/24) STRATA_QL_PCIE_AUTO_OBJ
+                        const auto& A = ql_pcie_auto();
+                        std::fprintf(stderr, "strata ql pcie obj (since the start): center %.3f, dither %.4f, %d rounds, %d steps, "
+                                             "%lld blocks\n", A.center / 256.0, A.dither / 256.0, A.obj_rounds, A.obj_moves, A.sn);
+                    }
+                }
+                {   // QuantLab (11/24) STRATA_QL_PIN_STATS=1: this request's misses by where they live (expert_source.cpp)
+                    long long pc[5] = {0, 0, 0, 0, 0};
+                    if (strata::core::ql_pin_stats(pc)) {
+                        const double wl = w * L;
+                        auto pk = [&](int k) { return (double) (pc[k] - pin0[k]) / wl; };
+                        std::fprintf(stderr, "strata ql pin (per layer-window): misses pinned %.3f, RAM only %.3f, file only %.3f; "
+                                             "chosen for PCIe %.3f, of them not pinned (left to the CPU) %.3f\n",
+                                     pk(0), pk(1), pk(2), pk(3), pk(4));
+                    }
                 }
                 if (strata::core::ql_flagb_skip0_enabled()) {   // QuantLab (11/15) (B): since the start
                     long long fc = 0, fs = 0;
