@@ -1110,6 +1110,14 @@ bool ql_adapt_stats_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_ADAPT_STATS"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
 }
+// QuantLab (11/23 engine 2) STRATA_QL_SWAP_TIMING=1: one line a decode window ("strata ql swt: ...") - the asynchronous adaptive
+// tier's step at the window's start, whether its job / copies were in flight at the start and at the end, the window's parts,
+// the GPU's waits by kind (QlLag: plan A, flag B, CPU rows, other) and the GPU's combine + dense time (post_ns), the table
+// uploads' host time.  To see where a swap round costs the window (sync-transfer-design-1123 stage 1 (a)).  Off by default.
+bool ql_swap_timing_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_SWAP_TIMING"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 inline uint64_t ql_us_since(std::chrono::steady_clock::time_point t) {
     return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t).count();
 }
@@ -5541,6 +5549,12 @@ int main(int argc, char** argv) {
         o.adapt_every = std::atoi(v);
         o.adapt_every_given = true;
         std::fprintf(stderr, "strata ql adapt every: %d windows (STRATA_QL_ADAPT_EVERY)\n", o.adapt_every);
+    }
+    // QuantLab (11/23 engine 2) STRATA_QL_ADAPT_SWAPS=N: as --adapt-swaps N (a round's cap), for the same A/B: N 24 with
+    // STRATA_QL_ADAPT_EVERY 1 moves as many experts a window as the daily (96 every 4) in rounds a quarter the size
+    if (const char* v = std::getenv("STRATA_QL_ADAPT_SWAPS"); v != nullptr && std::atoi(v) > 0) {
+        o.adapt_swaps = std::atoi(v);
+        std::fprintf(stderr, "strata ql adapt swaps: %d a round (STRATA_QL_ADAPT_SWAPS)\n", o.adapt_swaps);
     }
     if (!o.adapt_every_given && o.spec >= 2 && o.adapt_every > 0) {
         const char* e = std::getenv("STRATA_SPEC_ADAPT_EVERY");
@@ -16172,13 +16186,18 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: adaptive overlap: off%s%s\n",
                          aov_why ? ": " : " (STRATA_ADAPT_OVERLAP=1 turns it on)", aov_why ? aov_why : "");
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
+        double ql_resup_ms = 0;   // QuantLab (11/23) STRATA_QL_SWAP_TIMING: res_upload's host time, summed
+        int64_t ql_resup_n = 0;
         auto res_upload = [&]() -> cudaError_t {   // the first error, every table tried
+            const auto ql_ru0 = std::chrono::steady_clock::now();
             cudaError_t r = d_res != nullptr ? res_put(d_res) : cudaSuccess;
             for (auto& st : stages) {
                 const strata::core::OnDevice on(st->dev);
                 const cudaError_t e = res_put(st->d_res);
                 if (r == cudaSuccess) r = e;
             }
+            ql_resup_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ql_ru0).count();
+            ++ql_resup_n;
             return r;
         };
         auto apply_pending = [&](bool wait) {
@@ -16829,6 +16848,16 @@ int main(int argc, char** argv) {
                     else if (q != cudaSuccess) a_err = true;
                 }
             return true;
+        };
+        auto ql_sw_busy = [&]() -> int {   // QuantLab (11/23) STRATA_QL_SWAP_TIMING: bit 0 the job busy, bit 1 copies in flight
+            if (!ajob) return 0;
+            int b = ajob->idle() ? 0 : 1;
+            for (AHome& h : ahomes)
+                if (h.used) {
+                    const strata::core::OnDevice on(h.dev);
+                    if (cudaEventQuery(h.ev) == cudaErrorNotReady) b |= 2;
+                }
+            return b;
         };
         // --pipeline-windows 2: stage `st` has no window in flight (see above) - the copies due on its card are queued
         // now, and the steps taken before are fenced for it.  On the loop's thread.
@@ -23351,6 +23380,11 @@ int main(int argc, char** argv) {
             const int64_t tail_cold0 = drive.d.ql_tail_cold;   // QuantLab (11/15) STRATA_QL_TAIL_SKIP_COLD
             strata::kernels::QlLag lag0{};   // QuantLab (11/15) STRATA_QL_LAG: the counters as this request's decode starts
             if (strata::kernels::QlLag* L = strata::kernels::ql_lag_host()) std::memcpy(&lag0, (const void*) L, sizeof lag0);
+            DecSnap ql_sw_prev = ds0;   // QuantLab (11/23) STRATA_QL_SWAP_TIMING: the last window's counters
+            strata::kernels::QlLag ql_lag_prev = lag0;
+            double ql_resup_prev = ql_resup_ms;
+            const int64_t ql_sw_swapped0 = ajob ? a_swapped : 0;
+            int64_t ql_sw_swapped_prev = ql_sw_swapped0;
             // QuantLab (11/15) STRATA_QL_PCIE_AUTO=1 (E-B): the share moves by the measured lag, every few windows
             strata::kernels::QlLag pa_lag = lag0;
             DecSnap pa_snap = ds0;
@@ -24384,6 +24418,7 @@ int main(int argc, char** argv) {
                 const Clock::time_point taw0 = Clock::now();
                 const bool asw_skip = first_window || merged;   // the session's tier choice counts steady decode windows only
                 double asw_wait_ms = 0;
+                int ql_sw_st0 = -1, ql_sw_busy0 = -1;   // QuantLab (11/23) STRATA_QL_SWAP_TIMING
                 if (adapt_nowait()) apply_pending(false);
                 else if (aov && (!pending.empty() || (peer.valid() && peer.has_pending())) && !aflipped) {
                     // 0.1.43 STRATA_ADAPT_OVERLAP: the tables take the swaps now, exactly where the wait would have ended;
@@ -24588,6 +24623,10 @@ int main(int argc, char** argv) {
                 }
                 asw_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
                 dt_adapt_wait += asw_wait_ms;
+                if (ql_swap_timing_on()) {
+                    ql_sw_st0 = ajob ? (int) astate : -1;
+                    ql_sw_busy0 = ql_sw_busy();
+                }
                 if (hist_n > 0) {
                     // the tails the penalties count over, ONE PER ROW: the tokens the state has consumed, the
                     // fed-back head `x` (it joins `consumed` only after this window commits), then the drafts
@@ -24850,6 +24889,28 @@ int main(int argc, char** argv) {
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
+                    if (ql_swap_timing_on()) {   // QuantLab (11/23) STRATA_QL_SWAP_TIMING: this window's line
+                        const DecSnap d = dec_snap();
+                        strata::kernels::QlLag lg = ql_lag_prev;
+                        if (strata::kernels::QlLag* L = strata::kernels::ql_lag_host()) std::memcpy(&lg, (const void*) L, sizeof lg);
+                        const int64_t swn = ajob ? a_swapped : 0;
+                        auto gms = [&](int k) { return (double) (lg.ns[k] - ql_lag_prev.ns[k]) / 1e6; };
+                        std::fprintf(stderr,
+                                     "strata ql swt: w %lld T %d st %d busy0 %d busy1 %d swapped %lld aw %.3f run %.3f commit %.3f "
+                                     "draft %.3f reach %.3f host %.3f gA %.3f gB %.3f gC %.3f gO %.3f post %.3f nB %llu hits %lld "
+                                     "cpu %lld pcie %lld resup %.3f\n",
+                                     (long long) dec_windows, (int) T, ql_sw_st0, ql_sw_busy0, ql_sw_busy(),
+                                     (long long) (swn - ql_sw_swapped_prev), asw_wait_ms, msd(tw0, tw1), msd(tw1, tw2), msd(tw2, tw3),
+                                     d.wait - ql_sw_prev.wait, d.pool - ql_sw_prev.pool, gms(0), gms(1), gms(2), gms(3),
+                                     (double) (lg.post_ns - ql_lag_prev.post_ns) / 1e6,
+                                     (unsigned long long) (lg.n[1] - ql_lag_prev.n[1]), (long long) (d.hits - ql_sw_prev.hits),
+                                     (long long) (d.misses - ql_sw_prev.misses), (long long) (d.pcie - ql_sw_prev.pcie),
+                                     ql_resup_ms - ql_resup_prev);
+                        ql_sw_prev = d;
+                        ql_lag_prev = lg;
+                        ql_resup_prev = ql_resup_ms;
+                        ql_sw_swapped_prev = swn;
+                    }
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
