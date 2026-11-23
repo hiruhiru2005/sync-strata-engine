@@ -285,12 +285,6 @@ inline bool ql_pf_e2() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_SRC"); return v != nullptr && (v[0] == 'e' || v[0] == 'E') && v[1] == '2'; }();
     return on;
 }
-// QuantLab (11/23) STRATA_QL_PF_THR=x (opt-in, 0 = off): a predicted expert whose router weight (the softmax over its token's
-// top-10, as the router gives it) is below x is not carried - its id goes to the host as -1, which the pick skips (E1 and E2)
-inline float ql_pf_thr() {
-    static const float thr = [] { const char* v = std::getenv("STRATA_QL_PF_THR"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
-    return thr;
-}
 // STRATA_GRAPH_PRIO: the capture and graph queries by CUDA version (13 renamed the edge-data forms: the same split as
 // verify_kernels.cu's and the PDL edge check above).  Nothing is returned for the edge data.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -2084,11 +2078,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     static const bool pf_memcpy = [] { const char* e = std::getenv("STRATA_QL_PF_MEMCPY"); return e != nullptr && e[0] == '1'; }();
                     // QuantLab (11/23) STRATA_QL_PF_SRC=e2: the window's first layer's ids in its parity's bank
                     const size_t pf_bank = ql_pf_e2() ? (size_t) (l & 1) * (size_t) max_t_ * (size_t) K : 0;
-                    if (!pf_memcpy && ql_pf_thr() > 0.0f) {   // QuantLab (11/23) STRATA_QL_PF_THR: the weak guesses as -1
-                        strata::kernels::ids_to_mapped_flag_thr((int32_t*) m_pf_ids_ + pf_bank + (size_t) tb * K, pf_ids_ + tb * K,
-                                                                pf_w_ + tb * K, ql_pf_thr(), (int) (n * K), m_pf_flag_,
-                                                                (uint32_t) ((l - lb_) * G + grp + 1), pf_cs_);
-                    } else if (!pf_memcpy) {
+                    if (!pf_memcpy) {
                         strata::kernels::ids_to_mapped_flag((int32_t*) m_pf_ids_ + pf_bank + (size_t) tb * K, pf_ids_ + tb * K, (int) (n * K),
                                                             m_pf_flag_, (uint32_t) ((l - lb_) * G + grp + 1), pf_cs_);
                     } else {
@@ -3273,12 +3263,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     try {
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wr1->data, pf_logits_, NE, N, NE, n, pf_cs_);
                         native_router_top10_multi(pf_logits_, pf_ids_ + tb * K, pf_w_ + tb * K, n, pf_cs_);
-                        if (ql_pf_thr() > 0.0f)
-                            strata::kernels::ids_to_mapped_flag_thr((int32_t*) m_pf_ids_ + bank + (size_t) tb * K, pf_ids_ + tb * K,
-                                                                    pf_w_ + tb * K, ql_pf_thr(), (int) (n * K), m_pf_flag_,
-                                                                    ring + (uint32_t) G, pf_cs_);
-                        else
-                            strata::kernels::ids_to_mapped_flag((int32_t*) m_pf_ids_ + bank + (size_t) tb * K, pf_ids_ + tb * K,
+                        strata::kernels::ids_to_mapped_flag((int32_t*) m_pf_ids_ + bank + (size_t) tb * K, pf_ids_ + tb * K,
                                                                 (int) (n * K), m_pf_flag_, ring + (uint32_t) G, pf_cs_);
                     } catch (const std::exception& e) { err = "verify ql prefetch e2: " + std::string(e.what()); return false; }
                 }
