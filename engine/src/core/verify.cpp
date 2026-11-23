@@ -119,6 +119,13 @@ bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev,
 
 namespace strata::core {
 
+// QuantLab (11/23) the step-end hook (ql_set_step_hook, below): set by the adaptive tier, read by every step
+namespace {
+std::atomic<QlStepHook> g_ql_step_hook{nullptr};
+std::atomic<void*> g_ql_step_ctx{nullptr};
+}  // namespace
+
+
 // QuantLab 11/8 STRATA_QL_GPU_AHEAD=1 (with STRATA_QL_DIRECT_AHEAD=N): the read-ahead's guess of layer l+1's experts
 // computed on the device right after layer l's own router (the same GEMV and top-10 with l+1's router weights, on l's MoE
 // input: what RouterLookahead computes on a CPU thread), handed to the host with the layer (ql_set_gpu_pred)
@@ -4653,6 +4660,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
+        // QuantLab (11/23) the step's end (ql_set_step_hook): after the step's own times are counted, before the next wait
+        if (const QlStepHook hk = g_ql_step_hook.load(std::memory_order_acquire)) hk(g_ql_step_ctx.load(std::memory_order_acquire));
     }
     // QuantLab (11/13) STRATA_QL_PREFETCH / PREDICT_STATS=2: every step's E0 landed before its doorbell (joined into the
     // main stream before the router), so the flags start the next window at 0 (a window launched ahead of this point
@@ -4923,6 +4932,11 @@ void Verifier::set_plan_slot(int grp) {
 // and the copy stream are synced (the GPU's last wait has passed, no host function behind the copies is left)
 void Verifier::pf_land_reset() {
     if (h_pfland_ != nullptr) *(volatile uint32_t*) h_pfland_ = 0;
+}
+
+void ql_set_step_hook(QlStepHook fn, void* ctx) {   // QuantLab (11/23): the context first, so a caller seeing fn sees it too
+    g_ql_step_ctx.store(ctx, std::memory_order_release);
+    g_ql_step_hook.store(fn, std::memory_order_release);
 }
 
 // Flag B only rises: a host function of an earlier layer may run after a later layer already raised it directly.

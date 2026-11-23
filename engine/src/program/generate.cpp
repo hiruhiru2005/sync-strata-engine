@@ -16665,6 +16665,81 @@ int main(int argc, char** argv) {
             (void) cudaStreamQuery(h.stream);
             h.used = true;
         };
+        // QuantLab (11/23 engine 2) STRATA_QL_SWAP_PACE=1 (sync-transfer-design-1123 8.7): a round's copies (back, then in) are
+        // not queued on the copy engine all at once - up to 96 x ~1.2 MB each way, ~4 ms, queued before the layers' own copies
+        // on the one copy engine of a WDDM card (flag B waited +2.2 ms a window during the copies back, +1.2 during the copies
+        // in).  They wait in `sp_q` and the verify step's end (ql_set_step_hook: the step's CPU rows are out, its own copies
+        // are past, the GPU runs the combine and the next layer's dense part, ~130+ us with the copy engine idle) issues
+        // STRATA_QL_SWAP_PACE_KB (default 2048, at least one copy) of them, in order; a home's event is recorded after its
+        // last copy.  a_ready sees the round busy while copies wait; a waiting a_ready (a drain: between requests, before a
+        // prompt lends slots) issues the rest itself.  The serial loop only (not --pipeline-windows 2, not the arena).
+        static const bool sp_on = [] { const char* v = std::getenv("STRATA_QL_SWAP_PACE"); return v != nullptr && v[0] == '1'; }();
+        struct SpItem { void* dst; const void* from; size_t bytes; cudaMemcpyKind kind; int home; bool mark; };
+        struct SpQueue {
+            std::mutex mu;
+            std::deque<SpItem> q;
+            std::atomic<int64_t> left{0};
+            size_t budget = 2048 * 1024;
+            std::function<void(const SpItem&)> issue;
+            int64_t pumps = 0, copies = 0, flushes = 0, flushed = 0;
+            void push(const SpItem& it) {
+                std::lock_guard<std::mutex> lk(mu);
+                q.push_back(it);
+                left.store((int64_t) q.size(), std::memory_order_release);
+            }
+            void pump() {   // a step's share: up to `budget` bytes, at least one copy; a home's mark goes with the copies before it
+                std::lock_guard<std::mutex> lk(mu);
+                size_t used = 0;
+                bool one = false;
+                while (!q.empty()) {
+                    const SpItem it = q.front();
+                    if (!it.mark && one && used + it.bytes > budget) break;
+                    q.pop_front();
+                    issue(it);
+                    if (!it.mark) { used += it.bytes; one = true; ++copies; }
+                }
+                ++pumps;
+                left.store((int64_t) q.size(), std::memory_order_release);
+            }
+            void flush() {   // all of it now (a drain)
+                std::lock_guard<std::mutex> lk(mu);
+                if (q.empty()) return;
+                while (!q.empty()) {
+                    const SpItem it = q.front();
+                    q.pop_front();
+                    issue(it);
+                    if (!it.mark) { ++copies; ++flushed; }
+                }
+                ++flushes;
+                left.store(0, std::memory_order_release);
+            }
+        };
+        SpQueue sp_q;
+        const bool sp_use = sp_on && !ahomes.empty() && !a_arena;
+        if (sp_use) {
+            if (const char* v = std::getenv("STRATA_QL_SWAP_PACE_KB")) sp_q.budget = (size_t) std::max(64L, std::atol(v)) * 1024;
+            sp_q.issue = [&](const SpItem& it) {
+                AHome& h = ahomes[(size_t) it.home];
+                if (it.mark) { a_mark(h); return; }
+                const strata::core::OnDevice on(h.dev);
+                if (const cudaError_t e = cudaMemcpyAsync(it.dst, it.from, it.bytes, it.kind, h.stream); e != cudaSuccess) {
+                    std::fprintf(stderr, "strata serve: adaptive tier: a paced copy (%s, %zu bytes, CUDA%d) failed: %s\n",
+                                 it.kind == cudaMemcpyDeviceToHost ? "back" : "in", it.bytes, h.dev, cudaGetErrorString(e));
+                    a_err = true;
+                }
+            };
+            strata::core::ql_set_step_hook(+[](void* c) {
+                SpQueue* q = static_cast<SpQueue*>(c);
+                if (q->left.load(std::memory_order_acquire) > 0) q->pump();
+            }, &sp_q);
+            std::fprintf(stderr, "strata serve: adaptive tier: paced copies (STRATA_QL_SWAP_PACE): %zu KiB a verify step\n",
+                         sp_q.budget / 1024);
+        }
+        struct SpUnhook {   // the hook goes before sp_q does (declared after it: destroyed first)
+            bool on;
+            ~SpUnhook() { if (on) strata::core::ql_set_step_hook(nullptr, nullptr); }
+        } sp_unhook{sp_use};
+        auto sp_paced = [&]() { return sp_use && !a_pl_idle; };   // the serial loop (the pipelined one queues at its gaps)
         auto a_pick = [&]() {   // step 1's choice (host work)
             struct C { float gain; int32_t layer, in, out; };
             std::vector<C> all;
@@ -16758,7 +16833,11 @@ int main(int argc, char** argv) {
                 for (const ASwap& w : aswaps) {
                     if (w.home != hi || !w.exchange) continue;
                     nib::guard_raw(w.layer, "the async adaptive tier's copy back (a_back)");
-                    if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.layer), h.cache->device_slot(w.slot),
+                    if (sp_paced()) {   // QuantLab (11/23) STRATA_QL_SWAP_PACE: to the verify steps' ends
+                        sp_q.push({src.exchange_buffer(w.j, w.layer), h.cache->device_slot(w.slot),
+                                   (size_t) strata::kernels::cpu::expert_layout().expert_bytes(w.layer, w.out),
+                                   cudaMemcpyDeviceToHost, hi, false});
+                    } else if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.layer), h.cache->device_slot(w.slot),
                                                               (size_t) strata::kernels::cpu::expert_layout().expert_bytes(w.layer, w.out),   // QuantLab: own size
                                                               cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
                         std::fprintf(stderr, "strata serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
@@ -16768,7 +16847,10 @@ int main(int argc, char** argv) {
                     any = true;
                 }
             }
-            if (any) a_mark(h);
+            if (any) {
+                if (sp_paced()) sp_q.push({nullptr, nullptr, 0, cudaMemcpyDefault, hi, true});
+                else a_mark(h);
+            }
         };
         auto a_from = [&](const ASwap& w) -> const uint8_t* {   // step 2: where `in` is copied from (host work)
             if (a_arena) {   // the arena's blob, pinned or not (a pageable one blocks the job thread, not the host)
@@ -16796,6 +16878,11 @@ int main(int argc, char** argv) {
             AHome& h = ahomes[(size_t) w.home];
             const strata::core::OnDevice on(h.dev);
             nib::guard_raw(w.layer, "the async adaptive tier's copy in (a_in_one)");
+            if (sp_paced()) {   // QuantLab (11/23) STRATA_QL_SWAP_PACE: to the verify steps' ends
+                sp_q.push({h.cache->device_slot(w.slot), b, (size_t) strata::kernels::cpu::expert_layout().expert_bytes(w.layer, w.in),
+                           cudaMemcpyHostToDevice, w.home, false});
+                return;
+            }
             if (const cudaError_t e = cudaMemcpyAsync(h.cache->device_slot(w.slot), b,
                                                       (size_t) strata::kernels::cpu::expert_layout().expert_bytes(w.layer, w.in),   // QuantLab: own size
                                                       cudaMemcpyHostToDevice, h.stream); e != cudaSuccess) {
@@ -16819,7 +16906,10 @@ int main(int argc, char** argv) {
                 }
             }
             for (size_t hi = 0; hi < ahomes.size(); ++hi)
-                if (used[hi]) a_mark(ahomes[hi]);
+                if (used[hi]) {
+                    if (sp_paced()) sp_q.push({nullptr, nullptr, 0, cudaMemcpyDefault, (int) hi, true});
+                    else a_mark(ahomes[hi]);
+                }
         };
         auto a_post_batch = [&]() {   // step 2: the next batch of copies in goes to the job thread (all of them but for the arena's cap)
             a_rng.next_batch(aswaps.size(), a_batch);
@@ -16840,6 +16930,10 @@ int main(int argc, char** argv) {
         auto a_ready = [&](bool wait) -> bool {   // the job and its copies are done
             if (wait) ajob->wait();
             else if (!ajob->idle()) return false;
+            if (sp_use) {   // QuantLab (11/23) STRATA_QL_SWAP_PACE: copies still waiting for a verify step (a drain sends them)
+                if (wait) sp_q.flush();
+                else if (sp_q.left.load(std::memory_order_acquire) > 0) return false;
+            }
             for (AHome& h : ahomes)
                 if (h.used) {
                     const strata::core::OnDevice on(h.dev);
@@ -16849,9 +16943,10 @@ int main(int argc, char** argv) {
                 }
             return true;
         };
-        auto ql_sw_busy = [&]() -> int {   // QuantLab (11/23) STRATA_QL_SWAP_TIMING: bit 0 the job busy, bit 1 copies in flight
-            if (!ajob) return 0;
+        auto ql_sw_busy = [&]() -> int {   // QuantLab (11/23) STRATA_QL_SWAP_TIMING: bit 0 the job busy, bit 1 copies in flight,
+            if (!ajob) return 0;                // bit 2 paced copies waiting for a verify step (STRATA_QL_SWAP_PACE)
             int b = ajob->idle() ? 0 : 1;
+            if (sp_use && sp_q.left.load(std::memory_order_acquire) > 0) b |= 4;
             for (AHome& h : ahomes)
                 if (h.used) {
                     const strata::core::OnDevice on(h.dev);
@@ -25657,6 +25752,9 @@ int main(int argc, char** argv) {
                 if (a_arena)
                     std::fprintf(stderr, " (arena, copy-in only, batch %zu, wait %d, pick %s %.2f ms/round)\n", a_batch,
                                  (int) a_wait, a_inline ? "inline" : "on the job", a_rounds > 0 ? a_pick_ms / (double) a_rounds : 0.0);
+                else if (sp_use)   // QuantLab (11/23) STRATA_QL_SWAP_PACE, cumulative
+                    std::fprintf(stderr, " (paced: %lld copies in %lld verify steps, %lld of them sent by %lld drains)\n",
+                                 (long long) sp_q.copies, (long long) sp_q.pumps, (long long) sp_q.flushed, (long long) sp_q.flushes);
                 else
                     std::fprintf(stderr, "\n");
             }

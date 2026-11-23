@@ -94,6 +94,13 @@ struct VerifyHits {
     int64_t blob = 0;
 };
 
+/// QuantLab (11/23 engine 2) the verify step's end: the step loop calls `fn(ctx)` right after it publishes a step's CPU rows
+/// (the CPU-rows flag), on its own thread, before it waits for the next doorbell - the host is idle and the copy engine is past
+/// this step's own copies while the GPU runs the combine and the next layer's dense part.  The asynchronous adaptive tier's
+/// paced copies (STRATA_QL_SWAP_PACE) go out there.  Null (the default): nothing is called.  One hook for the process.
+using QlStepHook = void (*)(void* ctx);
+void ql_set_step_hook(QlStepHook fn, void* ctx);
+
 class Verifier {
 public:
     Verifier() = default;
