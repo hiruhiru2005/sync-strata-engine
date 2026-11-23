@@ -5535,6 +5535,13 @@ int main(int argc, char** argv) {
     // 2-5 tokens, so the adaptive tier (one swap round per adapt_every VERIFY rounds) learned the text 2-5 times slower per
     // token.  For the first STRATA_SPEC_ADAPT_WARM rounds it swaps every STRATA_SPEC_ADAPT_EVERY rounds (set per card by
     // nv_defaults, where measured); later the normal interval.  An explicit --adapt-every is kept as it is.
+    // QuantLab (11/23 engine 2) STRATA_QL_ADAPT_EVERY=N: as --adapt-every N, for an A/B through the daily launcher (which takes
+    // --env but no engine arguments); a large N (1000000) leaves the adaptive tier without rounds (sync-transfer-design stage 1)
+    if (const char* v = std::getenv("STRATA_QL_ADAPT_EVERY"); v != nullptr && std::atoi(v) > 0) {
+        o.adapt_every = std::atoi(v);
+        o.adapt_every_given = true;
+        std::fprintf(stderr, "strata ql adapt every: %d windows (STRATA_QL_ADAPT_EVERY)\n", o.adapt_every);
+    }
     if (!o.adapt_every_given && o.spec >= 2 && o.adapt_every > 0) {
         const char* e = std::getenv("STRATA_SPEC_ADAPT_EVERY");
         const char* w = std::getenv("STRATA_SPEC_ADAPT_WARM");
