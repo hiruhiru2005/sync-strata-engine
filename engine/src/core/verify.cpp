@@ -275,6 +275,22 @@ inline bool ql_pf_e1() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_SRC"); return v != nullptr && (v[0] == 'e' || v[0] == 'E') && v[1] == '1'; }();
     return on;
 }
+// QuantLab (11/23) STRATA_QL_PF_SRC=e2 (opt-in, off by default; type B changes the output as E0 / E1 do): layer l+1's guess made
+// during layer l's waits - layer l's MoE input (mixed_, the router's own input) through layer l+1's router (STRATA_QL_GPU_AHEAD's
+// arithmetic) on the prefetch stream, forked after layer l's VRAM groups (stamp 20: the GPU then only waits for flag B and the CPU
+// rows) and joined at the end of post(l): nothing is added to the layer's front half, and layer l+1's ids land about a layer
+// before its doorbell, so the host issues its copies as it enters that step.  The window's first layer keeps E1 (the attention-
+// side router).  The ids and the prefetch slots go by layer parity (two banks): layer l+1's are written while layer l's are read.
+inline bool ql_pf_e2() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_SRC"); return v != nullptr && (v[0] == 'e' || v[0] == 'E') && v[1] == '2'; }();
+    return on;
+}
+// QuantLab (11/23) STRATA_QL_PF_THR=x (opt-in, 0 = off): a predicted expert whose router weight (the softmax over its token's
+// top-10, as the router gives it) is below x is not carried - its id goes to the host as -1, which the pick skips (E1 and E2)
+inline float ql_pf_thr() {
+    static const float thr = [] { const char* v = std::getenv("STRATA_QL_PF_THR"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
+    return thr;
+}
 // STRATA_GRAPH_PRIO: the capture and graph queries by CUDA version (13 renamed the edge-data forms: the same split as
 // verify_kernels.cu's and the PDL edge check above).  Nothing is returned for the edge data.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -1195,7 +1211,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (h_qe_flag_ != nullptr) *(volatile uint32_t*) h_qe_flag_ = 0;
     // QuantLab (11/13) STRATA_QL_PREFETCH=m: E0's ids and its landed flag (mapped)
     pf_m_ = ql_prefetch_m();
-    if (pf_m_ > 0 && (!mapped(T * K * 4, (void**) &h_pf_ids_, (void**) &m_pf_ids_) ||
+    if (pf_m_ > 0 && (!mapped((ql_pf_e2() ? 2 : 1) * T * K * 4, (void**) &h_pf_ids_, (void**) &m_pf_ids_) ||   // e2: two banks
                       !mapped(64, (void**) &h_pf_flag_, (void**) &m_pf_flag_) ||
                       (ql_pf_land() && !mapped(64, (void**) &h_pfland_, (void**) &m_pfland_)))) {
         err = "verify: mapped prefetch allocation failed " + strata::core::pin_exhausted_hint();
@@ -1375,7 +1391,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             pf_mixed_ = b.take<float>(T * N); pf_xn_ = b.take<float>(T * HC * N);
             pf_lo_ = b.take<float>(T * (uint64_t) g.hc_lr); pf_rs_ = b.take<float>(T * HC); pf_inj_ = b.take<float>(T * HC);
             pf_logits_ = b.take<float>(T * (uint64_t) g.n_expert); pf_w_ = b.take<float>(T * K); pf_ids_ = b.take<int32_t>(T * K);
-            pf_slots_ = b.take<uint8_t>(2 * (uint64_t) pf_m_ * strata::kernels::cpu::expert_layout().max_blob);
+            pf_slots_ = b.take<uint8_t>((ql_pf_e2() ? 4 : 2) * (uint64_t) pf_m_ * strata::kernels::cpu::expert_layout().max_blob);   // e2: by parity
         }
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
@@ -1539,7 +1555,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess &&
                 cudaStreamCreateWithPriority(&pf_cs_, cudaStreamNonBlocking, hi) == cudaSuccess) {
                 std::fprintf(stderr, "strata ql prefetch: E0's stream at priority %d (the device's highest; its lowest %d)%s\n", hi, lo,
-                             ql_pf_e1() ? ", E0 = the router on the attention-side mixed (STRATA_QL_PF_SRC=e1)" : "");
+                             ql_pf_e2() ? ", E2 = layer l+1's guess in layer l's waits (STRATA_QL_PF_SRC=e2; the window's first layer E1)"
+                             : ql_pf_e1() ? ", E0 = the router on the attention-side mixed (STRATA_QL_PF_SRC=e1)" : "");
                 return cudaSuccess;
             }
             (void) cudaGetLastError();
@@ -2065,11 +2082,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // QuantLab (11/23): the ids by a kernel into the mapped buffer and the flag after them (no memcpy node:
                     // the 0.1.4 form stopped Windows windows, #267); STRATA_QL_PF_MEMCPY=1 keeps that form
                     static const bool pf_memcpy = [] { const char* e = std::getenv("STRATA_QL_PF_MEMCPY"); return e != nullptr && e[0] == '1'; }();
-                    if (!pf_memcpy) {
-                        strata::kernels::ids_to_mapped_flag((int32_t*) m_pf_ids_ + (size_t) tb * K, pf_ids_ + tb * K, (int) (n * K),
+                    // QuantLab (11/23) STRATA_QL_PF_SRC=e2: the window's first layer's ids in its parity's bank
+                    const size_t pf_bank = ql_pf_e2() ? (size_t) (l & 1) * (size_t) max_t_ * (size_t) K : 0;
+                    if (!pf_memcpy && ql_pf_thr() > 0.0f) {   // QuantLab (11/23) STRATA_QL_PF_THR: the weak guesses as -1
+                        strata::kernels::ids_to_mapped_flag_thr((int32_t*) m_pf_ids_ + pf_bank + (size_t) tb * K, pf_ids_ + tb * K,
+                                                                pf_w_ + tb * K, ql_pf_thr(), (int) (n * K), m_pf_flag_,
+                                                                (uint32_t) ((l - lb_) * G + grp + 1), pf_cs_);
+                    } else if (!pf_memcpy) {
+                        strata::kernels::ids_to_mapped_flag((int32_t*) m_pf_ids_ + pf_bank + (size_t) tb * K, pf_ids_ + tb * K, (int) (n * K),
                                                             m_pf_flag_, (uint32_t) ((l - lb_) * G + grp + 1), pf_cs_);
                     } else {
-                        if (cudaMemcpyAsync(h_pf_ids_ + (size_t) tb * K, pf_ids_ + tb * K, (size_t) n * K * sizeof(int32_t),
+                        if (cudaMemcpyAsync(h_pf_ids_ + pf_bank + (size_t) tb * K, pf_ids_ + tb * K, (size_t) n * K * sizeof(int32_t),
                                             cudaMemcpyDeviceToHost, pf_cs_) != cudaSuccess) {
                             err = "verify ql prefetch: the ids' copy failed";
                             return false;
@@ -2083,7 +2106,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
         };
         const bool pf_late = ql_pf_late() && ql_pf_e1();
-        if (!pf_late && !pf_launch()) return false;
+        // QuantLab (11/23) STRATA_QL_PF_SRC=e2: past the window's first layer this layer's guess was made during the last one's waits
+        if (!pf_late && !(ql_pf_e2() && l > lb_) && !pf_launch()) return false;
         // QuantLab (11/13) STRATA_QL_PREDICT_STATS=2: the early routing, for the plan's counters only (nothing else reads
         // it; the buffers exist only under the flag, so no node is added without it).  E0 = this layer's FFN-side
         // hyper-connection read (the router's own norm and mix, apply off: R is not written) of the entrance residual R -
@@ -3146,6 +3170,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         float* parts_out = parts_ + (size_t) tb * K * N;
         const auto& lay = strata::kernels::cpu::expert_layout();
+        bool e2_forked = false;   // QuantLab (11/23) STRATA_QL_PF_SRC=e2: layer l+1's guess forked below, joined at the end
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
         // `vram`: the groups point into this GPU's expert slots - a layer STRATA_EXPERT_NIBBLE converted holds its
@@ -3235,6 +3260,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
+            // QuantLab (11/23) STRATA_QL_PF_SRC=e2: layer l+1's guess on the prefetch stream while this group waits for flag B and
+            // the CPU rows - layer l's MoE input (mixed_, untouched until pre(l + 1) rereads it) through layer l+1's router; its ids
+            // into the mapped bank of l+1's parity and the flag = l+1's step (ring + G).  Joined at the end of post(l).
+            if (ql_pf_e2() && pf_m_ > 0 && pf_ids_ != nullptr && h_pf_flag_ != nullptr && !batch_rec_ && l + 1 < le_ && n >= 1 &&
+                n <= kFusedGrMaxT && NE == 512 && K == 10 && native_router_enabled()) {
+                const LayerView vn(wt, l + 1);
+                if (const WeightRef* wr1 = vn.get("ffn_gate_inp.weight"); wr1 != nullptr) {
+                    if (!branch(pf_fork_, cs, pf_cs_, "fork (prefetch e2)")) return false;
+                    e2_forked = true;
+                    const size_t bank = (size_t) ((l + 1) & 1) * (size_t) max_t_ * (size_t) K;
+                    try {
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wr1->data, pf_logits_, NE, N, NE, n, pf_cs_);
+                        native_router_top10_multi(pf_logits_, pf_ids_ + tb * K, pf_w_ + tb * K, n, pf_cs_);
+                        if (ql_pf_thr() > 0.0f)
+                            strata::kernels::ids_to_mapped_flag_thr((int32_t*) m_pf_ids_ + bank + (size_t) tb * K, pf_ids_ + tb * K,
+                                                                    pf_w_ + tb * K, ql_pf_thr(), (int) (n * K), m_pf_flag_,
+                                                                    ring + (uint32_t) G, pf_cs_);
+                        else
+                            strata::kernels::ids_to_mapped_flag((int32_t*) m_pf_ids_ + bank + (size_t) tb * K, pf_ids_ + tb * K,
+                                                                (int) (n * K), m_pf_flag_, ring + (uint32_t) G, pf_cs_);
+                    } catch (const std::exception& e) { err = "verify ql prefetch e2: " + std::string(e.what()); return false; }
+                }
+            }
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
@@ -3367,6 +3415,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else if (cvec().covers(l)) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
+        // QuantLab (11/23) STRATA_QL_PF_SRC=e2: back before pre(l + 1) rewrites mixed_ (the guess ended long before: it ran in the waits)
+        if (e2_forked && !branch(pf_join_, pf_cs_, cs, "join (prefetch e2)")) return false;
         return true;
     };
 
@@ -4411,7 +4461,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const uint8_t* srcs[kQlPrefetchMax];
             size_t bytes[kQlPrefetchMax];
             uint8_t unp[kQlPrefetchMax] = {};
-            pf_n = ql_prefetch_pick(l, h_pf_ids_ + (size_t) tb * ss.k, n, (int) ss.k, pf_m_, pf_ex, srcs, bytes,
+            // QuantLab (11/23) STRATA_QL_PF_SRC=e2: the ids and the slots by this layer's parity (layer l+1's are written meanwhile)
+            const size_t pf_bank = ql_pf_e2() ? (size_t) (l & 1) * (size_t) max_t_ * (size_t) ss.k : 0;
+            const size_t pf_sbank = ql_pf_e2() ? (size_t) (l & 1) * 2 : 0;
+            pf_n = ql_prefetch_pick(l, h_pf_ids_ + pf_bank + (size_t) tb * ss.k, n, (int) ss.k, pf_m_, pf_ex, srcs, bytes,
                                     h_pfb_ != nullptr ? unp : nullptr);
             const size_t mb = strata::kernels::cpu::expert_layout().max_blob;
             int nb = 0;
@@ -4420,7 +4473,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 QlPfJob j;
                 j.n = pf_n;
                 for (int i = 0; i < pf_n; ++i) {
-                    uint8_t* dst = pf_slots_ + ((size_t) grp * (size_t) pf_m_ + (size_t) i) * mb;
+                    uint8_t* dst = pf_slots_ + ((pf_sbank + (size_t) grp) * (size_t) pf_m_ + (size_t) i) * mb;
                     pf_ptr[i] = (unsigned long long) dst;
                     j.dst[i] = dst;
                     j.src[i] = srcs[i];
@@ -4434,7 +4487,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return;
             }
             for (int i = 0; i < pf_n; ++i) {
-                uint8_t* dst = pf_slots_ + ((size_t) grp * (size_t) pf_m_ + (size_t) i) * mb;
+                uint8_t* dst = pf_slots_ + ((pf_sbank + (size_t) grp) * (size_t) pf_m_ + (size_t) i) * mb;
                 pf_ptr[i] = (unsigned long long) dst;
                 const void* from = srcs[i];
                 if (unp[i] && h_pfb_ != nullptr) {   // QuantLab (11/23) STRATA_QL_PF_BOUNCE: through the ring (bank by layer parity:
