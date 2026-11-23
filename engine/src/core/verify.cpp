@@ -123,6 +123,11 @@ namespace strata::core {
 namespace {
 std::atomic<QlStepHook> g_ql_step_hook{nullptr};
 std::atomic<void*> g_ql_step_ctx{nullptr};
+std::atomic<QlCopyHook> g_ql_copy_hook{nullptr};   // QuantLab (11/24) ql_set_copy_hook
+std::atomic<void*> g_ql_copy_ctx{nullptr};
+inline void ql_copy_hook_call(int phase) {
+    if (const QlCopyHook hk = g_ql_copy_hook.load(std::memory_order_acquire)) hk(g_ql_copy_ctx.load(std::memory_order_acquire), phase);
+}
 }  // namespace
 
 
@@ -4939,6 +4944,11 @@ void ql_set_step_hook(QlStepHook fn, void* ctx) {   // QuantLab (11/23): the con
     g_ql_step_hook.store(fn, std::memory_order_release);
 }
 
+void ql_set_copy_hook(QlCopyHook fn, void* ctx) {   // QuantLab (11/24)
+    g_ql_copy_ctx.store(ctx, std::memory_order_release);
+    g_ql_copy_hook.store(fn, std::memory_order_release);
+}
+
 // Flag B only rises: a host function of an earlier layer may run after a later layer already raised it directly.
 void Verifier::raise_flag(uint32_t* flag, uint32_t value) { strata::core::flag_raise_max(flag, value); }
 
@@ -5156,6 +5166,7 @@ void Verifier::ql_pf_stop() {
 }
 
 void Verifier::ql_dma_submit(const QlDmaJob& j) {
+    if (j.n > 0) ql_copy_hook_call(0);   // QuantLab (11/24) ql_set_copy_hook: before the step's own copies
     if (j.n > 0) {
         void* d[16] = {};
         const void* s[16] = {};
@@ -5179,9 +5190,11 @@ void Verifier::ql_dma_submit(const QlDmaJob& j) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         (void) cudaStreamQuery(copy_);   // WDDM keeps a stream's work in the driver until something pushes it (#267)
 #endif
+        if (j.n > 0) ql_copy_hook_call(1);   // QuantLab (11/24): after the step's own copies and its flag-B raise
         return;
     }
     strata::kernels::set_flag_on_stream(m_flagB_, j.want, (void*) copy_);
+    if (j.n > 0) ql_copy_hook_call(1);
 }
 
 void Verifier::ql_dma_loop() {

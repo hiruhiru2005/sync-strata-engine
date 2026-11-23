@@ -100,6 +100,13 @@ struct VerifyHits {
 /// paced copies (STRATA_QL_SWAP_PACE) go out there.  Null (the default): nothing is called.  One hook for the process.
 using QlStepHook = void (*)(void* ctx);
 void ql_set_step_hook(QlStepHook fn, void* ctx);
+/// QuantLab (11/24 engine 2) the step's own copies: the DMA thread (STRATA_QL_DMA_THREAD0, or the verify thread without it)
+/// calls `fn(ctx, 0)` right before it queues a step's own copies on the copy stream and `fn(ctx, 1)` right after the copies and
+/// the step's flag-B raise are queued.  The adaptive tier's paced copies count, at 0, whether one of theirs is still running
+/// (the step's own copies queue behind it), and STRATA_QL_SWAP_PACE=2 issues its share at 1 (the copy engine is past the step's
+/// own copies; the GPU has the PCIe groups, the CPU rows' wait, the combine and the next dense part ahead).  Null: nothing.
+using QlCopyHook = void (*)(void* ctx, int phase);
+void ql_set_copy_hook(QlCopyHook fn, void* ctx);
 
 class Verifier {
 public:

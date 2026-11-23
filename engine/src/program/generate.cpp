@@ -16673,7 +16673,11 @@ int main(int argc, char** argv) {
         // STRATA_QL_SWAP_PACE_KB (default 2048, at least one copy) of them, in order; a home's event is recorded after its
         // last copy.  a_ready sees the round busy while copies wait; a waiting a_ready (a drain: between requests, before a
         // prompt lends slots) issues the rest itself.  The serial loop only (not --pipeline-windows 2, not the arena).
-        static const bool sp_on = [] { const char* v = std::getenv("STRATA_QL_SWAP_PACE"); return v != nullptr && v[0] == '1'; }();
+        // QuantLab (11/24) STRATA_QL_SWAP_PACE=2: the share goes out right after a step's own copies and its flag-B raise
+        // (ql_set_copy_hook, the DMA thread), and at the step's end only when that step had no own copies.  Either mode counts
+        // the steps whose own copies were queued while a paced copy still ran (an event after each share; the stats line).
+        static const int sp_mode = [] { const char* v = std::getenv("STRATA_QL_SWAP_PACE"); return v != nullptr ? std::atoi(v) : 0; }();
+        static const bool sp_on = sp_mode == 1 || sp_mode == 2;
         struct SpItem { void* dst; const void* from; size_t bytes; cudaMemcpyKind kind; int home; bool mark; };
         struct SpQueue {
             std::mutex mu;
@@ -16681,7 +16685,11 @@ int main(int argc, char** argv) {
             std::atomic<int64_t> left{0};
             size_t budget = 2048 * 1024;
             std::function<void(const SpItem&)> issue;
+            std::function<void()> after;   // the event after a share (QuantLab 11/24)
             int64_t pumps = 0, copies = 0, flushes = 0, flushed = 0;
+            std::atomic<int64_t> own_steps{0}, behind{0}, dma_pumps{0};   // steps with own copies; of them queued behind a paced copy
+            std::atomic<bool> stepped{false};   // (mode 2) a share went out at this step's own copies
+            int mode = 1;
             void push(const SpItem& it) {
                 std::lock_guard<std::mutex> lk(mu);
                 q.push_back(it);
@@ -16698,6 +16706,7 @@ int main(int argc, char** argv) {
                     issue(it);
                     if (!it.mark) { used += it.bytes; one = true; ++copies; }
                 }
+                if (one && after) after();
                 ++pumps;
                 left.store((int64_t) q.size(), std::memory_order_release);
             }
@@ -16728,16 +16737,48 @@ int main(int argc, char** argv) {
                     a_err = true;
                 }
             };
+            sp_q.mode = sp_mode;
+            {   // QuantLab (11/24): the event after each share, on home 0's stream (one card; a split's later homes are not timed)
+                const strata::core::OnDevice on(ahomes[0].dev);
+                static cudaEvent_t sp_ev = nullptr;
+                static std::atomic<bool> sp_ev_set{false};
+                if (sp_ev == nullptr && cudaEventCreateWithFlags(&sp_ev, cudaEventDisableTiming) != cudaSuccess) sp_ev = nullptr;
+                if (sp_ev != nullptr) {
+                    sp_q.after = [&ahomes]() {
+                        if (cudaEventRecord(sp_ev, ahomes[0].stream) == cudaSuccess) sp_ev_set.store(true, std::memory_order_release);
+                    };
+                    strata::core::ql_set_copy_hook(+[](void* c, int phase) {
+                        SpQueue* q = static_cast<SpQueue*>(c);
+                        if (phase == 0) {   // before a step's own copies: is a paced copy still running?
+                            q->own_steps.fetch_add(1, std::memory_order_relaxed);
+                            if (sp_ev_set.load(std::memory_order_acquire) && cudaEventQuery(sp_ev) == cudaErrorNotReady)
+                                q->behind.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        if (q->mode == 2 && q->left.load(std::memory_order_acquire) > 0) {   // after them: mode 2's share
+                            q->pump();
+                            q->dma_pumps.fetch_add(1, std::memory_order_relaxed);
+                            q->stepped.store(true, std::memory_order_release);
+                        }
+                    }, &sp_q);
+                }
+            }
             strata::core::ql_set_step_hook(+[](void* c) {
                 SpQueue* q = static_cast<SpQueue*>(c);
+                if (q->mode == 2 && q->stepped.exchange(false, std::memory_order_acq_rel)) return;   // its share went out already
                 if (q->left.load(std::memory_order_acquire) > 0) q->pump();
             }, &sp_q);
-            std::fprintf(stderr, "strata serve: adaptive tier: paced copies (STRATA_QL_SWAP_PACE): %zu KiB a verify step\n",
-                         sp_q.budget / 1024);
+            std::fprintf(stderr, "strata serve: adaptive tier: paced copies (STRATA_QL_SWAP_PACE=%d: %s): %zu KiB a verify step\n",
+                         sp_mode, sp_mode == 2 ? "after a step's own copies, else at its end" : "at a verify step's end", sp_q.budget / 1024);
         }
-        struct SpUnhook {   // the hook goes before sp_q does (declared after it: destroyed first)
+        struct SpUnhook {   // the hooks go before sp_q does (declared after it: destroyed first)
             bool on;
-            ~SpUnhook() { if (on) strata::core::ql_set_step_hook(nullptr, nullptr); }
+            ~SpUnhook() {
+                if (on) {
+                    strata::core::ql_set_step_hook(nullptr, nullptr);
+                    strata::core::ql_set_copy_hook(nullptr, nullptr);
+                }
+            }
         } sp_unhook{sp_use};
         auto sp_paced = [&]() { return sp_use && !a_pl_idle; };   // the serial loop (the pipelined one queues at its gaps)
         auto a_pick = [&]() {   // step 1's choice (host work)
@@ -25753,8 +25794,11 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, " (arena, copy-in only, batch %zu, wait %d, pick %s %.2f ms/round)\n", a_batch,
                                  (int) a_wait, a_inline ? "inline" : "on the job", a_rounds > 0 ? a_pick_ms / (double) a_rounds : 0.0);
                 else if (sp_use)   // QuantLab (11/23) STRATA_QL_SWAP_PACE, cumulative
-                    std::fprintf(stderr, " (paced: %lld copies in %lld verify steps, %lld of them sent by %lld drains)\n",
-                                 (long long) sp_q.copies, (long long) sp_q.pumps, (long long) sp_q.flushed, (long long) sp_q.flushes);
+                    std::fprintf(stderr, " (paced: %lld copies in %lld verify steps (%lld at a step's own copies), %lld of them sent by "
+                                         "%lld drains; steps whose own copies queued behind a paced copy: %lld of %lld)\n",
+                                 (long long) sp_q.copies, (long long) sp_q.pumps, (long long) sp_q.dma_pumps.load(),
+                                 (long long) sp_q.flushed, (long long) sp_q.flushes, (long long) sp_q.behind.load(),
+                                 (long long) sp_q.own_steps.load());
                 else
                     std::fprintf(stderr, "\n");
             }
