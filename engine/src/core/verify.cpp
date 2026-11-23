@@ -527,6 +527,17 @@ bool ql_dma_thread_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_DMA_THREAD"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// QuantLab (11/23) STRATA_QL_DMA_THREAD0=1 (opt-in, off by default; nothing computed changes): the same DMA thread with
+// STRATA_QL_DMA_GPUFLAG=0 (Windows' default) - the thread issues a step's copies and the host function that raises flag B
+// behind them on the copy stream, so the verifier's thread goes straight on to the activations and the CPU pool.  The
+// HOSTSPLIT line of the shipped form (RTX 3080): the copies' call took 14-19 us a layer on that thread, between the GPU
+// plan's publish and the pool's start (the CPU's share is the long path at the auto share).  Flag B keeps its meaning: a
+// step's flag is raised after its own copies land; a step with none raises it at once as before (the GPU is past the
+// earlier steps' waits by then - their doorbells come after them).
+bool ql_dma_thread0_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_DMA_THREAD0"); return v != nullptr && v[0] == '1'; }();
+    return on && !ql_dma_gpuflag();
+}
 
 // QuantLab (11/15) STRATA_QL_FLAGB_SKIP0=1 (B): a layer that sends no PCIe expert raises no flag B (with
 // STRATA_QL_DMA_GPUFLAG and --pcie-mode dma that is a set_flag kernel on the copy stream, ~14 us of host time a layer, and
@@ -4760,7 +4771,7 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     if (ql_flagb_skip0_on()) g_ql_flagb_calls.fetch_add(1, std::memory_order_relaxed);
     v->copy_used_ = true;
     uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
-    if (ql_dma_gpuflag() && ql_dma_thread_on() && n <= 16) {       // QuantLab (11/9): the DMA thread submits them
+    if (((ql_dma_gpuflag() && ql_dma_thread_on()) || ql_dma_thread0_on()) && n <= 16) {   // QuantLab (11/9, 11/23 THREAD0): the DMA thread
         QlDmaJob j;
         j.stage = stage;
         j.n = n;
@@ -4842,6 +4853,18 @@ void Verifier::ql_dma_submit(const QlDmaJob& j) {
             release_gpu_waits(5000);
             std::abort();
         }
+    }
+    if (ql_dma_thread0_on()) {   // QuantLab (11/23) STRATA_QL_DMA_THREAD0: fetch_dma's host-function raise, from this thread
+        // (the record outlives the call: 64 steps of slack; the copy stream runs the functions in order, a step's soon after)
+        static FlagSet sets[64];
+        FlagSet& fs = sets[j.want % 64];
+        fs.flag = h_flagB_;
+        fs.value = j.want;
+        cudaLaunchHostFunc(copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        (void) cudaStreamQuery(copy_);   // WDDM keeps a stream's work in the driver until something pushes it (#267)
+#endif
+        return;
     }
     strata::kernels::set_flag_on_stream(m_flagB_, j.want, (void*) copy_);
 }
