@@ -62,4 +62,13 @@ bool cvec_tables(const float** dir, const float** s, const int** on);
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
                 int64_t inj_ld, bool write, void* stream);
 
+/// QuantLab (11/24) STRATA_QL_CVEC2=FILE (opt-in, project mode only; the loader in generate.cpp): a second direction per
+/// layer, `dir2` n_layers x n_embd already unit and orthogonal to the first on the host, `s2` n_layers (1, or 0 = none).
+/// Every `cvec_apply` then also projects it out, in its own kernel right after the first's, on the layers both steer:
+///   h <- h - s2_l (h . u_l) u_l          (the first's request flag switches both)
+/// Without it (nothing uploaded) `cvec_apply` launches only the first kernel, as before.  Call after `cvec_upload`.
+/// Refused with the prompt path's STRATA_CVEC_FUSE=1 (its fused kernel applies only the first direction).
+bool cvec2_upload(const std::vector<float>& dir2, const std::vector<float>& s2, std::string& err);
+bool cvec2_loaded();
+
 }  // namespace strata::kernels

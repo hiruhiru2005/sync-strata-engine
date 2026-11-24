@@ -3,6 +3,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -23,9 +24,27 @@ int cur_device() {
     if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kDevices) d = 0;
     return d;
 }
+// QuantLab (11/24) STRATA_QL_CVEC2: the second direction's tables (empty host copies = none, nothing launched)
+struct DevTables2 { float* dir = nullptr; float* s = nullptr; };
+DevTables2 g_dev2[kDevices];
+std::vector<float> g_dir2_host, g_s2_host;
+bool upload2_here(std::string& err) {
+    if (g_dir2_host.empty()) return true;
+    DevTables2& t = g_dev2[cur_device()];
+    if (t.dir != nullptr) return true;
+    if (cudaMalloc(&t.dir, g_dir2_host.size() * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&t.s, g_s2_host.size() * sizeof(float)) != cudaSuccess ||
+        cudaMemcpy(t.dir, g_dir2_host.data(), g_dir2_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(t.s, g_s2_host.data(), g_s2_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "control vector 2: device allocation failed";
+        t = DevTables2{};
+        return false;
+    }
+    return true;
+}
 bool upload_here(std::string& err) {
     DevTables& t = g_dev[cur_device()];
-    if (t.dir != nullptr) return true;
+    if (t.dir != nullptr) return upload2_here(err);
     const int flag = g_on_host ? 1 : 0;
     if (cudaMalloc(&t.dir, g_dir_host.size() * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&t.s, g_s_host.size() * sizeof(float)) != cudaSuccess || cudaMalloc(&t.on, sizeof(int)) != cudaSuccess ||
@@ -36,7 +55,7 @@ bool upload_here(std::string& err) {
         t = DevTables{};
         return false;
     }
-    return true;
+    return upload2_here(err);
 }
 
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
@@ -91,6 +110,46 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
             if (steer) xv = mode == 0 ? fmaf(-dot, v[d], xv) : xv + v[d];
             r[d] = xv;
         }
+    }
+}
+
+// QuantLab (11/24) STRATA_QL_CVEC2: the second direction, after cvec_kernel on the same stack (any pending write is done by
+// then): one block per (stream, token), h <- h - s2 (h . u) u where the first steers this layer and the request is on
+__global__ void cvec2_kernel(float* __restrict__ R, const float* __restrict__ dir2, const float* __restrict__ s2_l,
+                             const float* __restrict__ s_l, const int* __restrict__ on, int64_t layer, int n, int64_t r_ld) {
+    const float s2 = s2_l[layer];
+    if (*on == 0 || s_l[layer] == 0.0f || s2 == 0.0f) return;   // uniform over the block
+    const int c = blockIdx.x;
+    const int64_t t = blockIdx.y;
+    float* r = R + t * r_ld + (int64_t) c * n;
+    const float* u = dir2 + layer * n;
+    float x[MAXK];
+    float dot = 0.0f;
+#pragma unroll
+    for (int k = 0; k < MAXK; ++k) {
+        const int d = threadIdx.x + k * THREADS;
+        if (d < n) {
+            x[k] = r[d];
+            dot = fmaf(x[k], u[d], dot);
+        }
+    }
+    __shared__ float part[THREADS / 32];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float p = threadIdx.x < THREADS / 32 ? part[threadIdx.x] : 0.0f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+        if (threadIdx.x == 0) part[0] = p;
+    }
+    __syncthreads();
+    dot = part[0] * s2;
+#pragma unroll
+    for (int k = 0; k < MAXK; ++k) {
+        const int d = threadIdx.x + k * THREADS;
+        if (d < n) r[d] = fmaf(-dot, u[d], x[k]);
     }
 }
 
@@ -169,6 +228,38 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
                                                             (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
                                                             inj, inj_ld, write ? 1 : 0);
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
+    if (g_dir2_host.empty() || g_cvec.mode != 0) return;   // QuantLab (11/24) STRATA_QL_CVEC2: only when loaded
+    const DevTables2& t2 = g_dev2[cur_device()];
+    if (t2.dir == nullptr) throw std::runtime_error("cvec_apply: the second direction is not on this device (cvec_replicate)");
+    cvec2_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t2.dir, t2.s, t.s, t.on, layer, (int) g_cvec.n_embd, r_ld);
+    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: the second direction's launch failed");
 }
+
+bool cvec2_upload(const std::vector<float>& dir2, const std::vector<float>& s2, std::string& err) {
+    if (!g_cvec.loaded() || g_cvec.mode != 0) { err = "STRATA_QL_CVEC2: needs a loaded control vector in project mode"; return false; }
+    if (s2.size() != g_s_host.size() || dir2.size() != s2.size() * (size_t) g_cvec.n_embd) {
+        err = "STRATA_QL_CVEC2: bad table sizes"; return false;
+    }
+    if (const char* f = std::getenv("STRATA_CVEC_FUSE"); f != nullptr && f[0] == '1') {
+        err = "STRATA_QL_CVEC2: not with STRATA_CVEC_FUSE=1 (the prompt path's fused kernel applies only the first direction)";
+        return false;
+    }
+    int prev = 0;
+    cudaGetDevice(&prev);
+    for (int d = 0; d < kDevices; ++d) {
+        if (g_dev2[d].dir == nullptr) continue;
+        cudaSetDevice(d);
+        cudaDeviceSynchronize();
+        cudaFree(g_dev2[d].dir);
+        cudaFree(g_dev2[d].s);
+        g_dev2[d] = DevTables2{};
+    }
+    cudaSetDevice(prev);
+    g_dir2_host = dir2;
+    g_s2_host = s2;
+    return upload2_here(err);
+}
+
+bool cvec2_loaded() { return !g_dir2_host.empty(); }
 
 }  // namespace strata::kernels

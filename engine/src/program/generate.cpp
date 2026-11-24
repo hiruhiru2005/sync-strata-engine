@@ -3300,6 +3300,56 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
     }
     if (steered == 0) { err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
     if (!strata::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, g.hc, err)) return false;
+    // QuantLab (11/24) STRATA_QL_CVEC2=FILE (opt-in; unset = nothing of this runs): a second controlvector GGUF whose
+    // direction.<l> is projected out right after the first on each layer the first steers (project mode only).  Each is
+    // made orthogonal to the first's unit direction of that layer and unit here (fp64); a layer without one is not steered
+    // by it.  The file's own scale is not used: a projection has no strength (the same file and setting for every model).
+    std::vector<float> dir2, s2;
+    if (const char* p2 = std::getenv("STRATA_QL_CVEC2"); p2 != nullptr && p2[0] != '\0') {
+        if (o.cvec_mode != 0) { err = "STRATA_QL_CVEC2 needs --cvec-mode project"; return false; }
+        dir2.assign((size_t) (L * N), 0.0f);
+        s2.assign((size_t) L, 0.0f);
+        int n2 = 0;
+        double cmax = 0.0;
+        try {
+            strata::GgufFile f(p2);
+            const strata::MetaValue* arch = f.get("general.architecture");
+            if (arch == nullptr || arch->s != "controlvector") {
+                err = std::string(p2) + ": not a control vector GGUF (STRATA_QL_CVEC2)";
+                return false;
+            }
+            for (const strata::TensorInfo& t : f.tensors()) {
+                if (t.name.rfind("direction.", 0) != 0) continue;
+                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                if (l < first || l > last || l >= L || s[(size_t) l] == 0.0f) continue;
+                if (t.type != 0 || t.elements() != (uint64_t) N) {
+                    err = std::string(p2) + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
+                    return false;
+                }
+                const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
+                const float* v = dir.data() + (size_t) (l * N);
+                double n0 = 0.0, c = 0.0;
+                for (int64_t j = 0; j < N; ++j) { n0 += (double) src[j] * src[j]; c += (double) src[j] * v[j]; }
+                if (n0 <= 0.0) continue;
+                std::vector<double> u((size_t) N);
+                double nu = 0.0;
+                for (int64_t j = 0; j < N; ++j) { u[(size_t) j] = (double) src[j] - c * v[j]; nu += u[(size_t) j] * u[(size_t) j]; }
+                nu = std::sqrt(nu);
+                cmax = std::max(cmax, std::fabs(c) / std::sqrt(n0));
+                if (nu <= 1e-6 * std::sqrt(n0)) continue;   // (nearly) the first direction itself: nothing left
+                for (int64_t j = 0; j < N; ++j) dir2[(size_t) (l * N + j)] = (float) (u[(size_t) j] / nu);
+                s2[(size_t) l] = 1.0f;
+                ++n2;
+            }
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+        if (n2 == 0) { err = std::string("STRATA_QL_CVEC2 ") + p2 + ": no direction on a layer the first steers"; return false; }
+        if (!strata::kernels::cvec2_upload(dir2, s2, err)) return false;
+        std::fprintf(stderr, "strata: STRATA_QL_CVEC2 %s: a second direction projected out on %d layers (made orthogonal "
+                             "to the first; largest |cos| with it %.3f)\n", p2, n2, cmax);
+    }
     {
         strata::core::SessionIdentityBuilder b(0x43564543ull);   // "CVEC"
         b.i64("mode", o.cvec_mode);
@@ -3308,6 +3358,10 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
         b.i64("single", single);
         b.bytes("dir", dir.data(), dir.size() * sizeof(float));
         b.bytes("scale", s.data(), s.size() * sizeof(float));
+        if (!dir2.empty()) {   // QuantLab (11/24): a session made with STRATA_QL_CVEC2 is another state
+            b.bytes("dir2", dir2.data(), dir2.size() * sizeof(float));
+            b.bytes("scale2", s2.data(), s2.size() * sizeof(float));
+        }
         digest = b.digest();
         if (digest == 0) digest = 1;   // 0 means "none loaded"
     }

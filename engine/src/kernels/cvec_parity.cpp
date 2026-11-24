@@ -198,6 +198,56 @@ int main() {
         check(worst < 1e-4, "on, pending write: the write, then the projection");
     }
 
+    // ---- 5. QuantLab (11/24) STRATA_QL_CVEC2: a second unit direction u orthogonal to v, projected out after v (s = 1)
+    std::printf("second direction\n");
+    {
+        std::vector<float> dir2((size_t) (L * N), 0.0f), s2((size_t) L, 0.0f);
+        const float* v = dir.data() + kLayer * N;
+        std::vector<double> u0((size_t) N);
+        double cv = 0.0, nu = 0.0;
+        for (int64_t j = 0; j < N; ++j) { u0[(size_t) j] = nd(rng); cv += u0[(size_t) j] * v[j]; }
+        for (int64_t j = 0; j < N; ++j) { u0[(size_t) j] -= cv * v[j]; nu += u0[(size_t) j] * u0[(size_t) j]; }
+        nu = std::sqrt(nu);
+        for (int64_t j = 0; j < N; ++j) dir2[(size_t) (kLayer * N + j)] = (float) (u0[(size_t) j] / nu);
+        s2[(size_t) kLayer] = 1.0f;
+        if (!k::cvec2_upload(dir2, s2, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        check(k::cvec2_loaded(), "cvec2_loaded() after cvec2_upload");
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "two directions");
+        const auto got = down(dR, R.size());
+        const float* u = dir2.data() + kLayer * N;
+        double worst = 0.0, worst_dot = 0.0;
+        for (int64_t t = 0; t < T; ++t)
+            for (int64_t c = 0; c < HC; ++c) {
+                const float* h = R.data() + t * D + c * N;
+                double dv = 0.0, du = 0.0;
+                for (int64_t j = 0; j < N; ++j) { dv += (double) h[j] * v[j]; du += (double) h[j] * u[j]; }
+                double av = 0.0, au = 0.0;
+                for (int64_t j = 0; j < N; ++j) {
+                    const double g = got[(size_t) (t * D + c * N + j)];
+                    worst = std::fmax(worst, std::fabs(g - (h[j] - dv * v[j] - du * u[j])));
+                    av += g * v[j];
+                    au += g * u[j];
+                }
+                worst_dot = std::fmax(worst_dot, std::fmax(std::fabs(av), std::fabs(au)));
+            }
+        std::printf("    max |err| %.3g, max |h'.v|, |h'.u| %.3g\n", worst, worst_dot);
+        check(worst < 1e-4, "two directions: h - (h.v) v - (h.u) u");
+        check(worst_dot < 1e-3, "both components are gone");
+        up(dR, R);
+        k::cvec_apply(dR, kOff, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "two directions, off layer");
+        check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0,
+              "two directions: a layer the first does not steer is untouched");
+        k::cvec_set_enabled(false);
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "two directions, off");
+        check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0, "two directions, switched off: R unchanged");
+        k::cvec_set_enabled(true);
+    }
+
     // ---- 2. add
     std::printf("add\n");
     for (int64_t j = 0; j < N; ++j) dir[(size_t) (kLayer * N + j)] *= 0.1f;   // d = 0.1 v, s = 1
