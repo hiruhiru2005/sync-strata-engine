@@ -44,6 +44,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -1248,6 +1249,45 @@ bool g_multi_exact = true;   // until the upstream layout is timed on an idle GP
 // read at first use (not at load): a per-architecture default set at start (nv_defaults.hpp) must be seen
 int g_b6_rows = -1;
 int b6_rows_mode() { if (g_b6_rows < 0) { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); g_b6_rows = v ? std::atoi(v) : 0; } return g_b6_rows; }
+bool g_b6_test = false;   // native_mmvq_set_b6_rows was called (tests, benchmarks): the start-up picks stand aside
+
+// QuantLab (11/24, engine 3) STRATA_MMVQ_TUNE: the dense GEMVs' kernel for each (device, type, n_in, n_out, columns),
+// picked at start-up by timing the kernels whose outputs are bitwise today's (native_mmvq_tune below).  il_rows 0:
+// native_mmvq's kernels with B6 mode `b6` (2+ columns; 0 = the exact multi-column kernel); il_rows 1 / 2 / 4: the
+// interleaved kernels (CUDA) at that many rows a warp with variant `pf`.  Written before the first graph is captured,
+// read-only after; a shape without an entry keeps today's tables.
+struct TunePick { int il_rows = 0; int pf = 0; int b6 = 0; };
+struct TuneEntry { int dev, type, n_in, n_out, ncols; TunePick pick; };
+std::vector<TuneEntry>& tune_table() { static std::vector<TuneEntry> t; return t; }
+thread_local bool tl_tuning = false;   // inside native_mmvq_tune: today's tables only
+thread_local int tl_b6_force = -1;     // the B6 mode of the native_mmvq call in flight (a pick or a tune candidate)
+int g_tune_rows_set = 0;               // mirrors native_mmvq_il_tune (declared further down): a test hook is on
+int g_tune_pf_set = 0;                 // mirrors native_mmvq_il_pf
+int tune_dev() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return -1; }
+    return dev;
+}
+// the pick for this call; n_in < 0 (a caller that does not pass it): only when one n_in has this (type, n_out, columns)
+const TunePick* tune_find(int type, int n_in, int n_out, int ncols) {
+    std::vector<TuneEntry>& t = tune_table();
+    if (t.empty() || tl_tuning || g_b6_test || g_tune_rows_set || g_tune_pf_set) return nullptr;
+    const int dev = tune_dev();
+    const TuneEntry* hit = nullptr;
+    for (const TuneEntry& e : t) {
+        if (e.dev != dev || e.type != type || e.n_out != n_out || e.ncols != ncols) continue;
+        if (n_in >= 0) { if (e.n_in == n_in) return &e.pick; continue; }
+        if (hit != nullptr && hit->n_in != e.n_in) return nullptr;   // ambiguous without n_in: today's tables
+        hit = &e;
+    }
+    return hit != nullptr ? &hit->pick : nullptr;
+}
+// the B6 mode of one native_mmvq multi-column call: the tune's candidate, else the start-up pick, else STRATA_B6_MMVQ_ROWS
+int b6_mode_for(int type, int n_in, int n_out, int ncols) {
+    if (tl_b6_force >= 0) return tl_b6_force;
+    if (const TunePick* p = tune_find(type, n_in, n_out, ncols); p != nullptr && p->il_rows == 0) return p->b6;
+    return b6_rows_mode();
+}
 
 // S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
 static bool s26_tsum_on() {
@@ -1557,8 +1597,9 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
     } else {
         // b6_rows_mode() > 0 takes precedence over s26_tsum_on() on B6 formats so STRATA_TSUM=1 stays active on
         // HC Q8 (fused_gr.cu), BF16, and non-B6 MMVQ formats.
-        if (b6_rows_mode() <= 0 || !g_multi_exact || n_in / F::DIV < 1) return false;
-        const int rows = b6_rows_mode() == 1 ? 2 : b6_rows_mode();
+        const int mode = b6_mode_for(F::TYPE, n_in, n_out, NCOLS);   // QuantLab (11/24) STRATA_MMVQ_TUNE: by shape
+        if (mode <= 0 || !g_multi_exact || n_in / F::DIV < 1) return false;
+        const int rows = mode == 1 ? 2 : mode;
         const dim3 threads(WARP, WARPS);
         if (rows == 2)
             b6_mmvq_rows_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
@@ -2500,17 +2541,22 @@ void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_
     }
 }
 
+// QuantLab (11/24) STRATA_MMVQ_TUNE: one launch at rows `r` a warp and variant `pf` as given (a start-up pick or a candidate)
 template <typename I>
-void launch_il_rows(int r, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
-    int pf_rows = 0;
-    const int pf = il_pf_for(I::F::TYPE, ncols, n_out, &pf_rows);
-    if (pf_rows != 0) r = pf_rows;   // the pf table measured its rows with its kernel
+void launch_il_rp(int r, int pf, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     if (ncols > 4 && r == 4) r = 2;   // 5..8 columns: 1 or 2 rows a warp
     switch (r) {
     case 1: launch_il<I, 1>(weights, x_il, y, n_in, n_out, ncols, s, pf); break;
     case 4: launch_il<I, 4>(weights, x_il, y, n_in, n_out, ncols, s, pf); break;
     default: launch_il<I, 2>(weights, x_il, y, n_in, n_out, ncols, s, pf); break;
     }
+}
+template <typename I>
+void launch_il_rows(int r, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    int pf_rows = 0;
+    const int pf = il_pf_for(I::F::TYPE, ncols, n_out, &pf_rows);
+    if (pf_rows != 0) r = pf_rows;   // the pf table measured its rows with its kernel
+    launch_il_rp<I>(r, pf, weights, x_il, y, n_in, n_out, ncols, s);
 }
 
 // The interleaved copy (native_mmvq.hpp) of columns already quantized into plain q8_1 blocks, whoever wrote them (the
@@ -3353,7 +3399,7 @@ void native_q6_k_unpack(const void* weights) {
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }
-void native_mmvq_set_b6_rows(int mode) { g_b6_rows = mode; }
+void native_mmvq_set_b6_rows(int mode) { g_b6_rows = mode; g_b6_test = true; }
 int native_mmvq_b6_rows() { return b6_rows_mode(); }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
@@ -4317,8 +4363,8 @@ int il_pf_table(int type, int ncols, int n_out) {
 }
 int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
 }  // namespace
-void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }
-void native_mmvq_il_pf(int pf) { g_il_pf = pf; }
+void native_mmvq_il_tune(int rows) { g_tune_rows = rows; g_tune_rows_set = rows != 0; }
+void native_mmvq_il_pf(int pf) { g_il_pf = pf; g_tune_pf_set = pf >= 0; }
 
 namespace {
 // sm_80 and newer (measured on sm_86 and sm_120), Volta (sm_70) and Pascal (sm_60, sm_61), each with its own table
@@ -4349,25 +4395,50 @@ bool il_arch_ok() {
 }
 }  // namespace
 
+namespace {
+bool il_type(int t) { return t == 23 || t == 12 || t == 13 || t == 14 || t == 11; }
+bool il_eligible(int ggml_type, int ncols) {
+    return ncols >= 1 && ncols <= 8 && g_multi_exact && il_arch_ok() && il_type(ggml_type);
+}
+// QuantLab (11/24) STRATA_MMVQ_TUNE: one interleaved launch at the given rows and variant (a pick or a tune candidate)
+void il_launch_rp(int ggml_type, int r, int pf, const void* weights, const void* x_il, float* y, int n_in, int n_out,
+                  int ncols, cudaStream_t s) {
+    switch (ggml_type) {
+    case 23: launch_il_rp<IlIQ4XS>(r, pf, weights, x_il, y, n_in, n_out, ncols, s); break;
+    case 12: launch_il_rp<IlQ4K>(r, pf, weights, x_il, y, n_in, n_out, ncols, s); break;
+    case 13: launch_il_rp<IlQ5K>(r, pf, weights, x_il, y, n_in, n_out, ncols, s); break;
+    case 14: launch_il_rp<IlQ6K>(r, pf, weights, x_il, y, n_in, n_out, ncols, s); break;
+    case 11: launch_il_rp<IlQ3K>(r, pf, weights, x_il, y, n_in, n_out, ncols, s); break;
+    default: throw std::invalid_argument("native_mmvq_il: no interleaved kernel for this type");
+    }
+}
+}  // namespace
+
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
-    if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
+    if (!il_eligible(ggml_type, ncols)) return false;
+    // QuantLab (complete build, 11/30): STRATA_MMVQ_TUNE's start-up pick first (the person: Sync's mechanism works where upstream
+    // has a like one), then upstream's decline for the INT8 Tensor Core dense GEMM (the tune does not time that path)
+    if (const TunePick* p = tune_find(ggml_type, -1, n_out, ncols)) return p->il_rows != 0;   // STRATA_MMVQ_TUNE's pick
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
     if (g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         return false;
     }
-    return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
-           (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
+    return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0;
 }
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream) {
-    if (!native_mmvq_il_supported(ggml_type, ncols, n_out)) {
+    // QuantLab (11/24) STRATA_MMVQ_TUNE: this shape's start-up pick (the interleaved kernel's rows and variant, or
+    // native_mmvq's kernels, whose B6 mode b6_mode_for finds); without one, today's tables
+    const TunePick* p = il_eligible(ggml_type, ncols) ? tune_find(ggml_type, n_in, n_out, ncols) : nullptr;
+    const int r = p != nullptr ? p->il_rows
+                               : !il_eligible(ggml_type, ncols) ? 0 : (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out));
+    if (r == 0) {
         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;
     }
-    const int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
     strata::dispatch::kernel(strata::dispatch::kDense, 10 + r, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the interleaved MMVQ, r rows a warp
     validate_shape(n_in, ncols, QK);
     validate_pointer(weights);
@@ -4376,6 +4447,11 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     validate_pointer(y);
     validate_stream(stream);
     const auto s = static_cast<cudaStream_t>(stream);
+    if (p != nullptr) {
+        il_launch_rp(ggml_type, r, p->pf, weights, x_il, y, n_in, n_out, ncols, s);
+        launch_check();
+        return;
+    }
     switch (ggml_type) {
     case 23: launch_il_rows<IlIQ4XS>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 12: launch_il_rows<IlQ4K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
@@ -4403,5 +4479,243 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
 void native_mmvq_il_tune(int) {}
 void native_mmvq_il_pf(int) {}
 #endif  // !__HIPCC__
+
+// =====================================================================================================================
+// QuantLab (11/24, engine 3) STRATA_MMVQ_TUNE (default on; =0: today's tables): the dense GEMVs' kernel picked at start-up
+// on this card, per (type, n_in, n_out, columns), among the kernels whose outputs are bitwise today's:
+//   - the interleaved kernels (CUDA): rows a warp 1 / 2 / 4 x variant pf 0 / 2-7 (the types that have them);
+//   - native_mmvq's kernels: B6 mode 0 (the exact multi-column kernel) / 1 / 4 / 8 (Q4_K, Q5_K, Q6_K, IQ4_XS), or the
+//     single-column kernel for one column.
+// Every candidate's output is compared with today's on the device first (a difference drops it and is reported; by
+// construction there is none).  The weights are the model's own layers, rotated so every timed read is cold; the GPU
+// first runs today's kernel for 0.3 s (clocks up); the candidates are timed in turns (round r times every candidate
+// before round r + 1) and compared by the median of the rounds; a candidate replaces today's choice only when it is 3%
+// and 0.3 us faster.  No value depends on the model or the card's name: the shapes are what the caller passes, the
+// times are this card's.  STRATA_MMVQ_IL_PF / STRATA_MMVQ_IL_ROWS (explicit choices) turn it off.
+namespace {
+__global__ void tune_cmp_kernel(const unsigned* __restrict__ a, const unsigned* __restrict__ b, int n, int* flag) {
+    for (int i = int(blockIdx.x * blockDim.x + threadIdx.x); i < n; i += int(gridDim.x * blockDim.x))
+        if (a[i] != b[i]) { atomicOr(flag, 1); return; }
+}
+struct TuneCand { int kind; int rows; int pf; int b6; };   // kind 0 today, 1 interleaved, 2 native_mmvq
+bool tune_b6_type(int t) { return t == 12 || t == 13 || t == 14 || t == 23; }   // the formats with a B6X
+bool tune_pf_type(int t) { return t == 12 || t == 13 || t == 14 || t == 23; }   // HAS_PF (Q3_K keeps its kernel)
+std::string tune_cand_name(const TuneCand& c, int ncols) {
+    char b[48];
+    if (c.kind == 1) std::snprintf(b, sizeof b, "il r%d pf%d", c.rows, c.pf);
+    else if (c.kind == 2) { if (ncols == 1) std::snprintf(b, sizeof b, "native"); else std::snprintf(b, sizeof b, "b6 %d", c.b6); }
+    else std::snprintf(b, sizeof b, "today");
+    return b;
+}
+bool tune_same(const TuneCand& a, const TuneCand& b, int ncols) {
+    if (a.kind != b.kind) return false;
+    if (a.kind == 1) return a.rows == b.rows && a.pf == b.pf;
+    return ncols == 1 || a.b6 == b.b6;
+}
+}  // namespace
+
+bool native_mmvq_tune_enabled() {
+    const char* v = std::getenv("STRATA_MMVQ_TUNE");
+    if (v != nullptr && v[0] == '0') return false;
+    const char* pf = std::getenv("STRATA_MMVQ_IL_PF");
+    const char* rows = std::getenv("STRATA_MMVQ_IL_ROWS");
+    return !(pf != nullptr && pf[0] != '\0') && !(rows != nullptr && rows[0] != '\0');
+}
+
+std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_cols, void* stream) {
+    if (!native_mmvq_tune_enabled() || shapes.empty() || stream == nullptr) return std::string();
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed_ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    const char* bv = std::getenv("STRATA_MMVQ_TUNE_MS");
+    const double budget_ms = bv != nullptr && std::atof(bv) > 0.0 ? std::atof(bv) : 3000.0;
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int dev = tune_dev();
+    if (max_cols < 1) max_cols = 1;
+    if (max_cols > 8) max_cols = 8;
+    std::vector<TuneEntry>& tab = tune_table();
+    tab.erase(std::remove_if(tab.begin(), tab.end(), [&](const TuneEntry& e) { return e.dev == dev; }), tab.end());
+    auto usable = [](const MmvqTuneShape& sh) {
+        return (sh.type == 11 || tune_b6_type(sh.type)) && !sh.weights.empty() && sh.n_in > 0 && sh.n_in % 256 == 0 &&
+               sh.n_out > 0;
+    };
+    int max_in = 0, max_out = 0, n_use = 0;
+    for (const MmvqTuneShape& sh : shapes)
+        if (usable(sh)) { max_in = std::max(max_in, sh.n_in); max_out = std::max(max_out, sh.n_out); ++n_use; }
+    if (n_use == 0) return std::string();
+    struct Off { bool& b; ~Off() { b = false; } } tuning{tl_tuning};
+    tl_tuning = true;
+    float *dx = nullptr, *dy0 = nullptr, *dy1 = nullptr;
+    void *dq = nullptr, *dil = nullptr;
+    int* dflag = nullptr;
+    constexpr int kMaxCand = 40;
+    cudaEvent_t ev[2 * kMaxCand] = {};
+    bool ok = cudaMalloc((void**) &dx, (size_t) max_in * 8 * sizeof(float)) == cudaSuccess &&
+              cudaMalloc((void**) &dy0, (size_t) max_out * 8 * sizeof(float)) == cudaSuccess &&
+              cudaMalloc((void**) &dy1, (size_t) max_out * 8 * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&dq, native_q8_1_bytes(max_in, 8)) == cudaSuccess &&
+              cudaMalloc((void**) &dflag, kMaxCand * sizeof(int)) == cudaSuccess;
+#if !defined(__HIPCC__)
+    ok = ok && cudaMalloc(&dil, native_q8_1_il_bytes(max_in, 8)) == cudaSuccess;
+#endif
+    for (int i = 0; ok && i < 2 * kMaxCand; ++i) ok = cudaEventCreate(&ev[i]) == cudaSuccess;
+    std::string rep;
+    char line[640];
+    int changed = 0, cases = 0, differ = 0;
+    bool over = false;
+    if (!ok) {
+        cudaGetLastError();
+        rep = "strata: STRATA_MMVQ_TUNE: no scratch memory - today's tables\n";
+    } else {
+        std::vector<float> hx((size_t) max_in * 8);
+        uint32_t st = 0x9e3779b9u;
+        for (float& v : hx) {   // a fixed pseudo-random activation (xorshift; the values only feed the parity check)
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            v = (float) ((int) (st % 2001u) - 1000) / 250.0f;
+        }
+        cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+        bool warmed = false;
+        for (const MmvqTuneShape& sh : shapes) {
+            if (!usable(sh) || over) continue;
+            const int type = sh.type, n_in = sh.n_in, n_out = sh.n_out;
+            const size_t nw = sh.weights.size();
+            for (int ncols = 1; ncols <= max_cols && !over; ++ncols) {
+                if (elapsed_ms() > budget_ms) { over = true; break; }
+                native_quantize_q8_1(dx, dq, n_in, ncols, s);
+#if !defined(__HIPCC__)
+                const bool il_ok = sh.il_path && il_eligible(type, ncols);
+                if (il_ok && ncols >= 2) native_q8_1_interleave(dq, dil, n_in, ncols, s);
+#else
+                const bool il_ok = false;
+#endif
+                // today's choice, as the caller makes it (verify's mm: the interleaved kernel where the tables support it)
+                TuneCand today{2, 0, 0, ncols == 1 || !tune_b6_type(type) || s26_tsum_on() ? 0 : std::max(0, b6_rows_mode())};
+#if !defined(__HIPCC__)
+                const bool today_il = il_ok && native_mmvq_il_supported(type, ncols, n_out);
+                if (today_il) {
+                    int pf_rows = 0;
+                    const int pf = il_pf_for(type, ncols, n_out, &pf_rows);
+                    int r = g_tune_rows ? g_tune_rows : il_rows(type, ncols, n_out);
+                    if (pf_rows != 0) r = pf_rows;
+                    if (ncols > 4 && r == 4) r = 2;
+                    today = TuneCand{1, r, pf, 0};
+                }
+#else
+                const bool today_il = false;
+#endif
+                std::vector<TuneCand> cand{TuneCand{0, 0, 0, 0}};
+                if (il_ok)
+                    for (int r : {1, 2, 4}) {
+                        if (ncols > 4 && r == 4) continue;
+                        for (int pf : {0, 2, 3, 4, 5, 6, 7})
+                            if (pf == 0 || tune_pf_type(type)) cand.push_back(TuneCand{1, r, pf, 0});
+                    }
+                cand.push_back(TuneCand{2, 0, 0, 0});
+                if (ncols >= 2 && tune_b6_type(type) && !s26_tsum_on())
+                    for (int b6 : {1, 4, 8}) cand.push_back(TuneCand{2, 0, 0, b6});
+                if ((int) cand.size() > kMaxCand) cand.resize(kMaxCand);
+                const int nc = (int) cand.size();
+                auto launch = [&](const TuneCand& c, const void* w, float* y) {
+                    if (c.kind == 0) {
+                        if (today_il) native_mmvq_il(type, w, dq, dil, y, n_in, n_out, ncols, s);
+                        else native_mmvq(type, w, dq, y, n_in, n_out, ncols, s);
+                    } else if (c.kind == 1) {
+#if !defined(__HIPCC__)
+                        il_launch_rp(type, c.rows, c.pf, w, ncols == 1 ? dq : dil, y, n_in, n_out, ncols, s);
+#endif
+                    } else {
+                        tl_b6_force = c.b6;
+                        try { native_mmvq(type, w, dq, y, n_in, n_out, ncols, s); } catch (...) { tl_b6_force = -1; throw; }
+                        tl_b6_force = -1;
+                    }
+                };
+                // the GPU's clocks up before the first timing: today's kernel for 0.3 s
+                if (!warmed) {
+                    size_t i = 0;
+                    while (elapsed_ms() < 300.0) {
+                        for (int j = 0; j < 32; ++j) launch(cand[0], sh.weights[i++ % nw], dy1);
+                        cudaStreamSynchronize(s);
+                    }
+                    warmed = true;
+                }
+                // parity: every candidate's output against today's, on the device
+                const int ny = n_out * ncols;
+                cudaMemsetAsync(dflag, 0, kMaxCand * sizeof(int), s);
+                launch(cand[0], sh.weights[0], dy0);
+                for (int c = 1; c < nc; ++c) {
+                    launch(cand[c], sh.weights[0], dy1);
+                    tune_cmp_kernel<<<64, 256, 0, s>>>((const unsigned*) dy0, (const unsigned*) dy1, ny, dflag + c);
+                }
+                int hflag[kMaxCand] = {};
+                if (cudaMemcpyAsync(hflag, dflag, nc * sizeof(int), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                    cudaStreamSynchronize(s) != cudaSuccess) {
+                    cudaGetLastError();
+                    rep += "strata: STRATA_MMVQ_TUNE: a launch failed - stopped, today's tables for the rest\n";
+                    over = true;
+                    break;
+                }
+                // timing in turns: R rounds, k calls a candidate a round, the layers rotating (cold reads)
+                constexpr int R = 5, k = 8;
+                std::vector<std::vector<float>> us(nc);
+                size_t rot = 1;
+                for (int r = 0; r < R; ++r) {
+                    for (int c = 0; c < nc; ++c) {
+                        if (hflag[c]) continue;
+                        cudaEventRecord(ev[2 * c], s);
+                        for (int i = 0; i < k; ++i) launch(cand[c], sh.weights[rot++ % nw], dy1);
+                        cudaEventRecord(ev[2 * c + 1], s);
+                    }
+                    cudaStreamSynchronize(s);
+                    for (int c = 0; c < nc; ++c) {
+                        if (hflag[c]) continue;
+                        float ms = 0.f;
+                        cudaEventElapsedTime(&ms, ev[2 * c], ev[2 * c + 1]);
+                        us[c].push_back(ms * 1000.f / k);
+                    }
+                }
+                std::vector<float> med(nc, 1e30f);
+                for (int c = 0; c < nc; ++c) {
+                    if (us[c].empty()) continue;
+                    std::vector<float> v = us[c];
+                    std::sort(v.begin(), v.end());
+                    med[c] = v[v.size() / 2];
+                }
+                int best = 0, nd = 0;
+                for (int c = 1; c < nc; ++c) {
+                    if (hflag[c]) { ++nd; continue; }
+                    if (med[c] < med[best]) best = c;
+                }
+                differ += nd;
+                ++cases;
+                const bool better = best != 0 && med[best] <= med[0] * 0.97f && med[0] - med[best] >= 0.3f &&
+                                    !tune_same(cand[best], today, ncols);
+                if (better) {
+                    TunePick pk;
+                    if (cand[best].kind == 1) { pk.il_rows = cand[best].rows; pk.pf = cand[best].pf; }
+                    else pk.b6 = cand[best].b6;
+                    tab.push_back(TuneEntry{dev, type, n_in, n_out, ncols, pk});
+                    ++changed;
+                }
+                std::snprintf(line, sizeof line, "strata: mmvq tune %s (type %d %d->%d) T%d: today (%s) %.2f us -> %s %.2f us%s\n",
+                              sh.name.c_str(), type, n_in, n_out, ncols, tune_cand_name(today, ncols).c_str(), med[0],
+                              better ? tune_cand_name(cand[best], ncols).c_str() : "keep", better ? med[best] : med[0],
+                              nd ? " (some candidates differed - dropped)" : "");
+                rep += line;
+            }
+        }
+    }
+    for (int i = 0; i < 2 * kMaxCand; ++i) if (ev[i]) cudaEventDestroy(ev[i]);
+    if (dx) cudaFree(dx);
+    if (dy0) cudaFree(dy0);
+    if (dy1) cudaFree(dy1);
+    if (dq) cudaFree(dq);
+    if (dil) cudaFree(dil);
+    if (dflag) cudaFree(dflag);
+    cudaGetLastError();
+    std::snprintf(line, sizeof line,
+                  "strata: STRATA_MMVQ_TUNE: %d shapes x T 1..%d, %d cases, %d picks changed, %d candidates differed%s, %.0f ms "
+                  "(STRATA_MMVQ_TUNE=0: today's tables)\n",
+                  n_use, max_cols, cases, changed, differ, over ? ", stopped at the time budget" : "", elapsed_ms());
+    return std::string(line) + rep;
+}
 
 } // namespace strata::kernels

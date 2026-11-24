@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>   // QuantLab (11/24) STRATA_MMVQ_TUNE
+#include <vector>
 
 namespace strata::kernels {
 
@@ -190,5 +192,25 @@ void native_mmvq_il_tune(int rows);
 // Tests and benchmarks: the P1 / P2 kernel variant for every native_mmvq_il call (0: today's kernel, 2-6 as
 // STRATA_MMVQ_IL_PF; -1: the environment).
 void native_mmvq_il_pf(int pf);
+
+/// QuantLab (11/24) STRATA_MMVQ_TUNE (default on; =0 keeps today's tables): one dense projection shape for the start-up
+/// pick - its GGUF type, n_in / n_out, and every layer's copy (the timed calls rotate over them, so the reads are cold).
+/// il_path: the caller asks native_mmvq_il_supported and runs native_mmvq_il (verify's dense projections); false: it calls
+/// native_mmvq directly (the shared expert), so only native_mmvq's own kernels are candidates.
+struct MmvqTuneShape {
+    std::string name;
+    int type = -1;
+    int n_in = 0;
+    int n_out = 0;
+    std::vector<const void*> weights;
+    bool il_path = true;
+};
+/// False with STRATA_MMVQ_TUNE=0, or when STRATA_MMVQ_IL_PF / STRATA_MMVQ_IL_ROWS choose explicitly.
+bool native_mmvq_tune_enabled();
+/// On the current device, for each shape and 1..max_cols columns: times today's kernel and every kernel whose output is
+/// bitwise today's (checked on the device first), and keeps a faster one (3% and 0.3 us) for native_mmvq_il /
+/// native_mmvq to use from then on.  Before any graph capture; synchronizes `stream`.  Returns the report (one line a
+/// shape x columns after a summary line), empty when off.
+std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_cols, void* stream);
 
 } // namespace strata::kernels

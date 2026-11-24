@@ -1006,6 +1006,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(fused_gr_bench src/kernels/fused_gr_bench.cpp)
   target_include_directories(fused_gr_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(fused_gr_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  # QuantLab (11/24, engine 3): STRATA_MMVQ_TUNE - the start-up pick at the Sync shapes: outputs bitwise today's, times
+  # before / after, the tune's own time
+  add_executable(mmvq_tune_test tests/cuda/mmvq_tune_test.cpp)
+  target_include_directories(mmvq_tune_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(mmvq_tune_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
     # #6714 / #6713: the Q8_0 hyper-connection Tensor Core reads (sm_80+) on a real card; a trapping kernel or a wrong read fails the test
     # (it also runs clean under compute-sanitizer --tool memcheck). 1 iteration, T = 1..8.

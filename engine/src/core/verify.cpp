@@ -1630,6 +1630,43 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: event create failed";
         return false;
     }
+    // QuantLab (11/24, engine 3) STRATA_MMVQ_TUNE (default on; =0: today's tables): the dense projections' MMVQ kernel
+    // picked on this card by timing, before any window graph is captured (native_mmvq_tune: only kernels whose outputs
+    // are bitwise today's).  The shapes are this model's own, every layer's copy of a shape rotating so the reads are
+    // cold; the projections verify runs through mm / mmr (the interleaved path) and the shared expert's gate / up
+    // (native_mmvq directly).  attn_k / attn_v (paired) and the head stay as they are.
+    static std::vector<int> mmvq_tuned_devices;   // once per card and process (a second window on the card reuses the picks)
+    if (strata::kernels::native_mmvq_tune_enabled() &&
+        std::find(mmvq_tuned_devices.begin(), mmvq_tuned_devices.end(), device_) == mmvq_tuned_devices.end()) {
+        mmvq_tuned_devices.push_back(device_);
+        std::vector<strata::kernels::MmvqTuneShape> shapes;
+        auto add = [&](const WeightRef* w, const char* name, bool il_path) {
+            if (w == nullptr || w->native_data == nullptr || w->native_type < 0 || w->ne0 <= 0 || w->ne1 <= 0) return;
+            for (auto& sh : shapes)
+                if (sh.type == w->native_type && sh.n_in == (int) w->ne0 && sh.n_out == (int) w->ne1 && sh.il_path == il_path) {
+                    sh.weights.push_back(w->native_data);
+                    return;
+                }
+            strata::kernels::MmvqTuneShape sh;
+            sh.name = name;
+            sh.type = w->native_type;
+            sh.n_in = (int) w->ne0;
+            sh.n_out = (int) w->ne1;
+            sh.il_path = il_path;
+            sh.weights.push_back(w->native_data);
+            shapes.push_back(std::move(sh));
+        };
+        const bool il = g_mmvq_il();
+        for (int64_t l = lb_; l < le_; ++l) {
+            const LayerView v(wt, l);
+            for (const char* nm : {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight", "attn_q.weight", "attn_output.weight"})
+                add(v.get(nm), nm, il);
+            for (const char* nm : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight"}) add(v.get(nm), nm, false);
+        }
+        const int max_cols = (int) std::min<int64_t>(max_t_, 8);
+        const std::string rep = strata::kernels::native_mmvq_tune(shapes, max_cols, cs_);
+        if (!rep.empty()) std::fputs(rep.c_str(), stderr);
+    }
     auto make_pf_stream = [&]() -> cudaError_t {   // QuantLab (11/23) STRATA_QL_PF_PRIO: E0's stream at the highest priority
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if (ql_pf_prio()) {
