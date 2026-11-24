@@ -824,7 +824,10 @@ private:
     std::thread ql_dma_thr_;
     void ql_dma_push(const QlDmaJob& j);
     void ql_dma_drain();
-    bool ql_dma_pending() const { return ql_dma_done_.load(std::memory_order_acquire) != ql_dma_head_.load(std::memory_order_acquire); }
+    bool ql_dma_pending() const {   // QuantLab (11/24): + the prefetch queue (STRATA_QL_PF_QUEUE; empty otherwise)
+        return ql_dma_done_.load(std::memory_order_acquire) != ql_dma_head_.load(std::memory_order_acquire) ||
+               ql_pfq_done_.load(std::memory_order_acquire) != ql_pfq_head_.load(std::memory_order_acquire);
+    }
     void ql_dma_loop();
     void ql_dma_stop();
     void ql_dma_submit(const QlDmaJob& j);
@@ -852,6 +855,31 @@ private:
     void ql_pf_push(const QlPfJob& j);
     void ql_pf_loop();
     void ql_pf_stop();
+    // QuantLab (11/24) STRATA_QL_PF_QUEUE=1 (with STRATA_QL_PF_LAND=1 and STRATA_QL_DMA_THREAD0=1): the prefetch copies are the
+    // DMA thread's second queue (P1).  The thread issues every queued job of the layer's own copies (P0) first, then a P1
+    // job (its copies and PF_LAND's raise behind them on copy_), so the verifier's thread spends no API call on them.  A
+    // step whose plan reads no prefetch slot has PF_LAND raised at once (the GPU does not wait for copies it will not read);
+    // a window of two token groups copies nothing ahead (no raise of group 1 can pass group 0's copies), and its direct
+    // flag-B raises go behind the DMA queue.  sync-transfer-design-1123.md 10.7.
+    struct QlPfqJob {
+        void* dst[8] = {};
+        const void* src[8] = {};
+        size_t bytes[8] = {};
+        int n = 0;
+        uint32_t want = 0;       ///< PF_LAND's value once they have landed
+    };
+    static constexpr uint32_t kQlPfqRing = 16;
+    QlPfqJob ql_pfq_jobs_[kQlPfqRing];
+    std::atomic<uint32_t> ql_pfq_head_{0};   ///< P1 jobs pushed (the verifier's thread)
+    std::atomic<uint32_t> ql_pfq_done_{0};   ///< P1 jobs issued (the DMA thread)
+    std::atomic<uint32_t> ql_dma_kick_{0};   ///< bumped by both pushes and the stop: the queue loop's wake
+    FlagSet pfq_land_sets_[64] = {};
+    bool pfq_step_live_ = false;             ///< this step queued prefetch copies (fetch_dma decides PF_LAND's raise)
+    int ql_cur_G_ = 1;                       ///< this window's token groups
+    void ql_pfq_push(const QlPfqJob& j);
+    void ql_pfq_submit(const QlPfqJob& j);
+    void ql_dma_loop_q();
+    void raise_flagB_ordered(uint32_t want);   ///< raise_flagB, behind the DMA queue in a two-group window (PF_QUEUE)
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)

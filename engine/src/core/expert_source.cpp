@@ -7668,6 +7668,7 @@ thread_local int32_t tl_pf_ex[kQlPrefetchMax];
 thread_local unsigned long long tl_pf_ptr[kQlPrefetchMax];
 struct QlPfSum {
     int64_t windows = 0, layers = 0, issued = 0, used = 0, late = 0, verify_ok = 0, verify_bad = 0, bounced = 0;
+    int64_t land_skip = 0;   // QuantLab (11/24) STRATA_QL_PF_QUEUE: steps with copies ahead whose plan read no slot (no PF_LAND wait)
     double issued_bytes = 0, used_bytes = 0, bounce_us = 0;
 };
 QlPfSum g_pf_req, g_pf_all;
@@ -7677,13 +7678,13 @@ void ql_pf_print(const char* what, const QlPfSum& s) {
     std::fprintf(stderr,
                  "strata ql prefetch: %s %lld windows, %lld layer-steps: copied ahead %lld (%.2f/layer-step, %.1f MB), used %lld "
                  "(%.2f/layer-step, %.1f%%), wasted %lld; DMA saved %lld experts %.1f MB; E0 after the doorbell %lld layer-steps "
-                 "(%.1f%%); bounced %lld (host copies %.2f ms/window)%s\n",
+                 "(%.1f%%); bounced %lld (host copies %.2f ms/window); PF_LAND not waited for (no slot read) %lld%s\n",
                  what, (long long) s.windows, (long long) s.layers, (long long) s.issued, (double) s.issued / L,
                  s.issued_bytes / 1e6, (long long) s.used, (double) s.used / L,
                  s.issued > 0 ? 100.0 * (double) s.used / (double) s.issued : 0.0, (long long) (s.issued - s.used),
                  (long long) s.used, s.used_bytes / 1e6, (long long) s.late,
                  100.0 * (double) s.late / (double) std::max<int64_t>(1, s.layers + s.late),
-                 (long long) s.bounced, s.windows > 0 ? s.bounce_us / 1e3 / (double) s.windows : 0.0,
+                 (long long) s.bounced, s.windows > 0 ? s.bounce_us / 1e3 / (double) s.windows : 0.0, (long long) s.land_skip,
                  ql_prefetch_verify() ? (std::string("; verified ") + std::to_string(s.verify_ok) + " ok / " +
                                          std::to_string(s.verify_bad) + " BAD").c_str() : "");
 }
@@ -7781,7 +7782,12 @@ void ql_prefetch_used(size_t bytes) {
     g_pf_req.used_bytes += (double) bytes;
     g_pf_all.used_bytes += (double) bytes;
 }
+thread_local int tl_pf_used = 0;   // QuantLab (11/24) STRATA_QL_PF_QUEUE: the last plan's PCIe groups that read a prefetch slot
 }  // namespace
+// QuantLab (11/24) STRATA_QL_PF_QUEUE (verify.cpp's fetch_dma, on the plan's own thread right after it): how many of the
+// layer's PCIe groups read a prefetch slot - 0 lets the verifier raise PF_LAND at once; and the count of such steps
+int ql_prefetch_used_now() { return tl_pf_used; }
+void ql_prefetch_land_skipped() { ql_pf_add(&QlPfSum::land_skip, 1); }
 
 void ql_pred_begin(ExpertDispatch& d) {
     if (ql_prefetch_stats_on()) g_pf_req = QlPfSum{};
@@ -8421,6 +8427,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const uint8_t* pf_dma[64];
         size_t pf_fsz[64];
         int pf_ndma = 0;
+        int pf_used_n = 0;                        // QuantLab (11/24) STRATA_QL_PF_QUEUE: groups reading a slot (tl_pf_used)
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
             P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
@@ -8430,6 +8437,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (pf_slot_of_q[q] >= 0) {
                     P.ptr2[q] = tl_pf_ptr[pf_slot_of_q[q]];
                     ql_prefetch_used(own);
+                    ++pf_used_n;
                 } else {
                     P.ptr2[q] = P.staging + (unsigned long long) pf_ndma * (unsigned long long) bb;
                     pf_dma[pf_ndma] = dma_src[q];
@@ -8508,6 +8516,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int64_t i = 0; i < n; ++i)
                     if (kind[i] == 2) P.dst[entries++] = (int32_t) i;
             }
+            tl_pf_used = pf_used_n;
             P.counts[0] = groups;
             P.counts[1] = entries;
             P.counts[2] = fetches;

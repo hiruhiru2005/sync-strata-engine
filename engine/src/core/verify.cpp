@@ -574,6 +574,23 @@ bool ql_pf_hostflag() {
     return on;
 }
 
+// QuantLab (11/24) STRATA_QL_PF_QUEUE=1: the prefetch copies as the DMA thread's second queue (see Verifier::QlPfqJob).  It
+// needs PF_LAND (its own flag) and THREAD0 (the DMA thread with host-function raises), and no bounce or prefetch thread.
+bool ql_dma_thread0_on();
+bool ql_pf_queue() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QL_PF_QUEUE");
+        if (v == nullptr || v[0] != '1') return false;
+        const bool ok = ql_pf_land() && ql_dma_thread0_on() && !ql_pf_thread();
+        std::fprintf(stderr, "strata: QuantLab STRATA_QL_PF_QUEUE=1: %s\n",
+                     ok ? "the prefetch copies are the DMA thread's second queue, behind the layers' own copies; PF_LAND waited "
+                          "for only where a slot is read; no prefetch in a two-group window"
+                        : "off (it needs STRATA_QL_PF_LAND=1 and STRATA_QL_DMA_THREAD0=1, without STRATA_QL_PF_THREAD)");
+        return ok;
+    }();
+    return on;
+}
+
 // QuantLab (11/9): STRATA_QL_PCIE_GROUP_ROWS=N - the PCIe groups' launch with N block rows (1..16) in place of
 // kPcieGroupRows (4).  The rows stride over the groups, so a layer with more than 4 PCIe experts ran them 4 at a time:
 // on the RTX 3080 (pcie-frac 0.85, ~4 PCIe experts a layer on average) the PCIe gate/up took 61.5 us a layer against
@@ -813,7 +830,9 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here
     // reaches them with no API call; UINT32_MAX is past every ring.  (E-6's skip words are device memory, but
     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
-    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_})   // + an overlapped split's hand-off wait
+    // QuantLab (11/24): + the prefetch's PF_LAND (STRATA_QL_PF_LAND; a released window's GPU wait for it would spin on -
+    // engine 3's review 1.1, sync-transfer-design-1123.md 8.3); recover_after_release puts it back with the others
+    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_, h_pfland_})   // + an overlapped split's hand-off wait
         if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
@@ -4417,6 +4436,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     const int64_t steps = (le_ - lb_) * G;
+    ql_cur_G_ = G;   // QuantLab (11/24) STRATA_QL_PF_QUEUE: fetch_dma's and raise_flagB_ordered's view of the window
+    pfq_step_live_ = false;
     if (ar_on() && !test_stall) {
         if (flag_raised) {
             // up before the launch (early_ple_flag_mode)
@@ -4461,11 +4482,49 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // QuantLab (11/23) STRATA_QL_PF_SRC=e2: the ids and the slots by this layer's parity (layer l+1's are written meanwhile)
             const size_t pf_bank = ql_pf_e2() ? (size_t) (l & 1) * (size_t) max_t_ * (size_t) ss.k : 0;
             const size_t pf_sbank = ql_pf_e2() ? (size_t) (l & 1) * 2 : 0;
+            // QuantLab (11/24) STRATA_QL_PF_QUEUE: a two-group window copies nothing ahead (PF_LAND is then raised at once after
+            // each doorbell, with no slot copy of this window in flight - none of group 1's raises can pass group 0's copies)
+            if (ql_pf_queue() && G > 1) {
+                pf_n = 0;
+                return;
+            }
             pf_n = ql_prefetch_pick(l, h_pf_ids_ + pf_bank + (size_t) tb * ss.k, n, (int) ss.k, pf_m_, pf_ex, srcs, bytes,
-                                    h_pfb_ != nullptr ? unp : nullptr);
+                                    h_pfb_ != nullptr && !ql_pf_queue() ? unp : nullptr);
             const size_t mb = strata::kernels::cpu::expert_layout().max_blob;
             int nb = 0;
             const auto tb0 = std::chrono::steady_clock::now();
+            if (ql_pf_queue()) {   // QuantLab (11/24) STRATA_QL_PF_QUEUE: the DMA thread issues them (P1) and raises PF_LAND
+                if (pf_n <= 0) return;
+                QlPfqJob j;
+                pf_n = std::min(pf_n, 8);
+                j.n = pf_n;
+                j.want = want;
+                for (int i = 0; i < pf_n; ++i) {
+                    uint8_t* dst = pf_slots_ + ((pf_sbank + (size_t) grp) * (size_t) pf_m_ + (size_t) i) * mb;
+                    pf_ptr[i] = (unsigned long long) dst;
+                    j.dst[i] = dst;
+                    j.src[i] = srcs[i];
+                    j.bytes[i] = bytes[i];
+                }
+                const uint32_t jn = ql_pfq_head_.load(std::memory_order_relaxed);
+                ql_pfq_push(j);
+                pfq_step_live_ = true;
+                if (ql_prefetch_verify()) {   // test mode: once the thread has issued them, the slots hold the experts' own bytes
+                    for (uint32_t d = ql_pfq_done_.load(std::memory_order_acquire); (int32_t) (d - jn) <= 0;
+                         d = ql_pfq_done_.load(std::memory_order_acquire))
+                        ql_pfq_done_.wait(d, std::memory_order_acquire);
+                    cudaStreamSynchronize(copy_);
+                    int ok = 0, bad = 0;
+                    for (int i = 0; i < pf_n; ++i) {
+                        std::vector<uint8_t> back(bytes[i]);
+                        const bool same = cudaMemcpy(back.data(), (const void*) pf_ptr[i], bytes[i], cudaMemcpyDeviceToHost) ==
+                                              cudaSuccess && std::memcmp(back.data(), srcs[i], bytes[i]) == 0;
+                        ++(same ? ok : bad);
+                    }
+                    ql_prefetch_verified(ok, bad);
+                }
+                return;
+            }
             if (pf_copy_ != nullptr && pf_n > 0 && !ql_pf_land()) {   // QuantLab (11/23) STRATA_QL_PF_THREAD: the thread issues them
                 QlPfJob j;
                 j.n = pf_n;
@@ -4985,6 +5044,26 @@ void Verifier::raise_flagB(uint32_t want) {
 // Plan v0.3 P6: the PCIe share by DMA.  The copy engine moves the blobs while the CPU computes its own share and the
 // GPU its VRAM experts; a host function raises flag B when they have landed (the graph waits for it before the PCIe
 // groups).  Staging is split between the two token groups of a split window.
+int ql_prefetch_used_now();       // QuantLab (11/24) STRATA_QL_PF_QUEUE (expert_source.cpp): the plan's slot readers
+void ql_prefetch_land_skipped();
+
+// QuantLab (11/24) STRATA_QL_PF_QUEUE: flag B raised with no copy of its own goes behind the DMA queue in a two-group window
+// (the flag keeps the larger value, so group 1's direct raise could pass group 0's wait while group 0's copies are queued -
+// engine 3's review 1.2, B3); one group as before (raise_flagB: the GPU is past the earlier steps' waits by then).
+void Verifier::raise_flagB_ordered(uint32_t want) {
+    if (ql_pf_queue() && ql_cur_G_ > 1 && ql_dma_thread0_on() && sink_.pcie_mode == 0) {
+        QlDmaJob j;
+        j.want = want;
+        ql_dma_push(j);
+        return;
+    }
+    if (pfq_step_live_) {   // QuantLab (11/24) STRATA_QL_PF_QUEUE: no plan reads a slot
+        pfq_step_live_ = false;
+        raise_flag(h_pfland_, want);
+    }
+    raise_flagB_ordered(want);   // QuantLab (11/24): raise_flagB unless PF_QUEUE in a two-group window
+}
+
 void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
     Verifier* v = (Verifier*) ctx;
     if (v->pf_job_live_) {   // QuantLab (11/23) STRATA_QL_PF_THREAD: this step's prefetch copies first on the copy stream
@@ -4996,6 +5075,13 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
         v->copy_used_ = true;
     }
     const uint32_t want = v->cur_layer_ + 1;
+    if (v->pfq_step_live_) {   // QuantLab (11/24) STRATA_QL_PF_QUEUE: the plan reads no slot - the GPU need not wait for them
+        v->pfq_step_live_ = false;
+        if (ql_prefetch_used_now() == 0) {
+            raise_flag(v->h_pfland_, want);   // (one group only: a two-group window copies nothing ahead)
+            ql_prefetch_land_skipped();
+        }
+    }
     if (n <= 0) {
         if (ql_flagb_skip0_on()) {   // QuantLab (11/15) (B): the window's wait is skipped for this group (the same test there)
             g_ql_flagb_calls.fetch_add(1, std::memory_order_relaxed);
@@ -5009,7 +5095,7 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
         // (#5096, raise_flag_b_ordered) is that host function on the copy stream whenever copies are queued (copy_used_, which
         // pf_issue sets), so the switch needs no branch of its own here.)
         v->pf_pending_ = false;
-        v->raise_flagB(want);   // an empty plan stays behind the copies already queued (upstream's ordered raise, or the GPU's)
+        v->raise_flagB_ordered(want);   // QuantLab (11/24): raise_flagB unless PF_QUEUE in a two-group window (raise_flagB itself: upstream's ordered raise, or the GPU's)
         return;
     }
     v->pf_pending_ = false;   // (the copies below are behind the prefetch ones on the same stream)
@@ -5068,7 +5154,8 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
 void Verifier::ql_dma_push(const QlDmaJob& j) {
     if (!ql_dma_thr_.joinable()) {
         ql_dma_quit_.store(false, std::memory_order_relaxed);
-        ql_dma_thr_ = std::thread([this] { ql_dma_loop(); });
+        if (ql_pf_queue()) ql_dma_thr_ = std::thread([this] { ql_dma_loop_q(); });   // QuantLab (11/24) STRATA_QL_PF_QUEUE
+        else ql_dma_thr_ = std::thread([this] { ql_dma_loop(); });
     }
     const uint32_t h = ql_dma_head_.load(std::memory_order_relaxed);
     for (uint32_t d = ql_dma_done_.load(std::memory_order_acquire); h - d >= kQlDmaRing; d = ql_dma_done_.load(std::memory_order_acquire))
@@ -5076,13 +5163,92 @@ void Verifier::ql_dma_push(const QlDmaJob& j) {
     ql_dma_jobs_[h % kQlDmaRing] = j;
     ql_dma_head_.store(h + 1, std::memory_order_release);
     ql_dma_head_.notify_one();
+    if (ql_pf_queue()) {   // QuantLab (11/24): the queue loop waits on the kick (both queues)
+        ql_dma_kick_.fetch_add(1, std::memory_order_release);
+        ql_dma_kick_.notify_one();
+    }
+    if (ql_pf_queue()) {   // QuantLab (11/24): the queue loop waits on the kick (both queues)
+        ql_dma_kick_.fetch_add(1, std::memory_order_release);
+        ql_dma_kick_.notify_one();
+    }
     copy_used_ = true;
+}
+
+// QuantLab (11/24) STRATA_QL_PF_QUEUE: a step's prefetch copies for the DMA thread (P1, behind every queued P0 job)
+void Verifier::ql_pfq_push(const QlPfqJob& j) {
+    if (!ql_dma_thr_.joinable()) {
+        ql_dma_quit_.store(false, std::memory_order_relaxed);
+        ql_dma_thr_ = std::thread([this] { ql_dma_loop_q(); });
+    }
+    const uint32_t h = ql_pfq_head_.load(std::memory_order_relaxed);
+    for (uint32_t d = ql_pfq_done_.load(std::memory_order_acquire); h - d >= kQlPfqRing; d = ql_pfq_done_.load(std::memory_order_acquire))
+        ql_pfq_done_.wait(d, std::memory_order_acquire);   // the ring is full: the thread is behind (not expected)
+    ql_pfq_jobs_[h % kQlPfqRing] = j;
+    ql_pfq_head_.store(h + 1, std::memory_order_release);
+    ql_dma_kick_.fetch_add(1, std::memory_order_release);
+    ql_dma_kick_.notify_one();
+    copy_used_ = true;   // the window's end syncs the copy stream
+}
+
+// QuantLab (11/24) STRATA_QL_PF_QUEUE: the DMA thread issues a P1 job - its copies into the slots, then PF_LAND's raise
+// behind them on copy_ (the GPU's wait for the slots it reads), and pushes the stream (WDDM)
+void Verifier::ql_pfq_submit(const QlPfqJob& j) {
+    for (int i = 0; i < j.n; ++i) {
+        if (cudaMemcpyAsync(j.dst[i], j.src[i], j.bytes[i], cudaMemcpyHostToDevice, copy_) != cudaSuccess) {
+            std::fprintf(stderr, "strata ql prefetch (queue): a copy could not be issued: %s\n", cudaGetErrorString(cudaGetLastError()));
+            std::fflush(stderr);
+            release_gpu_waits(5000);
+            std::abort();
+        }
+    }
+    if (h_pfland_ != nullptr) {
+        FlagSet& fs = pfq_land_sets_[j.want % (sizeof pfq_land_sets_ / sizeof pfq_land_sets_[0])];
+        fs.flag = h_pfland_;
+        fs.value = j.want;
+        cudaLaunchHostFunc(copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
+    }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    (void) cudaStreamQuery(copy_);   // WDDM keeps a stream's work in the driver until something pushes it (#267)
+#endif
+}
+
+// QuantLab (11/24) STRATA_QL_PF_QUEUE: the DMA thread with two queues - every queued P0 job (a layer's own copies and its
+// flag-B raise) before the next P1 job (a step's prefetch copies)
+void Verifier::ql_dma_loop_q() {
+    if (device_ >= 0) cudaSetDevice(device_);
+    uint32_t next = ql_dma_done_.load(std::memory_order_acquire);
+    uint32_t pnext = ql_pfq_done_.load(std::memory_order_acquire);
+    for (;;) {
+        const uint32_t kick = ql_dma_kick_.load(std::memory_order_acquire);
+        if (ql_dma_quit_.load(std::memory_order_acquire)) return;
+        bool did = false;
+        for (uint32_t h = ql_dma_head_.load(std::memory_order_acquire); next != h; h = ql_dma_head_.load(std::memory_order_acquire)) {
+            ql_dma_submit(ql_dma_jobs_[next % kQlDmaRing]);
+            ++next;
+            ql_dma_done_.store(next, std::memory_order_release);
+            ql_dma_done_.notify_all();
+            did = true;
+        }
+        if (pnext != ql_pfq_head_.load(std::memory_order_acquire)) {
+            ql_pfq_submit(ql_pfq_jobs_[pnext % kQlPfqRing]);
+            ++pnext;
+            ql_pfq_done_.store(pnext, std::memory_order_release);
+            ql_pfq_done_.notify_all();
+            did = true;
+        }
+        if (!did) ql_dma_kick_.wait(kick, std::memory_order_acquire);
+    }
 }
 
 void Verifier::ql_dma_drain() {
     const uint32_t h = ql_dma_head_.load(std::memory_order_acquire);
     for (uint32_t d = ql_dma_done_.load(std::memory_order_acquire); d != h; d = ql_dma_done_.load(std::memory_order_acquire))
         ql_dma_done_.wait(d, std::memory_order_acquire);
+    if (ql_pf_queue()) {   // QuantLab (11/24) STRATA_QL_PF_QUEUE: the prefetch queue's jobs issued too (the sync lands them)
+        const uint32_t ph = ql_pfq_head_.load(std::memory_order_acquire);
+        for (uint32_t d = ql_pfq_done_.load(std::memory_order_acquire); d != ph; d = ql_pfq_done_.load(std::memory_order_acquire))
+            ql_pfq_done_.wait(d, std::memory_order_acquire);
+    }
     if (pf_copy_ != nullptr) {   // QuantLab (11/23) STRATA_QL_PF_THREAD: its queued copies issued, then landed
         const uint32_t ph = ql_pf_head_.load(std::memory_order_acquire);
         for (uint32_t d = ql_pf_done_.load(std::memory_order_acquire); d != ph; d = ql_pf_done_.load(std::memory_order_acquire))
@@ -5219,8 +5385,13 @@ void Verifier::ql_dma_stop() {
     if (!ql_dma_thr_.joinable()) return;
     ql_dma_drain();
     ql_dma_quit_.store(true, std::memory_order_release);
-    ql_dma_head_.fetch_add(1, std::memory_order_release);   // a changed head wakes the wait; the loop then sees quit
-    ql_dma_head_.notify_all();
+    if (ql_pf_queue()) {   // QuantLab (11/24) STRATA_QL_PF_QUEUE: the queue loop waits on the kick (no fake job in the ring)
+        ql_dma_kick_.fetch_add(1, std::memory_order_release);
+        ql_dma_kick_.notify_all();
+    } else {
+        ql_dma_head_.fetch_add(1, std::memory_order_release);   // a changed head wakes the wait; the loop then sees quit
+        ql_dma_head_.notify_all();
+    }
     ql_dma_thr_.join();
 }
 
