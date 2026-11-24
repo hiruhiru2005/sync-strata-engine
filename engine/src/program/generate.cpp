@@ -152,6 +152,7 @@ struct QlPcieAuto {
     bool obj = false;
     int dither0 = 16, dither = 16, obj_step = 16, pairs = 4;   // in 1/256
     double escape = 8.0, obj_z = 2.0;
+    bool esc_half = false;                // QuantLab (11/24 a, 0.1.5) STRATA_QL_PCIE_AUTO_ESCAPE_HALF=1: max(escape, half the window)
     int esc_n = 0;                        // blocks running with the gap beyond the escape
     int center = -1;                      // 1/256; -1: the share in use when the first block starts
     int blk = 0;                          // blocks since the pairs started again (the side: + - - + by blk % 4)
@@ -186,12 +187,14 @@ static QlPcieAuto& ql_pcie_auto() {
         if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_PAIRS")) x.pairs = std::max(2, std::atoi(e));
         if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_OBJ_Z")) x.obj_z = std::max(0.0, std::atof(e));
         if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_ESCAPE")) x.escape = std::max(0.0, std::atof(e));
+        if (const char* e = std::getenv("STRATA_QL_PCIE_AUTO_ESCAPE_HALF")) x.esc_half = e[0] == '1';
         x.dither = x.dither0;
         if (x.obj)
             std::fprintf(stderr, "strata: QuantLab STRATA_QL_PCIE_AUTO_OBJ=1: the share seeks the shortest verify run a window: "
                                  "blocks of %d windows at the center +- %.4f (+ - - +), %d pairs a round, a step of %.4f "
                                  "when the mean difference is over %.2f standard errors; a gap beyond %.2f ms/window moves it "
-                                 "at once\n", x.every, x.dither0 / 256.0, x.pairs, x.obj_step / 256.0, x.obj_z, x.escape);
+                                 "at once%s\n", x.every, x.dither0 / 256.0, x.pairs, x.obj_step / 256.0, x.obj_z, x.escape,
+                         x.esc_half ? " (or half the block's window time, the larger: STRATA_QL_PCIE_AUTO_ESCAPE_HALF=1)" : "");
         if (x.on)
             std::fprintf(stderr, "strata: QuantLab STRATA_QL_PCIE_AUTO=1: the PCIe share follows the measured lag every %d "
                                  "windows (the first %d decisions every %d), band %.2f ms, %.3f .. %.3f, step 1/32%s (at most "
@@ -23577,6 +23580,12 @@ int main(int argc, char** argv) {
             int pa_n = 0, pa_moves = 0;
             const int pa_start = drive.d.pcie_num;
             double pa_run0 = 0;   // QuantLab (11/24) STRATA_QL_PCIE_AUTO_OBJ: dt_run as the block started (dt_run starts at 0)
+            double pa_all0 = 0;   // QuantLab (11/24 a) the same for run + commit + draft (the window's time, ESCAPE_HALF)
+            // QuantLab (11/24 i, 0.1.5) STRATA_QL_PF_AUTO=1: the prefetch's block (windows, its counts and times as it started)
+            int pfa_n = 0;
+            long long pfa_i0 = 0, pfa_u0 = 0;
+            unsigned long long pfa_w0 = 0;
+            double pfa_t0 = 0;
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
@@ -24841,6 +24850,80 @@ int main(int argc, char** argv) {
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 strata::kernels::ql_lag_window_begin();   // QuantLab (11/15) STRATA_QL_LAG (nothing when off)
+                // QuantLab (11/24 i, 0.1.5) STRATA_QL_PF_AUTO=1 (with STRATA_QL_PREFETCH; default off): the prefetch pauses
+                // itself where it does not pay, from what the engine already counts, over blocks of STRATA_QL_PF_AUTO_EVERY
+                // windows (16): the share of its copies a plan read (below STRATA_QL_PF_AUTO_USED, 0.40: the copies mostly
+                // wasted), and the GPU's waits that are not plan / PCIe / CPU rows (QlLag kind 3 - the prefetch's landing
+                // flag PF_LAND; above STRATA_QL_PF_AUTO_WAIT, 0.03, of the window: the copy engine has no room for them).
+                // A pause lasts STRATA_QL_PF_AUTO_REST blocks (8), then one block runs with it again and is judged the same
+                // way.  Paused, a step picks nothing (PF_LAND raised at once); the results are the same bits either way.
+                if (strata::core::ql_prefetch_m() > 0) {
+                    struct PfAuto {
+                        bool on = false;
+                        int every = 16, rest = 8, rest_left = 0;
+                        double used_min = 0.40, wait_max = 0.03;
+                        long long blocks = 0, paused_blocks = 0, pauses = 0, probes = 0;
+                    };
+                    static PfAuto P = [] {
+                        PfAuto x;
+                        const char* v = std::getenv("STRATA_QL_PF_AUTO");
+                        x.on = v != nullptr && v[0] == '1';
+                        if (const char* e = std::getenv("STRATA_QL_PF_AUTO_EVERY")) x.every = std::max(4, std::atoi(e));
+                        if (const char* e = std::getenv("STRATA_QL_PF_AUTO_REST")) x.rest = std::max(1, std::atoi(e));
+                        if (const char* e = std::getenv("STRATA_QL_PF_AUTO_USED")) x.used_min = std::max(0.0, std::atof(e));
+                        if (const char* e = std::getenv("STRATA_QL_PF_AUTO_WAIT")) x.wait_max = std::max(0.0, std::atof(e));
+                        if (x.on)
+                            std::fprintf(stderr, "strata: QuantLab STRATA_QL_PF_AUTO=1: the prefetch pauses itself over blocks of %d "
+                                                 "windows when under %.2f of its copies are read or the GPU's other waits pass %.3f of "
+                                                 "the window; %d blocks, then one block with it again\n", x.every, x.used_min,
+                                         x.wait_max, x.rest);
+                        return x;
+                    }();
+                    if (P.on) {
+                        strata::kernels::QlLag* L = strata::kernels::ql_lag_host();
+                        const double t_all = dt_run + dt_commit + dt_draft;
+                        if (pfa_n == 0) {   // a block starts (also at a request's first window: a block never spans two)
+                            strata::core::ql_prefetch_totals(pfa_i0, pfa_u0);
+                            pfa_w0 = L != nullptr ? L->ns[3] : 0;
+                            pfa_t0 = t_all;
+                        }
+                        if (++pfa_n > P.every) {   // the block's windows have run (this window's begin closes it)
+                            const double nw = (double) (pfa_n - 1);
+                            ++P.blocks;
+                            if (strata::core::ql_prefetch_paused()) {
+                                ++P.paused_blocks;
+                                if (--P.rest_left <= 0) {   // rested: one block with the prefetch again
+                                    strata::core::ql_prefetch_pause(false);
+                                    ++P.probes;
+                                }
+                            } else {
+                                long long i1 = 0, u1 = 0;
+                                strata::core::ql_prefetch_totals(i1, u1);
+                                const long long di = i1 - pfa_i0, du = u1 - pfa_u0;
+                                const double win = (t_all - pfa_t0) / nw;
+                                const double w3 = L != nullptr ? (double) (L->ns[3] - pfa_w0) / 1e6 / nw : 0.0;
+                                const bool few = di >= 32 && (double) du < P.used_min * (double) di;
+                                const bool late = win > 0.0 && w3 > P.wait_max * win;
+                                if (few || late) {
+                                    strata::core::ql_prefetch_pause(true);
+                                    P.rest_left = P.rest;
+                                    ++P.pauses;
+                                    std::fprintf(stderr, "strata ql pf auto: paused for %d blocks (%s: read %lld of %lld copies, "
+                                                         "other waits %.3f of %.2f ms a window)\n", P.rest,
+                                                 few && late ? "few read, late" : few ? "few read" : "late", du, di, w3, win);
+                                }
+                            }
+                            pfa_n = 1;   // this window starts the next block
+                            strata::core::ql_prefetch_totals(pfa_i0, pfa_u0);
+                            pfa_w0 = L != nullptr ? L->ns[3] : 0;
+                            pfa_t0 = t_all;
+                        }
+                        if (first_window && P.blocks > 0)   // once a request: the counts since the start
+                            std::fprintf(stderr, "strata ql pf auto (since the start): %lld blocks, %lld paused, %lld pauses, %lld "
+                                                 "probes; now %s\n", P.blocks, P.paused_blocks, P.pauses, P.probes,
+                                         strata::core::ql_prefetch_paused() ? "paused" : "on");
+                    }
+                }
                 // QuantLab (11/20, 0.1.3) (c): the first decisions after the start come sooner
                 if (ql_pcie_auto().on && !req_pcie_set && split_drive.n <= 1 &&
                     ++pa_n >= (!ql_pcie_auto().obj && ql_pcie_auto().decisions < ql_pcie_auto().fast_n
@@ -24875,12 +24958,17 @@ int main(int argc, char** argv) {
                             }
                             const double jc = J - beta * (x - xm);
                             bool restart = false;
-                            if (!(std::fabs(gap) > A.escape)) A.esc_n = 0;
+                            // QuantLab (11/24 a, 0.1.5) STRATA_QL_PCIE_AUTO_ESCAPE_HALF=1: the escape is the larger of
+                            // STRATA_QL_PCIE_AUTO_ESCAPE and half this block's window (run + commit + draft), so a PC with long
+                            // windows (a Radeon's 40-60 ms) is not moved by the gap rule at every block; off: as before
+                            const double esc = A.esc_half ? std::max(A.escape, 0.5 * (dt_run + dt_commit + dt_draft - pa_all0) / nw)
+                                                          : A.escape;
+                            if (!(std::fabs(gap) > esc)) A.esc_n = 0;
                             if (A.center < 0) {   // the first block ran at the start's share: the center, no pair yet
                                 A.center = cur;
                                 restart = true;
                                 how = " (obj: start)";
-                            } else if (A.escape > 0.0 && std::fabs(gap) > A.escape && ++A.esc_n >= 2) {   // a load came or went
+                            } else if (A.escape > 0.0 && std::fabs(gap) > esc && ++A.esc_n >= 2) {   // a load came or went
                                 A.esc_n = 0;
                                 A.center += (gap > 0.0 ? 1 : -1) * A.step * mult;
                                 restart = true;
@@ -24983,6 +25071,7 @@ int main(int argc, char** argv) {
                     }
                     pa_n = 0;
                     pa_run0 = dt_run;
+                    pa_all0 = dt_run + dt_commit + dt_draft;
                 }
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);

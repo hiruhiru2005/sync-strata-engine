@@ -7723,8 +7723,16 @@ void ql_prefetch_bounced(int n, double us) {
     g_pf_all.bounce_us += us;
 }
 
+namespace {
+std::atomic<bool> g_ql_pf_paused{false};   // QuantLab (11/24 i) STRATA_QL_PF_AUTO
+}
+void ql_prefetch_pause(bool paused) { g_ql_pf_paused.store(paused, std::memory_order_relaxed); }
+bool ql_prefetch_paused() { return g_ql_pf_paused.load(std::memory_order_relaxed); }
+void ql_prefetch_totals(long long& issued, long long& used) { issued = (long long) g_pf_all.issued; used = (long long) g_pf_all.used; }
+
 int ql_prefetch_pick(int64_t layer, const int32_t* e0, int n_tok, int k, int m, int32_t* ex, const uint8_t** src,
                      size_t* bytes, uint8_t* unpinned) {
+    if (g_ql_pf_paused.load(std::memory_order_relaxed)) return 0;   // QuantLab (11/24 i) STRATA_QL_PF_AUTO: paused
     ExpertDispatch* dp = tl_pf_d;
     if (dp == nullptr || dp->src == nullptr || dp->host_res == nullptr || e0 == nullptr || n_tok < 1 || k < 1 ||
         n_tok * k > 128 || m < 1 || layer < 0)

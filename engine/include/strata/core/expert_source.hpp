@@ -817,6 +817,12 @@ constexpr int kQlPrefetchMax = 8;
 int ql_prefetch_m();
 void ql_prefetch_set_pcie_mode(int mode);   ///< 0 dma, 1 direct, 2 kernel - as Verifier::set_pcie_mode (generate.cpp)
 bool ql_pf_queue_blocked();                 ///< STRATA_QL_PF_QUEUE=1 asked, its needs not met (verify.cpp)
+/// QuantLab (11/24 i, 0.1.5) STRATA_QL_PF_AUTO=1 (generate.cpp decides): while paused, `ql_prefetch_pick` picks nothing,
+/// so a layer-step copies nothing ahead and PF_LAND is raised at once (the path of a step whose guesses are all in VRAM)
+void ql_prefetch_pause(bool paused);
+bool ql_prefetch_paused();
+/// The copies ahead and the ones a plan read, since the start (the decode thread reads them between windows)
+void ql_prefetch_totals(long long& issued, long long& used);
 int ql_prefetch_mode();   ///< 0 A (STRATA_QL_PREFETCH_MODE unset), 1 B
 bool ql_prefetch_verify();
 int ql_prefetch_pick(int64_t layer, const int32_t* e0, int n_tok, int k, int m, int32_t* ex, const uint8_t** src,
