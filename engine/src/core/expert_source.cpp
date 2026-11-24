@@ -7644,8 +7644,31 @@ bool ql_predict_stats_on() { return ql_predict_stats_level() >= 1; }
 // light early routing E0 predicts into prefetch slots before the layer's plan (verify.cpp); the plan points PCIe groups
 // of those experts at the slots.  STRATA_QL_PREFETCH_MODE=B (A default), STRATA_QL_PREFETCH_STATS=1,
 // STRATA_QL_PREFETCH_VERIFY=1 (test mode: each copy read back and compared).
+namespace {
+std::atomic<int> g_ql_pf_pcie_mode{-1};   // QuantLab (11/24 G): -1 not named (no gate), else Verifier::set_pcie_mode's value
+}
+void ql_prefetch_set_pcie_mode(int mode) { g_ql_pf_pcie_mode.store(mode, std::memory_order_relaxed); }
 int ql_prefetch_m() {
-    static const int m = [] { const char* v = std::getenv("STRATA_QL_PREFETCH"); return v ? std::clamp(std::atoi(v), 0, kQlPrefetchMax) : 0; }();
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_QL_PREFETCH");
+        const int asked = v ? std::clamp(std::atoi(v), 0, kQlPrefetchMax) : 0;
+        if (asked > 0 && ql_pf_queue_blocked()) {   // QuantLab (11/24 G): the queue asked for and not possible
+            std::fprintf(stderr, "strata ql prefetch: off (STRATA_QL_PF_QUEUE=1 asked, and the queue cannot run here: no other "
+                                 "form of the prefetch is run; nothing is taken for it)\n");
+            return 0;
+        }
+        return asked;
+    }();
+    if (m > 0) {   // QuantLab (11/24 G): the copies ahead need --pcie-mode dma (Verifier's pf_live); else none is taken
+        const int pm = g_ql_pf_pcie_mode.load(std::memory_order_relaxed);
+        if (pm > 0) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "strata ql prefetch: off (--pcie-mode %s: the copies ahead need --pcie-mode dma; nothing is "
+                                     "taken for it)\n", pm == 1 ? "direct" : "kernel");
+            return 0;
+        }
+    }
     return m;
 }
 int ql_prefetch_mode() {

@@ -4771,6 +4771,9 @@ int main(int argc, char** argv) {
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
     }
+    // QuantLab (11/24 G, the 0.1.5 port): the prefetch (STRATA_QL_PREFETCH) learns the PCIe mode before any verifier's init
+    // takes its slots - the value each verifier gets from set_pcie_mode below; not dma: no slot is taken (it never ran there)
+    strata::core::ql_prefetch_set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
 #if defined(STRATA_USE_HIP)
     {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
         // any engine code reads its switches (they are read at first use), and the user's own settings are kept

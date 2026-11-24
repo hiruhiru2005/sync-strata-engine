@@ -810,7 +810,13 @@ void ql_set_early(const float* e0, const float* e1, int n_tok, int64_t layer, fl
 /// The plan points a PCIe group of such an expert at its slot and skips its DMA.  `ql_prefetch_late`: E0 came after the
 /// doorbell.  Stats (STRATA_QL_PREFETCH_STATS=1) print with ql_pred_end.
 constexpr int kQlPrefetchMax = 8;
+/// QuantLab (11/24 G, the 0.1.5 port): 0 also where the prefetch could not run as asked - STRATA_QL_PF_QUEUE=1 without the
+/// queue (verify.cpp ql_pf_queue_blocked: no STRATA_QL_DMA_THREAD0, STRATA_QL_DMA_GPUFLAG=1, no PF_LAND or a prefetch
+/// thread), or a --pcie-mode other than dma named by `ql_prefetch_set_pcie_mode` before the verifiers' init; then no slot,
+/// id buffer or flag is taken.  Without PF_QUEUE and without that call it is STRATA_QL_PREFETCH as before.
 int ql_prefetch_m();
+void ql_prefetch_set_pcie_mode(int mode);   ///< 0 dma, 1 direct, 2 kernel - as Verifier::set_pcie_mode (generate.cpp)
+bool ql_pf_queue_blocked();                 ///< STRATA_QL_PF_QUEUE=1 asked, its needs not met (verify.cpp)
 int ql_prefetch_mode();   ///< 0 A (STRATA_QL_PREFETCH_MODE unset), 1 B
 bool ql_prefetch_verify();
 int ql_prefetch_pick(int64_t layer, const int32_t* e0, int n_tok, int k, int m, int32_t* ex, const uint8_t** src,

@@ -754,6 +754,14 @@ bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
 bool ql_flagb_skip0_enabled() { return ql_flagb_skip0_on(); }
 void ql_flagb_skip0_counts(long long& calls, long long& skips) { ql_flagb_counts(calls, skips); }
 
+// QuantLab (11/24 G, the 0.1.5 port) for ql_prefetch_m (expert_source.cpp): the queue was asked for and cannot run, so
+// the prefetch is not run in another form (the launcher passes the same switches to every PC; Linux keeps
+// STRATA_QL_DMA_GPUFLAG=1 and a Radeon has no STRATA_QL_DMA_THREAD0, where the older forms are unmeasured)
+bool ql_pf_queue_blocked() {
+    const char* v = std::getenv("STRATA_QL_PF_QUEUE");
+    return v != nullptr && v[0] == '1' && !ql_pf_queue();
+}
+
 namespace {
 std::atomic<const Verifier*> g_diag_verifier{nullptr};
 void diag_active_verifier(std::FILE* f) {
