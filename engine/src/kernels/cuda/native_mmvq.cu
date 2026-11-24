@@ -4518,7 +4518,14 @@ bool tune_same(const TuneCand& a, const TuneCand& b, int ncols) {
 
 bool native_mmvq_tune_enabled() {
     const char* v = std::getenv("STRATA_MMVQ_TUNE");
+#if defined(__HIPCC__)
+    // QuantLab (11/25, the owner's decision for 0.1.5): off by default on HIP until it has run once on a Radeon (its
+    // candidates, native_mmvq's B6 modes, have never run on one); STRATA_MMVQ_TUNE=1 turns it on.  A temporary split by
+    // GPU vendor for a check not yet made, not a per-card value: the launcher can turn it on without a rebuild.
+    if (v == nullptr || v[0] != '1') return false;
+#else
     if (v != nullptr && v[0] == '0') return false;
+#endif
     const char* pf = std::getenv("STRATA_MMVQ_IL_PF");
     const char* rows = std::getenv("STRATA_MMVQ_IL_ROWS");
     return !(pf != nullptr && pf[0] != '\0') && !(rows != nullptr && rows[0] != '\0');
