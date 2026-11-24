@@ -45,6 +45,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -4489,8 +4490,9 @@ void native_mmvq_il_pf(int) {}
 // Every candidate's output is compared with today's on the device first (a difference drops it and is reported; by
 // construction there is none).  The weights are the model's own layers, rotated so every timed read is cold; the GPU
 // first runs today's kernel for 0.3 s (clocks up); the candidates are timed in turns (round r times every candidate
-// before round r + 1) and compared by the median of the rounds; a candidate replaces today's choice only when it is 3%
-// and 0.3 us faster.  No value depends on the model or the card's name: the shapes are what the caller passes, the
+// before round r + 1), every candidate for 2 rounds, then today and the 3 fastest for 5 rounds; a candidate replaces
+// today's choice only when it beats today in every one of those rounds (paired within the round) and its median is 3%
+// and 0.3 us under today's.  No value depends on the model or the card's name: the shapes are what the caller passes, the
 // times are this card's.  STRATA_MMVQ_IL_PF / STRATA_MMVQ_IL_ROWS (explicit choices) turn it off.
 namespace {
 __global__ void tune_cmp_kernel(const unsigned* __restrict__ a, const unsigned* __restrict__ b, int n, int* flag) {
@@ -4653,41 +4655,82 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                     over = true;
                     break;
                 }
-                // timing in turns: R rounds, k calls a candidate a round, the layers rotating (cold reads)
-                constexpr int R = 5, k = 8;
-                std::vector<std::vector<float>> us(nc);
+                // timing (11/25): the layers rotating (cold reads); a batch of k calls between two events, k set so one batch
+                // takes about 60 us (a small matrix needs more calls for the events' own cost to stay small); two stages:
+                //   1. every candidate, 2 rounds in turns, each candidate's best round;
+                //   2. today and the 3 fastest of stage 1, 5 rounds in turns (today first in even rounds, last in odd ones):
+                //      a candidate replaces today's choice only when it beats today in EVERY round (paired within the round)
+                //      and its median is 3% and 0.3 us under today's.  (11/24's single stage took 2.9 s and, on the shared
+                //      expert's 9 us matrix, kept a slower kernel that had won one noisy median.)
                 size_t rot = 1;
-                for (int r = 0; r < R; ++r) {
-                    for (int c = 0; c < nc; ++c) {
-                        if (hflag[c]) continue;
-                        cudaEventRecord(ev[2 * c], s);
-                        for (int i = 0; i < k; ++i) launch(cand[c], sh.weights[rot++ % nw], dy1);
-                        cudaEventRecord(ev[2 * c + 1], s);
+                auto time_round = [&](const std::vector<int>& order, int k, std::vector<std::vector<float>>& us) {
+                    for (size_t j = 0; j < order.size(); ++j) {
+                        cudaEventRecord(ev[2 * j], s);
+                        for (int i = 0; i < k; ++i) launch(cand[order[j]], sh.weights[rot++ % nw], dy1);
+                        cudaEventRecord(ev[2 * j + 1], s);
                     }
                     cudaStreamSynchronize(s);
-                    for (int c = 0; c < nc; ++c) {
-                        if (hflag[c]) continue;
+                    for (size_t j = 0; j < order.size(); ++j) {
                         float ms = 0.f;
-                        cudaEventElapsedTime(&ms, ev[2 * c], ev[2 * c + 1]);
-                        us[c].push_back(ms * 1000.f / k);
+                        cudaEventElapsedTime(&ms, ev[2 * j], ev[2 * j + 1]);
+                        us[order[j]].push_back(ms * 1000.f / k);
                     }
+                };
+                auto median = [](std::vector<float> v) {
+                    if (v.empty()) return 1e30f;
+                    std::sort(v.begin(), v.end());
+                    return v[v.size() / 2];
+                };
+                int k = 8;
+                {
+                    std::vector<std::vector<float>> probe(nc);
+                    time_round(std::vector<int>{0}, 4, probe);
+                    const float t1 = probe[0].empty() ? 10.f : std::max(1.f, probe[0][0]);
+                    k = std::max(8, std::min(32, (int) std::ceil(60.f / t1)));
+                }
+                std::vector<int> all;
+                int nd = 0;
+                for (int c = 0; c < nc; ++c) {
+                    if (hflag[c]) ++nd;
+                    else all.push_back(c);
+                }
+                std::vector<std::vector<float>> us1(nc);
+                for (int r = 0; r < 2; ++r) time_round(all, k, us1);
+                std::vector<float> best1(nc, 1e30f);
+                for (int c : all)
+                    for (float v : us1[c]) best1[c] = std::min(best1[c], v);
+                std::vector<int> fin;   // the 3 fastest besides today (and besides today's own configuration)
+                {
+                    std::vector<int> o;
+                    for (int c : all)
+                        if (c != 0 && !tune_same(cand[c], today, ncols)) o.push_back(c);
+                    std::sort(o.begin(), o.end(), [&](int a, int b) { return best1[a] < best1[b]; });
+                    for (size_t j = 0; j < o.size() && j < 3; ++j) fin.push_back(o[j]);
+                }
+                constexpr int R2 = 5;
+                std::vector<std::vector<float>> us2(nc);
+                for (int r = 0; r < R2; ++r) {
+                    std::vector<int> order;
+                    if (r % 2 == 0) order.push_back(0);
+                    for (int c : fin) order.push_back(c);
+                    if (r % 2 == 1) order.push_back(0);
+                    time_round(order, k, us2);
+                }
+                const float med0 = median(us2[0]);
+                int best = 0;
+                float medb = med0;
+                for (int c : fin) {
+                    bool every = !us2[c].empty() && us2[c].size() == us2[0].size();
+                    for (size_t r = 0; every && r < us2[c].size(); ++r) every = us2[c][r] < us2[0][r];
+                    const float m = median(us2[c]);
+                    if (every && m <= med0 * 0.97f && med0 - m >= 0.3f && m < medb) { best = c; medb = m; }
                 }
                 std::vector<float> med(nc, 1e30f);
-                for (int c = 0; c < nc; ++c) {
-                    if (us[c].empty()) continue;
-                    std::vector<float> v = us[c];
-                    std::sort(v.begin(), v.end());
-                    med[c] = v[v.size() / 2];
-                }
-                int best = 0, nd = 0;
-                for (int c = 1; c < nc; ++c) {
-                    if (hflag[c]) { ++nd; continue; }
-                    if (med[c] < med[best]) best = c;
-                }
+                med[0] = med0;
+                if (best != 0) med[best] = medb;
                 differ += nd;
                 ++cases;
-                const bool better = best != 0 && med[best] <= med[0] * 0.97f && med[0] - med[best] >= 0.3f &&
-                                    !tune_same(cand[best], today, ncols);
+                const bool better = best != 0;
                 if (better) {
                     TunePick pk;
                     if (cand[best].kind == 1) { pk.il_rows = cand[best].rows; pk.pf = cand[best].pf; }
