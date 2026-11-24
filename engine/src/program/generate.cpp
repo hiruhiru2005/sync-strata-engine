@@ -3304,7 +3304,10 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
     // direction.<l> is projected out right after the first on each layer the first steers (project mode only).  Each is
     // made orthogonal to the first's unit direction of that layer and unit here (fp64); a layer without one is not steered
     // by it.  The file's own scale is not used: a projection has no strength (the same file and setting for every model).
-    std::vector<float> dir2, s2;
+    // QuantLab (11/25) the one-sided form: when the file also holds threshold.<l> (f32 x 1) - the component along the unit
+    // direction.<l> above which a token is moved - every steered layer must have one, and a token is moved only by its excess
+    // (cvec.hpp).  The threshold is rescaled to the direction as made here (orthogonal to the first, unit): tau |src| / nu.
+    std::vector<float> dir2, s2, tau2;
     if (const char* p2 = std::getenv("STRATA_QL_CVEC2"); p2 != nullptr && p2[0] != '\0') {
         if (o.cvec_mode != 0) { err = "STRATA_QL_CVEC2 needs --cvec-mode project"; return false; }
         dir2.assign((size_t) (L * N), 0.0f);
@@ -3318,6 +3321,19 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
                 err = std::string(p2) + ": not a control vector GGUF (STRATA_QL_CVEC2)";
                 return false;
             }
+            std::vector<double> thr((size_t) L, 0.0);
+            std::vector<bool> has_thr((size_t) L, false);
+            bool any_thr = false;
+            for (const strata::TensorInfo& t : f.tensors()) {
+                if (t.name.rfind("threshold.", 0) != 0) continue;
+                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                if (t.type != 0 || t.elements() != 1) { err = std::string(p2) + ": " + t.name + " must be 1 f32"; return false; }
+                if (l < 0 || l >= L) continue;
+                thr[(size_t) l] = *reinterpret_cast<const float*>(f.tensor_data(t));
+                has_thr[(size_t) l] = true;
+                any_thr = true;
+            }
+            if (any_thr) tau2.assign((size_t) L, 0.0f);
             for (const strata::TensorInfo& t : f.tensors()) {
                 if (t.name.rfind("direction.", 0) != 0) continue;
                 const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
@@ -3337,6 +3353,10 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
                 nu = std::sqrt(nu);
                 cmax = std::max(cmax, std::fabs(c) / std::sqrt(n0));
                 if (nu <= 1e-6 * std::sqrt(n0)) continue;   // (nearly) the first direction itself: nothing left
+                if (any_thr) {
+                    if (!has_thr[(size_t) l]) { err = std::string(p2) + ": " + t.name + " has no threshold." + std::to_string(l); return false; }
+                    tau2[(size_t) l] = (float) (thr[(size_t) l] * std::sqrt(n0) / nu);
+                }
                 for (int64_t j = 0; j < N; ++j) dir2[(size_t) (l * N + j)] = (float) (u[(size_t) j] / nu);
                 s2[(size_t) l] = 1.0f;
                 ++n2;
@@ -3346,9 +3366,10 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
             return false;
         }
         if (n2 == 0) { err = std::string("STRATA_QL_CVEC2 ") + p2 + ": no direction on a layer the first steers"; return false; }
-        if (!strata::kernels::cvec2_upload(dir2, s2, err)) return false;
-        std::fprintf(stderr, "strata: STRATA_QL_CVEC2 %s: a second direction projected out on %d layers (made orthogonal "
-                             "to the first; largest |cos| with it %.3f)\n", p2, n2, cmax);
+        if (!strata::kernels::cvec2_upload(dir2, s2, tau2, err)) return false;
+        std::fprintf(stderr, "strata: STRATA_QL_CVEC2 %s: a second direction %s on %d layers (made orthogonal "
+                             "to the first; largest |cos| with it %.3f)\n", p2,
+                     tau2.empty() ? "projected out" : "moved down to its threshold where above it (one-sided)", n2, cmax);
     }
     {
         strata::core::SessionIdentityBuilder b(0x43564543ull);   // "CVEC"
@@ -3361,6 +3382,7 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
         if (!dir2.empty()) {   // QuantLab (11/24): a session made with STRATA_QL_CVEC2 is another state
             b.bytes("dir2", dir2.data(), dir2.size() * sizeof(float));
             b.bytes("scale2", s2.data(), s2.size() * sizeof(float));
+            if (!tau2.empty()) b.bytes("tau2", tau2.data(), tau2.size() * sizeof(float));   // 11/25: the one-sided form
         }
         digest = b.digest();
         if (digest == 0) digest = 1;   // 0 means "none loaded"

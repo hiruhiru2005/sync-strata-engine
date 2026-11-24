@@ -4,12 +4,16 @@
 //   3. switched off: R unchanged without a pending write; with one, R is BITWISE the write the fused read folds
 //      (fused_gr_read with apply), which is what keeps a loaded-but-off vector identical to the stock engine.
 //   4. a layer without a direction is untouched.
+//   5. QuantLab (11/24) STRATA_QL_CVEC2: a second direction projected out after the first.
+//   6. QuantLab (11/25) its one-sided form: a token whose streams' mean component is above tau moves down to tau (every
+//      stream by the same amount), one below it is left bitwise; off layer and switched off untouched.
 
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/fused_gr.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -210,7 +214,8 @@ int main() {
         nu = std::sqrt(nu);
         for (int64_t j = 0; j < N; ++j) dir2[(size_t) (kLayer * N + j)] = (float) (u0[(size_t) j] / nu);
         s2[(size_t) kLayer] = 1.0f;
-        if (!k::cvec2_upload(dir2, s2, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        if (!k::cvec2_upload(dir2, s2, {}, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        check(!k::cvec2_one_sided(), "no thresholds: the projection");
         check(k::cvec2_loaded(), "cvec2_loaded() after cvec2_upload");
         up(dR, R);
         k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
@@ -246,6 +251,74 @@ int main() {
         ck(cudaDeviceSynchronize(), "two directions, off");
         check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0, "two directions, switched off: R unchanged");
         k::cvec_set_enabled(true);
+
+        // ---- 6. the one-sided form (11/25): tau between the tokens' mean components, so some move and some do not
+        std::printf("second direction, one-sided\n");
+        {
+        std::vector<double> m((size_t) T, 0.0);   // the streams' mean component along u (the first's projection leaves it: u . v = 0)
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t c = 0; c < HC; ++c) {
+                const float* h = R.data() + t * D + c * N;
+                for (int64_t j = 0; j < N; ++j) m[(size_t) t] += (double) h[j] * u[j];
+            }
+            m[(size_t) t] /= (double) HC;
+        }
+        std::vector<double> ms = m;
+        std::sort(ms.begin(), ms.end());
+        const float tau = (float) (0.5 * (ms[2] + ms[3]));   // T = 5: the two largest move, the three smallest do not
+        std::vector<float> tau2((size_t) L, 0.0f);
+        // the first's projection alone (a threshold no token reaches: the second kernel writes nothing), the bitwise
+        // reference for the tokens left as they were
+        tau2[(size_t) kLayer] = 1e30f;
+        if (!k::cvec2_upload(dir2, s2, tau2, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "one-sided, nothing above");
+        const auto first_only = down(dR, R.size());
+        tau2[(size_t) kLayer] = tau;
+        if (!k::cvec2_upload(dir2, s2, tau2, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        check(k::cvec2_one_sided(), "thresholds: the one-sided form");
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "one-sided");
+        const auto got = down(dR, R.size());
+        double worst = 0.0, worst_m = 0.0;
+        int moved = 0, same_bits = 0;
+        for (int64_t t = 0; t < T; ++t) {
+            const double e = std::max(0.0, m[(size_t) t] - (double) tau);
+            moved += e > 0.0;
+            double after = 0.0;
+            for (int64_t c = 0; c < HC; ++c) {
+                const float* h = R.data() + t * D + c * N;
+                double dv = 0.0;
+                for (int64_t j = 0; j < N; ++j) dv += (double) h[j] * v[j];
+                for (int64_t j = 0; j < N; ++j) {
+                    const double g = got[(size_t) (t * D + c * N + j)];
+                    worst = std::fmax(worst, std::fabs(g - (h[j] - dv * v[j] - e * u[j])));
+                    after += g * u[j];
+                }
+            }
+            after /= (double) HC;
+            worst_m = std::fmax(worst_m, std::fabs(after - std::min(m[(size_t) t], (double) tau)));
+            if (e == 0.0)   // bitwise the first's projection alone
+                same_bits += std::memcmp(got.data() + t * D, first_only.data() + t * D, (size_t) D * 4) == 0;
+        }
+        std::printf("    moved %d of %lld; max |err| %.3g; max |mean component - min(m, tau)| %.3g\n", moved, (long long) T, worst, worst_m);
+        check(moved == 2, "the two tokens above tau move, the three below do not");
+        check(worst < 1e-4, "one-sided: h - (h.v) v - max(0, mean(h.u) - tau) u");
+        check(worst_m < 1e-3, "the moved tokens' mean component is tau, the others' unchanged");
+        check(same_bits == T - moved, "a token below tau: bitwise the first's projection alone");
+        up(dR, R);
+        k::cvec_apply(dR, kOff, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "one-sided, off layer");
+        check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0, "one-sided: a layer the first does not steer is untouched");
+        k::cvec_set_enabled(false);
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "one-sided, off");
+        check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0, "one-sided, switched off: R unchanged");
+        k::cvec_set_enabled(true);
+        }
     }
 
     // ---- 2. add

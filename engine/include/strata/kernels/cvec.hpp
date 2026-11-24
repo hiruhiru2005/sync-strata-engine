@@ -68,7 +68,12 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
 ///   h <- h - s2_l (h . u_l) u_l          (the first's request flag switches both)
 /// Without it (nothing uploaded) `cvec_apply` launches only the first kernel, as before.  Call after `cvec_upload`.
 /// Refused with the prompt path's STRATA_CVEC_FUSE=1 (its fused kernel applies only the first direction).
-bool cvec2_upload(const std::vector<float>& dir2, const std::vector<float>& s2, std::string& err);
+/// QuantLab (11/25) the one-sided form: with `tau2` (n_layers; empty = the projection above) every token is moved only when
+/// the mean over its hc streams of (h . u_l) is above tau2_l, by the excess, the same for every stream:
+///   e = max(0, mean_c (h_c . u_l) - tau2_l);   h_c <- h_c - e u_l          (on the layers with s2_l != 0)
+/// so the streams' mean component is at most tau2_l afterwards and a token already below it is left bitwise as it was.
+bool cvec2_upload(const std::vector<float>& dir2, const std::vector<float>& s2, const std::vector<float>& tau2, std::string& err);
 bool cvec2_loaded();
+bool cvec2_one_sided();
 
 }  // namespace strata::kernels
