@@ -7,6 +7,8 @@
 //   5. QuantLab (11/24) STRATA_QL_CVEC2: a second direction projected out after the first.
 //   6. QuantLab (11/25) its one-sided form: a token whose streams' mean component is above tau moves down to tau (every
 //      stream by the same amount), one below it is left bitwise; off layer and switched off untouched.
+//   7. QuantLab (11/25) the projection form fused into the first's kernel (the default) against its own kernel
+//      (STRATA_QL_CVEC2_SPLIT=1) with a pending write: equal up to rounding; switched off, bitwise the same.
 
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -318,6 +320,51 @@ int main() {
         ck(cudaDeviceSynchronize(), "one-sided, off");
         check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0, "one-sided, switched off: R unchanged");
         k::cvec_set_enabled(true);
+        }
+
+        // ---- 7. QuantLab (11/25) the projection form fused into the first's kernel (the default; case 5 ran it against
+        // fp64) against its own kernel (STRATA_QL_CVEC2_SPLIT=1), with a pending write; switched off, both are the write alone
+        std::printf("second direction, fused vs its own kernel\n");
+        {
+            auto run = [&](bool on) {
+                k::cvec_set_enabled(on);
+                up(dR, R);
+                k::cvec_apply(dR, kLayer, T, D, dbo, N, dinj, HC, true, nullptr);
+                ck(cudaDeviceSynchronize(), "fused / split");
+                k::cvec_set_enabled(true);
+                return down(dR, R.size());
+            };
+            if (!k::cvec2_upload(dir2, s2, {}, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+            check(k::cvec2_fused(), "no thresholds, no STRATA_QL_CVEC2_SPLIT: fused");
+            const auto fz = run(true), fz_off = run(false);
+#ifdef _WIN32
+            _putenv_s("STRATA_QL_CVEC2_SPLIT", "1");
+#else
+            setenv("STRATA_QL_CVEC2_SPLIT", "1", 1);
+#endif
+            if (!k::cvec2_upload(dir2, s2, {}, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+            check(!k::cvec2_fused(), "STRATA_QL_CVEC2_SPLIT=1: its own kernel");
+            const auto sp = run(true), sp_off = run(false);
+            double worst = 0.0, worst_dot = 0.0;
+            for (size_t i = 0; i < fz.size(); ++i) worst = std::fmax(worst, std::fabs((double) fz[i] - sp[i]));
+            for (int64_t t = 0; t < T; ++t)
+                for (int64_t c = 0; c < HC; ++c) {
+                    double av = 0.0, au = 0.0;
+                    for (int64_t j = 0; j < N; ++j) {
+                        av += (double) fz[(size_t) (t * D + c * N + j)] * v[j];
+                        au += (double) fz[(size_t) (t * D + c * N + j)] * u[j];
+                    }
+                    worst_dot = std::fmax(worst_dot, std::fmax(std::fabs(av), std::fabs(au)));
+                }
+            std::printf("    pending write: max |fused - split| %.3g, fused max |h'.v|, |h'.u| %.3g\n", worst, worst_dot);
+            check(worst < 1e-4, "fused = split up to rounding (the write, then both directions)");
+            check(worst_dot < 1e-3, "fused: both components are gone");
+            check(std::memcmp(fz_off.data(), sp_off.data(), R.size() * 4) == 0, "switched off, pending write: fused bitwise split");
+#ifdef _WIN32
+            _putenv_s("STRATA_QL_CVEC2_SPLIT", "");
+#else
+            unsetenv("STRATA_QL_CVEC2_SPLIT");
+#endif
         }
     }
 

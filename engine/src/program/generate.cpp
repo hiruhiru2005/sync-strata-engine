@@ -3368,8 +3368,9 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
         if (n2 == 0) { err = std::string("STRATA_QL_CVEC2 ") + p2 + ": no direction on a layer the first steers"; return false; }
         if (!strata::kernels::cvec2_upload(dir2, s2, tau2, err)) return false;
         std::fprintf(stderr, "strata: STRATA_QL_CVEC2 %s: a second direction %s on %d layers (made orthogonal "
-                             "to the first; largest |cos| with it %.3f)\n", p2,
-                     tau2.empty() ? "projected out" : "moved down to its threshold where above it (one-sided)", n2, cmax);
+                             "to the first; largest |cos| with it %.3f)%s\n", p2,
+                     tau2.empty() ? "projected out" : "moved down to its threshold where above it (one-sided)", n2, cmax,
+                     strata::kernels::cvec2_fused() ? ", fused into the first's kernel" : ", in its own kernel");
     }
     {
         strata::core::SessionIdentityBuilder b(0x43564543ull);   // "CVEC"
@@ -3383,6 +3384,7 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
             b.bytes("dir2", dir2.data(), dir2.size() * sizeof(float));
             b.bytes("scale2", s2.data(), s2.size() * sizeof(float));
             if (!tau2.empty()) b.bytes("tau2", tau2.data(), tau2.size() * sizeof(float));   // 11/25: the one-sided form
+            if (strata::kernels::cvec2_fused()) b.i64("fused2", 1);   // 11/25: fused, equal to the split form only up to rounding
         }
         digest = b.digest();
         if (digest == 0) digest = 1;   // 0 means "none loaded"

@@ -28,6 +28,9 @@ int cur_device() {
 // thresholds of the one-sided form (g_tau2_host empty = the projection; the device table then holds zeros, unused)
 struct DevTables2 { float* dir = nullptr; float* s = nullptr; float* tau = nullptr; };
 DevTables2 g_dev2[kDevices];
+// QuantLab (11/25) the projection form of the second direction runs inside cvec_kernel (fused: the same read takes both dots,
+// one write takes both out); STRATA_QL_CVEC2_SPLIT=1 at cvec2_upload keeps its own kernel after the first's (as 11/24)
+bool g_cvec2_split = false;
 std::vector<float> g_dir2_host, g_s2_host, g_tau2_host;
 bool upload2_here(std::string& err) {
     if (g_dir2_host.empty()) return true;
@@ -65,22 +68,28 @@ bool upload_here(std::string& err) {
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
-// one block per (stream, token): the pending write, then h . v over the stream, then the update
+// one block per (stream, token): the pending write, then h . v over the stream, then the update.
+// QuantLab (11/25) with dir2 (STRATA_QL_CVEC2's projection form, fused; nullptr = none, split or one-sided) the same read also
+// takes h . u_l and the update takes both out, h <- h - s (h.v) v - s2 (h.u) u (u is made orthogonal to v at load, so this is
+// the two projections one after the other up to rounding).  Without it every instruction of the single direction is as before.
 __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
                             const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
                             const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
-                            int64_t inj_ld, int write) {
+                            int64_t inj_ld, int write, const float* __restrict__ dir2, const float* __restrict__ s2_l) {
     const int c = blockIdx.x;
     const int64_t t = blockIdx.y;
     float* r = R + t * r_ld + (int64_t) c * n;
     const float s = s_l[layer];
     const bool steer = *on != 0 && s != 0.0f;   // uniform over the block
     if (!steer && !write) return;
+    const float s2 = dir2 != nullptr ? s2_l[layer] : 0.0f;
+    const bool two = steer && mode == 0 && s2 != 0.0f;   // uniform over the block
     const float* v = dir + layer * n;
+    const float* u = two ? dir2 + layer * n : nullptr;
     const float w = write ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
     const float* b = write ? bo + t * bo_ld : nullptr;
     float x[MAXK];
-    float dot = 0.0f;
+    float dot = 0.0f, dot2 = 0.0f;
 #pragma unroll
     for (int k = 0; k < MAXK; ++k) {
         const int d = threadIdx.x + k * THREADS;
@@ -89,22 +98,38 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
             if (write) xv = fmaf(b[d], w, xv);
             x[k] = xv;
             if (steer && mode == 0) dot = fmaf(xv, v[d], dot);
+            if (two) dot2 = fmaf(xv, u[d], dot2);
         }
     }
     if (steer && mode == 0) {
         __shared__ float part[THREADS / 32];
+        __shared__ float part2[THREADS / 32];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
+        if (two) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) dot2 += __shfl_xor_sync(0xffffffffu, dot2, o);
+        }
+        if ((threadIdx.x & 31) == 0) {
+            part[threadIdx.x >> 5] = dot;
+            if (two) part2[threadIdx.x >> 5] = dot2;
+        }
         __syncthreads();
         if (threadIdx.x < 32) {
             float p = threadIdx.x < THREADS / 32 ? part[threadIdx.x] : 0.0f;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
             if (threadIdx.x == 0) part[0] = p;
+            if (two) {
+                float p2 = threadIdx.x < THREADS / 32 ? part2[threadIdx.x] : 0.0f;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) p2 += __shfl_xor_sync(0xffffffffu, p2, o);
+                if (threadIdx.x == 0) part2[0] = p2;
+            }
         }
         __syncthreads();
         dot = part[0] * s;   // s (h . v)
+        if (two) dot2 = part2[0] * s2;   // s2 (h . u)
     }
 #pragma unroll
     for (int k = 0; k < MAXK; ++k) {
@@ -112,6 +137,7 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
         if (d < n) {
             float xv = x[k];
             if (steer) xv = mode == 0 ? fmaf(-dot, v[d], xv) : xv + v[d];
+            if (two) xv = fmaf(-dot2, u[d], xv);
             r[d] = xv;
         }
     }
@@ -270,13 +296,16 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
     const dim3 grid((unsigned) g_cvec.hc, (unsigned) T);
+    const bool has2 = !g_dir2_host.empty() && g_cvec.mode == 0;   // QuantLab (11/24) STRATA_QL_CVEC2: only when loaded
+    const DevTables2& t2 = g_dev2[cur_device()];
+    if (has2 && t2.dir == nullptr) throw std::runtime_error("cvec_apply: the second direction is not on this device (cvec_replicate)");
+    const bool fused2 = has2 && g_tau2_host.empty() && !g_cvec2_split;   // 11/25: the projection form inside the first's kernel
     cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
                                                             (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
-                                                            inj, inj_ld, write ? 1 : 0);
+                                                            inj, inj_ld, write ? 1 : 0, fused2 ? t2.dir : nullptr,
+                                                            fused2 ? t2.s : nullptr);
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
-    if (g_dir2_host.empty() || g_cvec.mode != 0) return;   // QuantLab (11/24) STRATA_QL_CVEC2: only when loaded
-    const DevTables2& t2 = g_dev2[cur_device()];
-    if (t2.dir == nullptr) throw std::runtime_error("cvec_apply: the second direction is not on this device (cvec_replicate)");
+    if (!has2 || fused2) return;
     if (!g_tau2_host.empty())   // QuantLab (11/25) the one-sided form: one block per token
         cvec2c_kernel<<<dim3(1u, (unsigned) T), THREADS, 0, (cudaStream_t) stream>>>(R, t2.dir, t2.s, t2.tau, t.s, t.on, layer,
                                                                                      (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld);
@@ -309,10 +338,13 @@ bool cvec2_upload(const std::vector<float>& dir2, const std::vector<float>& s2, 
     g_dir2_host = dir2;
     g_s2_host = s2;
     g_tau2_host = tau2;
+    const char* sp = std::getenv("STRATA_QL_CVEC2_SPLIT");   // 11/25: 1 = the second projection in its own kernel (as 11/24)
+    g_cvec2_split = sp != nullptr && sp[0] == '1';
     return upload2_here(err);
 }
 
 bool cvec2_loaded() { return !g_dir2_host.empty(); }
 bool cvec2_one_sided() { return !g_dir2_host.empty() && !g_tau2_host.empty(); }
+bool cvec2_fused() { return !g_dir2_host.empty() && g_tau2_host.empty() && !g_cvec2_split; }
 
 }  // namespace strata::kernels

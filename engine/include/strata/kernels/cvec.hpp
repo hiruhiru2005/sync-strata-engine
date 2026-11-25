@@ -72,8 +72,13 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
 /// the mean over its hc streams of (h . u_l) is above tau2_l, by the excess, the same for every stream:
 ///   e = max(0, mean_c (h_c . u_l) - tau2_l);   h_c <- h_c - e u_l          (on the layers with s2_l != 0)
 /// so the streams' mean component is at most tau2_l afterwards and a token already below it is left bitwise as it was.
+/// QuantLab (11/25) the projection form runs fused inside the first's kernel: the same read of h takes both dots and one write
+/// takes both out, h <- h - s (h.v) v - s2 (h.u) u (equal to the two projections in turn up to rounding, u being orthogonal to v)
+/// - no launch of its own.  STRATA_QL_CVEC2_SPLIT=1 (read at cvec2_upload) keeps its own kernel after the first's, as 11/24;
+/// the one-sided form always has its own (one block per token).  Without STRATA_QL_CVEC2 the first's kernel is as before.
 bool cvec2_upload(const std::vector<float>& dir2, const std::vector<float>& s2, const std::vector<float>& tau2, std::string& err);
 bool cvec2_loaded();
 bool cvec2_one_sided();
+bool cvec2_fused();
 
 }  // namespace strata::kernels
