@@ -742,8 +742,53 @@ template<> struct TqInfo<193> { using block_t = block_tq_any<13>; static constex
 template<> struct TqInfo<194> { using block_t = block_tq_any<14>; static constexpr int K = 14; };
 template<int TY> inline constexpr bool kTqBih3 = TY >= 182 && TY <= 194;
 template<int TY> inline constexpr bool kTqBytes8 = TY == 144 || TY == 188;   // the TQ2_T byte states (K 8)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// QuantLab (11/26, Radeon; C3-1 of 11/23, 73e89c16 on the Linux tree) STRATA_HIP_TQ_U24=1 (opt-in, set per device by
+// iq_tq_u24_init): RDNA's 32-bit multiply (v_mul_lo_u32) is a slow instruction and the trellis kernels issue one per
+// constant per step.  Every caller passes a 15-bit state (& 0x7FFF), and for s < 2^24 s * C mod 2^32 = s * (C & 0xFFFF) +
+// (s * (C >> 16) << 16) mod 2^32 with both factors in 24 bits: two v_mul_u32_u24 and a shift-add, the same bits (checked for
+// all 32,768 states and the four constants).  Whether it is faster depends on v_mul_lo_u32's rate (faster at 1/4, slower at
+// 1/2 or more: +29% instructions), so it is a run-time choice until Radeons measure it: the GUT / GDN mixed kernels have a
+// second instantiation (PROBE = kTqU24, below) and the launcher picks it; the default instantiations have no branch for it.
+// Written as the instruction: __umul24 is a plain multiply of masked operands to the optimizer, which folds the halves back
+// into s * C.  CUDA keeps the multiply (and never instantiates kTqU24).
+#define STRATA_TQ_U24_BUILT 1
+__device__ __forceinline__ uint32_t tq_mul24(uint32_t c, uint32_t s) {   // c: a constant below 2^24 (SGPR); s: the state (VGPR)
+    uint32_t r;
+    asm("v_mul_u32_u24 %0, %1, %2" : "=v"(r) : "s"(c), "v"(s));
+    return r;
+}
+__device__ __forceinline__ uint32_t tq_bih3m(uint32_t s, uint32_t c) { return tq_mul24(c & 0xFFFFu, s) + (tq_mul24(c >> 16, s) << 16); }
+static bool tq_u24_on() {   // STRATA_HIP_TQ_U24=1: the GUT / GDN bih3 kernels with the 24-bit multiplies
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIP_TQ_U24");
+        const bool o = v != nullptr && v[0] == '1';
+        if (o) std::fprintf(stderr, "strata: STRATA_HIP_TQ_U24=1: the trellis GUT / GDN kernels with 24-bit multiplies (the same bits)\n");
+        return o;
+    }();
+    return on;
+}
+// QuantLab (11/26): the GUT / GDN mixed kernels' PROBE value that is not a probe - the exact sums with tq_bih3p<true> (HIP)
+constexpr int kTqU24 = 8;
+#define QL_TQ_BIH3P(PROBE) tq_bih3p<(PROBE) == kTqU24>   // (QuantLab 11/30: the U24 kernels; CUDA calls the plain tq_bih3p)
+#else
+#define QL_TQ_BIH3P(PROBE) tq_bih3p
+#endif
 // the three byte planes of a bih3 step (bytes unsigned; weight j = sum of byte j of the three - 384)
+#if defined(STRATA_TQ_U24_BUILT)
+template <bool U24 = false>
+#endif
 __device__ __forceinline__ void tq_bih3p(uint32_t s, uint32_t& p0, uint32_t& p1, uint32_t& p2) {
+#if defined(STRATA_TQ_U24_BUILT)
+    if constexpr (U24) {
+        const uint32_t x0 = tq_bih3m(s, 0x9E3779B1u), x1 = tq_bih3m(s, 0x85EBCA6Bu), x2 = tq_bih3m(s, 0xC2B2AE35u),
+                       x3 = tq_bih3m(s, 0x27D4EB2Fu);
+        p0 = __byte_perm(x0, x1, 0x5321u);
+        p1 = __byte_perm(x1, x2, 0x6532u);
+        p2 = __byte_perm(x2, x3, 0x7653u);
+        return;
+    }
+#endif
     const uint32_t x0 = s * 0x9E3779B1u, x1 = s * 0x85EBCA6Bu, x2 = s * 0xC2B2AE35u, x3 = s * 0x27D4EB2Fu;
     p0 = __byte_perm(x0, x1, 0x5321u);
     p1 = __byte_perm(x1, x2, 0x6532u);
@@ -3042,8 +3087,8 @@ __device__ __forceinline__ void gut_pair(const uint32_t* __restrict__ gw, const 
                     sg0 ^= (int) tg; su0 ^= (int) tu;                                                                       \
                 } else if constexpr (BIH3) {                                                                                \
                     uint32_t g0, g1, g2, u0, u1, u2;                                                                        \
-                    tq_bih3p(tg, g0, g1, g2);                                                                               \
-                    tq_bih3p(tu, u0, u1, u2);                                                                               \
+                    QL_TQ_BIH3P(PROBE)(tg, g0, g1, g2);                                                                     \
+                    QL_TQ_BIH3P(PROBE)(tu, u0, u1, u2);                                                                     \
                     g0 ^= 0x80808080u; g1 ^= 0x80808080u; g2 ^= 0x80808080u;                                                \
                     u0 ^= 0x80808080u; u1 ^= 0x80808080u; u2 ^= 0x80808080u;                                                \
                     const int a0 = ((const int*) b0->qs)[I];                                                                \
@@ -3209,7 +3254,7 @@ __device__ __forceinline__ void gdn_pair(const uint32_t* __restrict__ dw_, float
                 s0 ^= (int) t;                                                                                              \
             } else if constexpr (BIH3) {                                                                                    \
                 uint32_t w0, w1, w2;                                                                                        \
-                tq_bih3p(t, w0, w1, w2);                                                                                    \
+                QL_TQ_BIH3P(PROBE)(t, w0, w1, w2);                                                                          \
                 w0 ^= 0x80808080u; w1 ^= 0x80808080u; w2 ^= 0x80808080u;                                                    \
                 const int a0 = ((const int*) b0->qs)[I];                                                                    \
                 s0 = ggml_cuda_dp4a((int) w0, a0, s0); s0 = ggml_cuda_dp4a((int) w1, a0, s0);                               \
@@ -9605,6 +9650,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             const int rpb = 256 / (int) (L.n_embd / 128);
             const dim3 gg((unsigned) ((L.n_ff + rpb - 1) / rpb), (unsigned) gyq);
             if (L.tq_bih3) {
+#if defined(STRATA_TQ_U24_BUILT)   // QuantLab (11/26, Radeon) STRATA_HIP_TQ_U24 (11/30: in front of the one bih3 launch)
+                if (tq_u24_on()) native_gut_tqmix_kernel<true, kTqU24><<<gg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, h);
+                else
+#endif
                 native_gut_tqmix_kernel<true, 0><<<gg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, h);
             } else {
                 static const bool gut_sl = [] { const char* v = std::getenv("STRATA_QL_GUT_SMEM"); return !(v && v[0] == '0'); }();
@@ -9629,6 +9678,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             const dim3 gd2((unsigned) ((L.n_embd + rpd - 1) / rpd), (unsigned) gyq);
             static const bool gdn_sl = [] { const char* v = std::getenv("STRATA_QL_GUT_SMEM"); return !(v && v[0] == '0'); }();
             if (L.tq_bih3) {
+#if defined(STRATA_TQ_U24_BUILT)   // QuantLab (11/26, Radeon) STRATA_HIP_TQ_U24 (11/30: in front of the one bih3 launch)
+                if (tq_u24_on()) native_gdn_tqmix_kernel<true, kTqU24><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else
+#endif
                 native_gdn_tqmix_kernel<true, 0><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             } else {
                 if (gdn_sl) native_gdn_tqmix_kernel<false, 0, true><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
