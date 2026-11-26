@@ -158,6 +158,7 @@ struct QlPcieAuto {
     int blk = 0;                          // blocks since the pairs started again (the side: + - - + by blk % 4)
     double first_j = 0;                   // the pair's first block's corrected J
     std::vector<double> diffs;            // this round's J(+) - J(-)
+    bool restart_next = false;            // QuantLab (11/26, review #14): the prefetch switched - the next decision starts the pairs again
     double sx = 0, sy = 0, sxx = 0, sxy = 0;   // all blocks: x = misses a window, y = J
     long long sn = 0;
     int obj_moves = 0, obj_rounds = 0;
@@ -24992,6 +24993,10 @@ int main(int argc, char** argv) {
                         int every = 16, rest = 8, rest_left = 0;
                         double used_min = 0.40, wait_max = 0.03;
                         long long blocks = 0, paused_blocks = 0, pauses = 0, probes = 0;
+                        // QuantLab (11/26, review #14): the block's sums across requests (a block of short requests closes too)
+                        int acc_win = 0;
+                        long long acc_i = 0, acc_u = 0;
+                        double acc_w3 = 0.0, acc_t = 0.0;
                     };
                     static PfAuto P = [] {
                         PfAuto x;
@@ -25011,26 +25016,37 @@ int main(int argc, char** argv) {
                     if (P.on) {
                         strata::kernels::QlLag* L = strata::kernels::ql_lag_host();
                         const double t_all = dt_run + dt_commit + dt_draft;
-                        if (pfa_n == 0) {   // a block starts (also at a request's first window: a block never spans two)
-                            strata::core::ql_prefetch_totals(pfa_i0, pfa_u0);
-                            pfa_w0 = L != nullptr ? L->ns[3] : 0;
-                            pfa_t0 = t_all;
+                        // QuantLab (11/26, review #14): a block is P.every windows that ran, counted across requests - each
+                        // window's counts are added at the next window's begin (a request's last window is not counted: its
+                        // end is the next request's start), so short requests (under P.every windows each) still close
+                        // blocks and a pause ends after its rest (it never did when every request was short)
+                        if (pfa_n > 0) {   // the window before this one, in this request, has run: its share of the block
+                            long long i1 = 0, u1 = 0;
+                            strata::core::ql_prefetch_totals(i1, u1);
+                            P.acc_i += i1 - pfa_i0;
+                            P.acc_u += u1 - pfa_u0;
+                            P.acc_w3 += L != nullptr ? (double) (L->ns[3] - pfa_w0) / 1e6 : 0.0;
+                            P.acc_t += t_all - pfa_t0;
+                            ++P.acc_win;
                         }
-                        if (++pfa_n > P.every) {   // the block's windows have run (this window's begin closes it)
-                            const double nw = (double) (pfa_n - 1);
+                        ++pfa_n;
+                        strata::core::ql_prefetch_totals(pfa_i0, pfa_u0);   // this window's start
+                        pfa_w0 = L != nullptr ? L->ns[3] : 0;
+                        pfa_t0 = t_all;
+                        if (P.acc_win >= P.every) {   // the block's windows have run (this window's begin closes it)
+                            const double nw = (double) P.acc_win;
                             ++P.blocks;
-                            if (strata::core::ql_prefetch_paused()) {
+                            const bool was_paused = strata::core::ql_prefetch_paused();
+                            if (was_paused) {
                                 ++P.paused_blocks;
                                 if (--P.rest_left <= 0) {   // rested: one block with the prefetch again
                                     strata::core::ql_prefetch_pause(false);
                                     ++P.probes;
                                 }
                             } else {
-                                long long i1 = 0, u1 = 0;
-                                strata::core::ql_prefetch_totals(i1, u1);
-                                const long long di = i1 - pfa_i0, du = u1 - pfa_u0;
-                                const double win = (t_all - pfa_t0) / nw;
-                                const double w3 = L != nullptr ? (double) (L->ns[3] - pfa_w0) / 1e6 / nw : 0.0;
+                                const long long di = P.acc_i, du = P.acc_u;
+                                const double win = P.acc_t / nw;
+                                const double w3 = P.acc_w3 / nw;
                                 const bool few = di >= 32 && (double) du < P.used_min * (double) di;
                                 const bool late = win > 0.0 && w3 > P.wait_max * win;
                                 if (few || late) {
@@ -25042,10 +25058,13 @@ int main(int argc, char** argv) {
                                                  few && late ? "few read, late" : few ? "few read" : "late", du, di, w3, win);
                                 }
                             }
-                            pfa_n = 1;   // this window starts the next block
-                            strata::core::ql_prefetch_totals(pfa_i0, pfa_u0);
-                            pfa_w0 = L != nullptr ? L->ns[3] : 0;
-                            pfa_t0 = t_all;
+                            // (review #14) the prefetch switched: the share's objective pairs (STRATA_QL_PCIE_AUTO_OBJ) measured
+                            // before it compare windows with and without it - they go, the next pair starts after the switch
+                            // (the block running now was set for its side before the switch: the decision after it restarts)
+                            if (strata::core::ql_prefetch_paused() != was_paused && ql_pcie_auto().obj) ql_pcie_auto().restart_next = true;
+                            P.acc_win = 0;
+                            P.acc_i = P.acc_u = 0;
+                            P.acc_w3 = P.acc_t = 0.0;
                         }
                         if (first_window && P.blocks > 0)   // once a request: the counts since the start
                             std::fprintf(stderr, "strata ql pf auto (since the start): %lld blocks, %lld paused, %lld pauses, %lld "
@@ -25054,16 +25073,19 @@ int main(int argc, char** argv) {
                     }
                 }
                 // QuantLab (11/20, 0.1.3) (c): the first decisions after the start come sooner
+                // QuantLab (11/26, review #8): decided at this window's begin over the windows that ran since the last decision
+                // (pa_n - 1, this one not yet) - it was `>=` over pa_n, so a request's first block divided 15 windows' counts by
+                // 16 (later blocks start at 1: the window that decided runs in the next block), as STRATA_QL_PF_AUTO counts
                 if (ql_pcie_auto().on && !req_pcie_set && split_drive.n <= 1 &&
-                    ++pa_n >= (!ql_pcie_auto().obj && ql_pcie_auto().decisions < ql_pcie_auto().fast_n
-                                   ? std::min(ql_pcie_auto().every, ql_pcie_auto().fast_every) : ql_pcie_auto().every)) {
+                    ++pa_n > (!ql_pcie_auto().obj && ql_pcie_auto().decisions < ql_pcie_auto().fast_n
+                                  ? std::min(ql_pcie_auto().every, ql_pcie_auto().fast_every) : ql_pcie_auto().every)) {
                     // E-B: the GPU's wait for the CPU rows against the host's wait for the GPU's experts over the last
                     // windows (both per window); the slower side gives up 1/32 of the missed experts, inside a dead band
                     if (strata::kernels::QlLag* L = strata::kernels::ql_lag_host()) {
                         strata::kernels::QlLag l1{};
                         std::memcpy(&l1, (const void*) L, sizeof l1);
                         const DecSnap s1 = dec_snap();
-                        const double nw = (double) pa_n;
+                        const double nw = (double) (pa_n - 1);   // (review #8) the windows that ran
                         const double gw = (double) (l1.ns[2] - pa_lag.ns[2]) / 1e6 / nw;          // GPU waited for the CPU
                         const double cw = ((s1.wait - pa_snap.wait) - (double) (l1.post_ns - pa_lag.post_ns) / 1e6) / nw;   // CPU for the GPU
                         auto& A = ql_pcie_auto();
@@ -25077,7 +25099,12 @@ int main(int argc, char** argv) {
                         if (A.obj) {   // QuantLab (11/24) STRATA_QL_PCIE_AUTO_OBJ=1: extremum seeking on the run's ms a window
                             const double x = (double) ((s1.misses - pa_snap.misses) + (s1.pcie - pa_snap.pcie)) / nw;
                             const double J = (dt_run - pa_run0) / nw;
-                            A.sx += x; A.sy += J; A.sxx += x * x; A.sxy += x * J; ++A.sn;
+                            // (review #8) one stalled block (a WDDM hiccup: J several times the usual) bent beta for good: with
+                            // 8 blocks of history, a block above 3x their mean J stays out of the regression (it still counts in
+                            // its pair, corrected by beta like any other)
+                            if (A.sn < 8 || J < 3.0 * (A.sy / (double) A.sn)) {
+                                A.sx += x; A.sy += J; A.sxx += x * x; A.sxy += x * J; ++A.sn;
+                            }
                             double beta = 0.0, xm = 0.0;
                             if (A.sn >= 8) {
                                 const double n0 = (double) A.sn;
@@ -25097,6 +25124,10 @@ int main(int argc, char** argv) {
                                 A.center = cur;
                                 restart = true;
                                 how = " (obj: start)";
+                            } else if (A.restart_next) {   // (11/26, review #14) the prefetch switched in this block: no pair from it
+                                A.restart_next = false;
+                                restart = true;
+                                how = " (obj: the prefetch switched)";
                             } else if (A.escape > 0.0 && std::fabs(gap) > esc && ++A.esc_n >= 2) {   // a load came or went
                                 A.esc_n = 0;
                                 A.center += (gap > 0.0 ? 1 : -1) * A.step * mult;
@@ -25188,7 +25219,7 @@ int main(int argc, char** argv) {
                         ++A.decisions;
                         if (A.verbose)   // every decision (E-G: the load arms read how the share follows)
                             std::fprintf(stderr, "strata ql pcie auto: GPU waited %.2f, CPU waited %.2f ms/window over %d windows -> "
-                                                 "share %.3f%s%s%.3f\n", gw, cw, pa_n, num / 256.0, num != cur ? how : "",
+                                                 "share %.3f%s%s%.3f\n", gw, cw, pa_n - 1, num / 256.0, num != cur ? how : "",
                                          strata::core::ql_pcie_layer_on() ? ", beta " : "",
                                          strata::core::ql_pcie_layer_on() ? strata::core::ql_pcie_layer_beta() : 0.0);
                         if (num != drive.d.pcie_num) ++pa_moves;
@@ -25198,7 +25229,7 @@ int main(int argc, char** argv) {
                         pa_lag = l1;
                         pa_snap = s1;
                     }
-                    pa_n = 0;
+                    pa_n = 1;   // (review #8) this window, about to run, is the next block's first
                     pa_run0 = dt_run;
                     pa_all0 = dt_run + dt_commit + dt_draft;
                 }
