@@ -295,6 +295,49 @@ VmmChunk VmmRange::unmap(int64_t i) {
     h_[(size_t) i] = 0;
     return h;
 }
+
+// QuantLab (11/26, Radeon C5) `strata --hip-vmm-probe`: the elastic K/V's calls on this device, in a process of their own (an
+// error a shader leaves behind is sticky, so the engine cannot try and fall back in place): reserve 4 chunks, map them, fill
+// three with a pattern (hipMemsetD32: a fill shader), copy chunk 0 to 3 on the device (a copy shader), read chunk 3 back,
+// unmap one, map a fresh chunk there and fill and read it again, release.  0: every step gave the bytes; 1: not available
+// (STRATA_HIP_VMM=0, or the device does not report it); 2: a step failed (msg says which).
+int hip_vmm_probe(char* msg, size_t cap) {
+    const Api& a = api();
+    if (!a.ok) { std::snprintf(msg, cap, "virtual memory not available (STRATA_HIP_VMM=0, or the device does not report it)"); return 1; }
+    auto bad = [&](const char* what, hipError_t e) {
+        std::snprintf(msg, cap, "%s: %s", what, e == hipSuccess ? "the bytes differ" : hipGetErrorString(e));
+        (void) hipGetLastError();
+        return 2;
+    };
+    const size_t words = (size_t) (a.gran / 4);
+    std::vector<uint32_t> h(words);
+    auto check = [&](const uint32_t* dev, uint32_t want, const char* what) -> int {
+        if (const hipError_t e = hipDeviceSynchronize(); e != hipSuccess) return bad(what, e);
+        if (const hipError_t e = hipMemcpy(h.data(), dev, (size_t) a.gran, hipMemcpyDeviceToHost); e != hipSuccess) return bad(what, e);
+        for (size_t i = 0; i < words; ++i)
+            if (h[i] != want) return bad(what, hipSuccess);
+        return 0;
+    };
+    VmmRange r;
+    if (!r.reserve(4 * a.gran)) return bad("hipMemAddressReserve", hipErrorUnknown);
+    if (!r.map_range(0, 4, [] { return VmmChunk(0); })) return bad("hipMemMap / hipMemSetAccess", hipErrorUnknown);
+    uint32_t* p = (uint32_t*) r.base();
+    if (const hipError_t e = hipMemsetD32((hipDeviceptr_t) p, (int) 0x5A17C0DEu, 3 * words); e != hipSuccess) return bad("hipMemsetD32", e);
+    if (const hipError_t e = hipMemcpy(p + 3 * words, p, (size_t) a.gran, hipMemcpyDeviceToDevice); e != hipSuccess)
+        return bad("hipMemcpy (device to device)", e);
+    if (const int rc = check(p + 3 * words, 0x5A17C0DEu, "the copied chunk")) return rc;
+    if (const int rc = check(p + 1 * words, 0x5A17C0DEu, "the filled chunk")) return rc;
+    vmm_chunk_free(r.unmap(1));
+    if (!r.map_range(1, 2, [] { return VmmChunk(0); })) return bad("hipMemMap again", hipErrorUnknown);
+    if (const hipError_t e = hipMemsetD32((hipDeviceptr_t) (p + words), (int) 0x0BADF00Du, words); e != hipSuccess)
+        return bad("hipMemsetD32 again", e);
+    if (const int rc = check(p + words, 0x0BADF00Du, "the remapped chunk")) return rc;
+    r.release();
+    if (const hipError_t e = hipDeviceSynchronize(); e != hipSuccess) return bad("the release", e);
+    std::snprintf(msg, cap, "4 chunks of %llu KiB reserved, mapped, filled, copied, read back, one remapped, released",
+                  (unsigned long long) (a.gran >> 10));
+    return 0;
+}
 }  // namespace strata::core
 #else
 
@@ -311,6 +354,13 @@ bool VmmRange::map_one(int64_t, VmmChunk) { return false; }
 bool VmmRange::set_access(int64_t, int64_t) { return false; }
 bool VmmRange::commit_run(int64_t, int64_t) { return false; }
 VmmChunk VmmRange::unmap(int64_t) { return 0; }
+}  // namespace strata::core
+#include <cstdio>
+namespace strata::core {
+int hip_vmm_probe(char* msg, size_t cap) {
+    std::snprintf(msg, cap, "no virtual memory in this build");
+    return 1;
+}
 }  // namespace strata::core
 
 #endif

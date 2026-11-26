@@ -224,6 +224,7 @@ static QlPcieAuto& ql_pcie_auto() {
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/native_moe.hpp"
+#include "strata/core/vmm.hpp"              // QuantLab (11/26): hip_vmm_probe (--hip-vmm-probe)
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -4603,6 +4604,18 @@ int main(int argc, char** argv) {
             std::printf("%s\n", ok ? "supported" : "unsupported");
             return ok ? 0 : 3;
         }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        // QuantLab (11/26, Radeon C5) `strata --hip-vmm-probe`: whether the elastic K/V's virtual memory works on this Radeon
+        // (vmm.hpp), in this process only; a launcher can run it first and keep STRATA_HIP_VMM=0 only where it fails.  Exit 0
+        // works, 2 not available, 3 failed.
+        if (std::strcmp(argv[i], "--hip-vmm-probe") == 0) {
+            char msg[320] = {};
+            const int rc = strata::core::hip_vmm_probe(msg, sizeof msg);
+            std::printf("hip-vmm-probe: %s: %s\n", rc == 0 ? "works" : rc == 1 ? "not available" : "failed", msg);
+            std::fflush(stdout);
+            return rc == 0 ? 0 : rc == 1 ? 2 : 3;
+        }
+#endif
     }
 #if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
     // AMD, a file-backed arena (STRATA_ARENA_MMAP): ROCclr copies a pageable source of 1 MiB or more by locking its

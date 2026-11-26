@@ -15,6 +15,10 @@ using VmmChunk = unsigned long long;
 
 /// The current device supports it and the entry points resolved.
 bool vmm_available();
+/// QuantLab (11/26, Radeon C5) HIP builds (and the builds without virtual memory; not the CUDA one): `strata --hip-vmm-probe`
+/// - the elastic K/V's reserve / map / access / unmap on this device with shaders reading and writing the mapped chunks, in
+/// a process of its own.  0 every step gave the bytes, 1 not available, 2 a step failed; `msg` says what happened.
+int hip_vmm_probe(char* msg, size_t cap);
 /// The chunk size (0 when not available).
 uint64_t vmm_granularity();
 /// A new physical chunk on the current device (0: out of memory), and its release.
