@@ -4531,6 +4531,21 @@ bool native_mmvq_tune_enabled() {
     return !(pf != nullptr && pf[0] != '\0') && !(rows != nullptr && rows[0] != '\0');
 }
 
+// QuantLab (11/26, review #3) the test of a failing candidate (mmvq_tune_test; unset = nothing): STRATA_MMVQ_TUNE_TEST_FAIL=
+// today | all | il | b6 makes that candidate's launch, inside the tuning only, an empty kernel at an invalid configuration
+// (2048 threads a block): it writes nothing and leaves the launch error a real failure leaves (out of resources, a bad
+// configuration on an older GPU).  all = every candidate but today's; il = the interleaved ones; b6 = B6 rows 1/4/8.
+__global__ void tune_fail_kernel() {}
+int tune_fail_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_MMVQ_TUNE_TEST_FAIL");
+        if (v == nullptr || v[0] == '\0') return 0;
+        const std::string s(v);
+        return s == "today" ? 1 : s == "all" ? 2 : s == "il" ? 3 : s == "b6" ? 4 : 0;
+    }();
+    return m;
+}
+
 std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_cols, void* stream) {
     if (!native_mmvq_tune_enabled() || shapes.empty() || stream == nullptr) return std::string();
     const auto t0 = std::chrono::steady_clock::now();
@@ -4570,11 +4585,11 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
     std::string rep;
     char line[640];
     int changed = 0, cases = 0, differ = 0;
-    bool over = false;
+    bool over = false, failed = false;   // 11/26 review #3: failed = stopped by a launch that failed (not the time budget)
     if (!ok) {
         cudaGetLastError();
         rep = "strata: STRATA_MMVQ_TUNE: no scratch memory - today's tables\n";
-    } else {
+    } else try {   // QuantLab (11/26, review #3): an exception anywhere below ends the tuning; the scratch is freed after it
         std::vector<float> hx((size_t) max_in * 8);
         uint32_t st = 0x9e3779b9u;
         for (float& v : hx) {   // a fixed pseudo-random activation (xorshift; the values only feed the parity check)
@@ -4623,45 +4638,83 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                     for (int b6 : {1, 4, 8}) cand.push_back(TuneCand{2, 0, 0, b6});
                 if ((int) cand.size() > kMaxCand) cand.resize(kMaxCand);
                 const int nc = (int) cand.size();
-                auto launch = [&](const TuneCand& c, const void* w, float* y) {
-                    if (c.kind == 0) {
-                        if (today_il) native_mmvq_il(type, w, dq, dil, y, n_in, n_out, ncols, s);
-                        else native_mmvq(type, w, dq, y, n_in, n_out, ncols, s);
-                    } else if (c.kind == 1) {
-#if !defined(__HIPCC__)
-                        il_launch_rp(type, c.rows, c.pf, w, ncols == 1 ? dq : dil, y, n_in, n_out, ncols, s);
-#endif
-                    } else {
-                        tl_b6_force = c.b6;
-                        try { native_mmvq(type, w, dq, y, n_in, n_out, ncols, s); } catch (...) { tl_b6_force = -1; throw; }
-                        tl_b6_force = -1;
+                // QuantLab (11/26, review #3): a launch says whether it went out.  The interleaved candidates' launcher
+                // (il_launch_rp) checks nothing itself, so a launch that failed (out of resources, a bad configuration on an
+                // older GPU) used to leave dy1 as the last good candidate wrote it, pass the parity check and time ~0 us;
+                // the others' launch_check threw out of the tuning with the scratch held.  Now every launch is checked here
+                // (an exception or the runtime's last error), a candidate that does not launch is dropped, and today's own
+                // failing skips the shape.
+                auto launch = [&](const TuneCand& c, const void* w, float* y) -> bool {
+                    if (const int fm = tune_fail_mode()) {   // the test of a failing candidate only
+                        const bool is_today = &c == &cand[0];
+                        if ((fm == 1 && is_today) || (fm == 2 && !is_today) || (fm == 3 && c.kind == 1) ||
+                            (fm == 4 && c.kind == 2 && c.b6 > 0)) {
+                            tune_fail_kernel<<<1, 2048, 0, s>>>();
+                            return cudaGetLastError() == cudaSuccess;
+                        }
                     }
+                    try {
+                        if (c.kind == 0) {
+                            if (today_il) native_mmvq_il(type, w, dq, dil, y, n_in, n_out, ncols, s);
+                            else native_mmvq(type, w, dq, y, n_in, n_out, ncols, s);
+                        } else if (c.kind == 1) {
+#if !defined(__HIPCC__)
+                            il_launch_rp(type, c.rows, c.pf, w, ncols == 1 ? dq : dil, y, n_in, n_out, ncols, s);
+#endif
+                        } else {
+                            tl_b6_force = c.b6;
+                            try { native_mmvq(type, w, dq, y, n_in, n_out, ncols, s); } catch (...) { tl_b6_force = -1; throw; }
+                            tl_b6_force = -1;
+                        }
+                    } catch (...) {
+                        cudaGetLastError();
+                        return false;
+                    }
+                    return cudaGetLastError() == cudaSuccess;
                 };
                 // the GPU's clocks up before the first timing: today's kernel for 0.3 s
                 if (!warmed) {
                     size_t i = 0;
-                    while (elapsed_ms() < 300.0) {
-                        for (int j = 0; j < 32; ++j) launch(cand[0], sh.weights[i++ % nw], dy1);
-                        cudaStreamSynchronize(s);
+                    bool wok = true;
+                    while (wok && elapsed_ms() < 300.0) {
+                        for (int j = 0; wok && j < 32; ++j) wok = launch(cand[0], sh.weights[i++ % nw], dy1);
+                        if (wok && cudaStreamSynchronize(s) != cudaSuccess) { cudaGetLastError(); wok = false; }
+                    }
+                    if (!wok) {
+                        rep += "strata: STRATA_MMVQ_TUNE: today's kernel did not run in the warm-up - stopped, today's tables\n";
+                        over = failed = true;
+                        break;
                     }
                     warmed = true;
                 }
                 // parity: every candidate's output against today's, on the device
                 const int ny = n_out * ncols;
                 cudaMemsetAsync(dflag, 0, kMaxCand * sizeof(int), s);
-                launch(cand[0], sh.weights[0], dy0);
+                if (!launch(cand[0], sh.weights[0], dy0)) {
+                    std::snprintf(line, sizeof line, "strata: mmvq tune %s (type %d %d->%d) T%d: today's kernel did not launch - skipped\n",
+                                  sh.name.c_str(), type, n_in, n_out, ncols);
+                    rep += line;
+                    continue;
+                }
+                int hfail[kMaxCand] = {};
                 for (int c = 1; c < nc; ++c) {
-                    launch(cand[c], sh.weights[0], dy1);
+                    // every bit set (a NaN pattern no kernel writes for these inputs): a candidate that writes nothing differs
+                    cudaMemsetAsync(dy1, 0xff, (size_t) ny * sizeof(float), s);
+                    if (!launch(cand[c], sh.weights[0], dy1)) { hfail[c] = 1; continue; }
                     tune_cmp_kernel<<<64, 256, 0, s>>>((const unsigned*) dy0, (const unsigned*) dy1, ny, dflag + c);
+                    if (cudaGetLastError() != cudaSuccess) hfail[c] = 1;
                 }
                 int hflag[kMaxCand] = {};
                 if (cudaMemcpyAsync(hflag, dflag, nc * sizeof(int), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
                     cudaStreamSynchronize(s) != cudaSuccess) {
                     cudaGetLastError();
                     rep += "strata: STRATA_MMVQ_TUNE: a launch failed - stopped, today's tables for the rest\n";
-                    over = true;
+                    over = failed = true;
                     break;
                 }
+                int nfail = 0;
+                for (int c = 1; c < nc; ++c)
+                    if (hfail[c]) { hflag[c] = 1; ++nfail; }   // dropped like a candidate whose output differs
                 // timing (11/25): the layers rotating (cold reads); a batch of k calls between two events, k set so one batch
                 // takes about 60 us (a small matrix needs more calls for the events' own cost to stay small); two stages:
                 //   1. every candidate, 2 rounds in turns, each candidate's best round;
@@ -4670,19 +4723,22 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                 //      and its median is 3% and 0.3 us under today's.  (11/24's single stage took 2.9 s and, on the shared
                 //      expert's 9 us matrix, kept a slower kernel that had won one noisy median.)
                 size_t rot = 1;
-                auto time_round = [&](const std::vector<int>& order, int k, std::vector<std::vector<float>>& us) {
+                auto time_round = [&](const std::vector<int>& order, int k, std::vector<std::vector<float>>& us) -> bool {
                     for (size_t j = 0; j < order.size(); ++j) {
                         cudaEventRecord(ev[2 * j], s);
-                        for (int i = 0; i < k; ++i) launch(cand[order[j]], sh.weights[rot++ % nw], dy1);
+                        for (int i = 0; i < k; ++i)
+                            if (!launch(cand[order[j]], sh.weights[rot++ % nw], dy1)) return false;   // 11/26 review #3
                         cudaEventRecord(ev[2 * j + 1], s);
                     }
-                    cudaStreamSynchronize(s);
+                    if (cudaStreamSynchronize(s) != cudaSuccess) { cudaGetLastError(); return false; }
                     for (size_t j = 0; j < order.size(); ++j) {
                         float ms = 0.f;
                         cudaEventElapsedTime(&ms, ev[2 * j], ev[2 * j + 1]);
                         us[order[j]].push_back(ms * 1000.f / k);
                     }
+                    return true;
                 };
+                bool timed = true;   // 11/26 review #3: a launch that fails while timing ends the tuning (today's tables)
                 auto median = [](std::vector<float> v) {
                     if (v.empty()) return 1e30f;
                     std::sort(v.begin(), v.end());
@@ -4691,7 +4747,7 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                 int k = 8;
                 {
                     std::vector<std::vector<float>> probe(nc);
-                    time_round(std::vector<int>{0}, 4, probe);
+                    timed = time_round(std::vector<int>{0}, 4, probe);
                     const float t1 = probe[0].empty() ? 10.f : std::max(1.f, probe[0][0]);
                     k = std::max(8, std::min(32, (int) std::ceil(60.f / t1)));
                 }
@@ -4702,7 +4758,7 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                     else all.push_back(c);
                 }
                 std::vector<std::vector<float>> us1(nc);
-                for (int r = 0; r < 2; ++r) time_round(all, k, us1);
+                for (int r = 0; timed && r < 2; ++r) timed = time_round(all, k, us1);
                 std::vector<float> best1(nc, 1e30f);
                 for (int c : all)
                     for (float v : us1[c]) best1[c] = std::min(best1[c], v);
@@ -4716,12 +4772,17 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                 }
                 constexpr int R2 = 5;
                 std::vector<std::vector<float>> us2(nc);
-                for (int r = 0; r < R2; ++r) {
+                for (int r = 0; timed && r < R2; ++r) {
                     std::vector<int> order;
                     if (r % 2 == 0) order.push_back(0);
                     for (int c : fin) order.push_back(c);
                     if (r % 2 == 1) order.push_back(0);
-                    time_round(order, k, us2);
+                    timed = time_round(order, k, us2);
+                }
+                if (!timed) {
+                    rep += "strata: STRATA_MMVQ_TUNE: a launch failed while timing - stopped, today's tables for the rest\n";
+                    over = failed = true;
+                    break;
                 }
                 const float med0 = median(us2[0]);
                 int best = 0;
@@ -4748,10 +4809,15 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                 std::snprintf(line, sizeof line, "strata: mmvq tune %s (type %d %d->%d) T%d: today (%s) %.2f us -> %s %.2f us%s\n",
                               sh.name.c_str(), type, n_in, n_out, ncols, tune_cand_name(today, ncols).c_str(), med[0],
                               better ? tune_cand_name(cand[best], ncols).c_str() : "keep", better ? med[best] : med[0],
-                              nd ? " (some candidates differed - dropped)" : "");
+                              nd ? (nfail ? " (some candidates differed or did not launch - dropped)" : " (some candidates differed - dropped)") : "");
                 rep += line;
             }
         }
+    } catch (const std::exception& e) {   // 11/26 review #3
+        tl_b6_force = -1;
+        cudaGetLastError();
+        rep += std::string("strata: STRATA_MMVQ_TUNE: ") + e.what() + " - stopped, today's tables for the rest\n";
+        over = failed = true;
     }
     for (int i = 0; i < 2 * kMaxCand; ++i) if (ev[i]) cudaEventDestroy(ev[i]);
     if (dx) cudaFree(dx);
@@ -4764,7 +4830,8 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
     std::snprintf(line, sizeof line,
                   "strata: STRATA_MMVQ_TUNE: %d shapes x T 1..%d, %d cases, %d picks changed, %d candidates differed%s, %.0f ms "
                   "(STRATA_MMVQ_TUNE=0: today's tables)\n",
-                  n_use, max_cols, cases, changed, differ, over ? ", stopped at the time budget" : "", elapsed_ms());
+                  n_use, max_cols, cases, changed, differ, failed ? ", stopped by a launch that failed" : over ? ", stopped at the time budget" : "",
+                  elapsed_ms());
     return std::string(line) + rep;
 }
 

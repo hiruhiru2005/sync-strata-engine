@@ -1664,7 +1664,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             for (const char* nm : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight"}) add(v.get(nm), nm, false);
         }
         const int max_cols = (int) std::min<int64_t>(max_t_, 8);
-        const std::string rep = strata::kernels::native_mmvq_tune(shapes, max_cols, cs_);
+        // QuantLab (11/26, review #3): the tuning catches its own launch failures; anything else it throws keeps today's tables
+        // instead of ending the engine's start
+        std::string rep;
+        try {
+            rep = strata::kernels::native_mmvq_tune(shapes, max_cols, cs_);
+        } catch (const std::exception& e) {
+            cudaGetLastError();
+            rep = std::string("strata: STRATA_MMVQ_TUNE: ") + e.what() + " - today's tables\n";
+        }
         if (!rep.empty()) std::fputs(rep.c_str(), stderr);
     }
     auto make_pf_stream = [&]() -> cudaError_t {   // QuantLab (11/23) STRATA_QL_PF_PRIO: E0's stream at the highest priority

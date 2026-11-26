@@ -7,6 +7,8 @@
 // The environment is the engine's on sm_86 unless set: STRATA_B6_MMVQ_ROWS=1 (nv_defaults) and STRATA_QL_MMVQ_T=1 (the
 // launcher).  No test hook (native_mmvq_set_b6_rows / native_mmvq_il_pf / native_mmvq_il_tune) is called: they would
 // set the picks aside.  Exit 1 when an output differs, 77 without a CUDA device.
+// 11/26 (review #3): also exit 1 when the tuning keeps device memory, or when STRATA_MMVQ_TUNE_TEST_FAIL=today|all|il|b6 (a
+// candidate's launch made to fail inside the tuning) is not handled as expected (see below).
 //
 //     build/mmvq_tune_test [--t 4] [--layers 12] [--rounds 7] [--seed 7]
 #include "strata/kernels/native_mmvq.hpp"
@@ -169,11 +171,35 @@ int main(int argc, char** argv) {
             h0[i][T] = hash(shapes[i], T);
             t0[i][T] = timeit(i, T);
         }
+    size_t free0 = 0, free1 = 0, total = 0;
+    cudaMemGetInfo(&free0, &total);
     const auto tt = std::chrono::steady_clock::now();
     const std::string rep = K::native_mmvq_tune(tune_shapes, t_hi, s);
     const double tune_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt).count();
+    cudaMemGetInfo(&free1, &total);
     std::printf("%s", rep.empty() ? "native_mmvq_tune: off (STRATA_MMVQ_TUNE=0 or an explicit STRATA_MMVQ_IL_PF / _ROWS)\n" : rep.c_str());
     std::printf("native_mmvq_tune took %.0f ms (wall, from the caller)\n\n", tune_ms);
+    // QuantLab (11/26, review #3): the scratch is given back (also when a launch failed), and with
+    // STRATA_MMVQ_TUNE_TEST_FAIL=today|all|il|b6 (that candidate's launch made to fail, inside the tuning only) the tuning
+    // goes on without it: today -> stopped by the failed launch, nothing changed; all -> nothing changed, the failed ones
+    // dropped; il / b6 -> no pick of that kind.  The outputs below are still compared with today's.
+    int fbad = 0;
+    const long long leak = (long long) free0 - (long long) free1;
+    std::printf("device memory free before / after the tuning: %.1f / %.1f MiB%s\n", free0 / 1048576.0, free1 / 1048576.0,
+                leak > (2ll << 20) ? "  LEAK" : "");
+    if (leak > (2ll << 20)) ++fbad;
+    if (const char* fm = std::getenv("STRATA_MMVQ_TUNE_TEST_FAIL"); fm != nullptr && fm[0] != '\0') {
+        const std::string m(fm);
+        auto has = [&](const char* x) { return rep.find(x) != std::string::npos; };
+        bool ok = true;
+        if (m == "today") ok = has("stopped by a launch that failed") && has(" 0 picks changed");
+        else if (m == "all") ok = has(" 0 picks changed") && has("did not launch - dropped");
+        else if (m == "il") ok = !has("-> il r");
+        else if (m == "b6") ok = !has("-> b6 1 ") && !has("-> b6 4 ") && !has("-> b6 8 ");
+        else ok = false;
+        std::printf("STRATA_MMVQ_TUNE_TEST_FAIL=%s: %s\n\n", fm, ok ? "the failing candidate was dropped - ok" : "NOT AS EXPECTED");
+        if (!ok) ++fbad;
+    }
     int bad = 0, cases = 0;
     double sum0 = 0.0, sum1 = 0.0;
     for (int i = 0; i < ns; ++i)
@@ -190,6 +216,7 @@ int main(int argc, char** argv) {
             std::printf("%-15s T%d  before %7.2f us  after %7.2f us  %+6.2f us  %s\n", shapes[i].name, T, t0[i][T], t1,
                         t1 - t0[i][T], h1 == h0[i][T] ? "same" : "DIFF");
         }
-    std::printf("\nmmvq_tune_test: %d cases, %d differ; the sum of the per-call medians %.2f -> %.2f us\n", cases, bad, sum0, sum1);
-    return bad ? 1 : 0;
+    std::printf("\nmmvq_tune_test: %d cases, %d differ; the sum of the per-call medians %.2f -> %.2f us%s\n", cases, bad, sum0, sum1,
+                fbad ? "; the failing-candidate / scratch check FAILED" : "");
+    return bad || fbad ? 1 : 0;
 }
