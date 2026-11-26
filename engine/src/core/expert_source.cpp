@@ -2360,6 +2360,14 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
     const uint64_t seq = ++stage_seq_;
     auto it = stage_of_.find(key);
     fill = false;
+    // QuantLab (11/26, engine 2's finding): a stage read straight into a ring slot (STRATA_QL_DYN_DIRECT) is there only while
+    // the ring still holds its expert at that place - the ring evicts by its own order, and the stage's map outlived the
+    // slot, so staged_blob could hand out another expert's bytes.  A slot gone: the map goes and the blob is read again.
+    if (it != stage_of_.end() && !stage_direct_live(it->second)) {
+        stage_direct_.erase(it->second);
+        stage_of_.erase(it);
+        it = stage_of_.end();
+    }
     if (it != stage_of_.end()) {
         v = it->second;
         stage_epoch_[v] = epoch_;
@@ -2825,6 +2833,20 @@ void FileExpertSource::dyn_publish(size_t index, int64_t boff) {
     dyn_last_[index].store(io_epoch_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     dyn_off_[index].store(boff, std::memory_order_release);
     dyn_ins_.fetch_add(1, std::memory_order_relaxed);
+}
+
+// QuantLab (11/26, engine 2's finding) stage_mu_ held: whether stage v's ring slot (STRATA_QL_DYN_DIRECT) still holds its
+// expert - its read still in flight (reserved: never evicted), or published at that place; then stamped as used now (as
+// dyn_get: the evictor clears the offset, then reads the stamp - kept for 2 layers).  A stage without a ring slot: true.
+bool FileExpertSource::stage_direct_live(size_t v) {
+    const auto d = stage_direct_.find(v);
+    if (d == stage_direct_.end()) return true;
+    if (!dyn_on()) return false;
+    const size_t i = d->second.index;
+    if (dyn_resv_[i].load(std::memory_order_acquire)) return true;
+    if (dyn_off_[i].load(std::memory_order_seq_cst) != d->second.boff) return false;
+    dyn_last_[i].store(io_epoch_.load(std::memory_order_relaxed), std::memory_order_seq_cst);
+    return dyn_off_[i].load(std::memory_order_seq_cst) == d->second.boff;
 }
 
 // QuantLab (11/26, review bug 3): the reservation of a direct read that failed: not published (its offset stays -1, nothing
