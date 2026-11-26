@@ -6646,6 +6646,11 @@ void FileExpertSource::fs_hold_staged(bool hold) {
 void FileExpertSource::ql_commit_wait() {
     if (commit_th_.joinable()) commit_th_.join();
     exchanges_ += commit_bg_n_.exchange(0);
+    // QuantLab (11/26, review bug 2): out's exchange buffer is let go here, once the thread is done, not on the thread right
+    // after out's place was set - a reader looks at the RAM table, then at the buffer, and one between the thread's two
+    // stores found neither (a needless file read).  The buffer stays whole until the next round reuses it (after this wait).
+    for (const Exchange& x : commit_bg_) override_[x.out] = nullptr;
+    commit_bg_.clear();
 }
 
 int64_t FileExpertSource::commit_exchanges() {
@@ -6674,7 +6679,7 @@ int64_t FileExpertSource::commit_exchanges() {
                         if (x.at != UINT64_MAX) ql_rot_verify(x, at);
                         ++done;
                     }
-                    override_[x.out] = nullptr;
+                    // (11/26, review bug 2) override_[x.out] goes in ql_commit_wait, after this thread (see there)
                 }
                 commit_bg_n_.store(done);
             });
@@ -6738,6 +6743,10 @@ bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) 
 }
 
 bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_t out) {
+    // QuantLab (11/26, review bug 1): the same guard as replace_resident / install_resident - a RAM copy packed by each
+    // expert's own size (STRATA_QL_PACK_COMPLEMENT) has no one slot size per layer, so the copy below would run over the
+    // neighbouring slot (reached only with STRATA_RAM_ADAPT > 0, which 0.1.5's default does not set)
+    if (fes_pack(n_layers_)) return false;   // QuantLab: one size per layer is needed (see fes_pack)
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
         return false;

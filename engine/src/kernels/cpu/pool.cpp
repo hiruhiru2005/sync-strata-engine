@@ -1609,10 +1609,12 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         run_phase(5, mtasks_, static_slices_);
         const auto b = std::chrono::steady_clock::now();
         if (!fq_on_)
-            for (int e = 0; e < nb; ++e)
+            for (int e = 0; e < nb; ++e) {
+                const NativeFmt& fe = mjobs_[e].fmt != nullptr ? *mjobs_[e].fmt : f;   // (11/26, review bug 4: the expert's own)
                 for (int t = 0; t < mjobs_[e].nt; ++t)
-                    if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
-                    else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+                    if (q2_native_kernels(fe.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+                    else native_quant_h(fe, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+            }
         fq_on_ = false;
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
