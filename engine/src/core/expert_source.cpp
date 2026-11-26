@@ -7496,6 +7496,24 @@ static const QlPcieLayer& ql_pcie_layer_cfg() {
 }
 static std::atomic<double> g_ql_pl_beta{0.5};
 bool ql_pcie_layer_on() { return ql_pcie_layer_cfg().on; }
+// QuantLab (11/26, A5/B2 of the Gemini design review) STRATA_QL_PCIE_PICK=1 (opt-in; changes the output as the share does -
+// an expert computed on the GPU instead of the CPU rounds differently): the layer's PCIe count m (the share / the auto
+// share's) is filled from its PINNED misses only, best first by (53 + 7 nt) / bytes - nt the window's entries that route
+// to it, bytes its own blob (a mixed layer's K pair) - ties in routing order.  Today the last m misses in routing order are
+// picked and an unpinned one then falls back to the CPU, so the lane idles (Sync-M ~19 picks a window, 11/24).  With the
+// type-B prefetch its prefetched misses still go first and the rest of m is picked this way.  Off with the type-A prefetch
+// (its picks copy the plan's), E-B2 (STRATA_QL_PCIE_LAYER), Foresight, a peer GPU or helpers.
+static bool ql_pcie_pick_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QL_PCIE_PICK");
+        const bool b = v != nullptr && v[0] == '1';
+        if (b)
+            std::fprintf(stderr, "strata: QuantLab STRATA_QL_PCIE_PICK=1: the PCIe count from the pinned misses only, by (53 + 7 nt) "
+                                 "/ bytes\n");
+        return b;
+    }();
+    return on;
+}
 double ql_pcie_layer_beta() { return g_ql_pl_beta.load(std::memory_order_relaxed); }
 void ql_pcie_layer_beta_add(double d) {
     const double b = std::max(-4.0, std::min(4.0, g_ql_pl_beta.load(std::memory_order_relaxed) + d));
@@ -8424,6 +8442,38 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e) && pf_find(e) >= 0)
                     ++pf_npf;
             }
+        // QuantLab (11/26, A5/B2) STRATA_QL_PCIE_PICK: which misses take the PCIe count (see ql_pcie_pick_on)
+        bool pick_q[kMaxWindowEntries];
+        const bool pp_on = pcie_ok && m > 0 && ql_pcie_pick_on() && !pl_on && d.fs == nullptr && d.peer == nullptr &&
+                           d.remote_count == 0 && (!pf_on || ql_prefetch_mode() == 1);
+        if (pp_on) {
+            int cq[kMaxWindowEntries];
+            double csc[kMaxWindowEntries];
+            int nc = 0;
+            for (int q = 0; q < nd; ++q) {
+                pick_q[q] = false;
+                const int32_t e = ids[distinct[q]];
+                if (skip_d[q] || e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ||
+                    helper_holds(e) || !d.src->pinned(d.layers, e) || (pf_npf > 0 && pf_find(e) >= 0))
+                    continue;
+                int nt = 0;
+                for (int64_t i = distinct[q]; i < n; ++i)
+                    if (first_of[i] == distinct[q]) ++nt;
+                const double bytes = (double) (mixed ? lay.expert_bytes(d.layers, e) : lay.blob_bytes(d.layers));
+                cq[nc] = q;
+                csc[nc] = (53.0 + 7.0 * (double) nt) / std::max(1.0, bytes);
+                ++nc;
+            }
+            const int quota = pf_npf > 0 ? std::max(0, m - pf_npf) : m;
+            for (int r = 0; r < quota && r < nc; ++r) {   // the best first, the earlier in routing order on a tie
+                int b = r;
+                for (int j = r + 1; j < nc; ++j)
+                    if (csc[j] > csc[b] || (csc[j] == csc[b] && cq[j] < cq[b])) b = j;
+                std::swap(cq[r], cq[b]);
+                std::swap(csc[r], csc[b]);
+                pick_q[cq[r]] = true;
+            }
+        }
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
@@ -8460,6 +8510,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         if (pf_find(e) >= 0) to_pcie = true;
                         else to_pcie = pf_rank++ >= (nmiss - pf_npf) - std::max(0, m - pf_npf);
                     }
+                    if (pp_on)   // QuantLab (11/26, A5/B2) STRATA_QL_PCIE_PICK: the prefetched first, then the picked pinned
+                        to_pcie = (pf_npf > 0 && pf_find(e) >= 0) || pick_q[q];
                     if (to_pcie && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         // QuantLab (11/23) STRATA_QL_PF_BOUNCE: an unpinned expert already in a prefetch slot reads it
