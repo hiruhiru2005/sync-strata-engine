@@ -2118,8 +2118,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // QuantLab (11/23) STRATA_QL_PF_LATE=1 with E1: launched after the mixer's big GEMV (stamps 2 / 7 below), not here
         auto pf_launch = [&]() -> bool {
         if (pf_forked) return true;
-        if (pf_m_ > 0 && pf_ids_ != nullptr && !batch_rec_ && n >= 1 && n <= kFusedGrMaxT && NE == 512 && K == 10 &&
-            native_router_enabled()) {
+        // QuantLab (11/26, review #11): not in a two-group window with STRATA_QL_PF_QUEUE - the host copies nothing ahead there
+        // (fetch_window: PF_LAND is raised at once), so E0's guess was only work on the side stream
+        if (pf_m_ > 0 && pf_ids_ != nullptr && !batch_rec_ && !(ql_pf_queue() && G > 1) && n >= 1 && n <= kFusedGrMaxT &&
+            NE == 512 && K == 10 && native_router_enabled()) {
             const WeightRef* wr = v.get("ffn_gate_inp.weight");
             if (wr != nullptr) {
                 if (ql_pf_prio()) note_prio_fork(cs, true);   // QuantLab (11/23) STRATA_QL_PF_PRIO: where E0 leaves cs
@@ -3324,8 +3326,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // QuantLab (11/23) STRATA_QL_PF_SRC=e2: layer l+1's guess on the prefetch stream while this group waits for flag B and
             // the CPU rows - layer l's MoE input (mixed_, untouched until pre(l + 1) rereads it) through layer l+1's router; its ids
             // into the mapped bank of l+1's parity and the flag = l+1's step (ring + G).  Joined at the end of post(l).
-            if (ql_pf_e2() && pf_m_ > 0 && pf_ids_ != nullptr && h_pf_flag_ != nullptr && !batch_rec_ && l + 1 < le_ && n >= 1 &&
-                n <= kFusedGrMaxT && NE == 512 && K == 10 && native_router_enabled()) {
+            // QuantLab (11/26, review #11): one group only.  In a two-group window both groups' guesses share the one flag
+            // m_pf_flag_ (ring + G per group), which then need not rise in step order with E0's at the first layer; with
+            // STRATA_QL_PF_QUEUE the host copies nothing ahead there anyway.  (A two-group window: E0 at its first layer only.)
+            if (ql_pf_e2() && G == 1 && pf_m_ > 0 && pf_ids_ != nullptr && h_pf_flag_ != nullptr && !batch_rec_ && l + 1 < le_ &&
+                n >= 1 && n <= kFusedGrMaxT && NE == 512 && K == 10 && native_router_enabled()) {
                 const LayerView vn(wt, l + 1);
                 if (const WeightRef* wr1 = vn.get("ffn_gate_inp.weight"); wr1 != nullptr) {
                     if (!branch(pf_fork_, cs, pf_cs_, "fork (prefetch e2)")) return false;
@@ -5233,6 +5238,9 @@ void Verifier::ql_pfq_push(const QlPfqJob& j) {
 // QuantLab (11/24) STRATA_QL_PF_QUEUE: the DMA thread issues a P1 job - its copies into the slots, then PF_LAND's raise
 // behind them on copy_ (the GPU's wait for the slots it reads), and pushes the stream (WDDM)
 void Verifier::ql_pfq_submit(const QlPfqJob& j) {
+    // QuantLab (11/26, review #11): the plan read none of this step's slots and fetch_dma raised PF_LAND already - the copies
+    // would only hold the copy engine (the GPU does not read them; the next step's slots are copied for it anew)
+    if (h_pfland_ != nullptr && *(volatile uint32_t*) h_pfland_ >= j.want) return;
     for (int i = 0; i < j.n; ++i) {
         if (cudaMemcpyAsync(j.dst[i], j.src[i], j.bytes[i], cudaMemcpyHostToDevice, copy_) != cudaSuccess) {
             std::fprintf(stderr, "strata ql prefetch (queue): a copy could not be issued: %s\n", cudaGetErrorString(cudaGetLastError()));

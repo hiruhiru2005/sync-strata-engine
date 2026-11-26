@@ -873,7 +873,7 @@ private:
     std::atomic<uint32_t> ql_pfq_head_{0};   ///< P1 jobs pushed (the verifier's thread)
     std::atomic<uint32_t> ql_pfq_done_{0};   ///< P1 jobs issued (the DMA thread)
     std::atomic<uint32_t> ql_dma_kick_{0};   ///< bumped by both pushes and the stop: the queue loop's wake
-    FlagSet pfq_land_sets_[64] = {};
+    FlagSet pfq_land_sets_[2 * 64 * 2] = {};   // QuantLab (11/26, review #11): one per step, as flag_sets_ (was 64)
     bool pfq_step_live_ = false;             ///< this step queued prefetch copies (fetch_dma decides PF_LAND's raise)
     int ql_cur_G_ = 1;                       ///< this window's token groups
     void ql_pfq_push(const QlPfqJob& j);
