@@ -226,6 +226,7 @@ static QlPcieAuto& ql_pcie_auto() {
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/core/vmm.hpp"              // QuantLab (11/26): hip_vmm_probe (--hip-vmm-probe)
+#include "strata/kernels/native_mmvq.hpp"   // QuantLab (11/26): native_mmvq_hip_dpp_init (STRATA_HIP_DPP)
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_qsa.hpp"
