@@ -794,6 +794,7 @@ private:
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
     FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
+    FlagSet dma_flag_sets_[2 * 64 * 2] = {};                      // QuantLab (11/26, review #1): ql_dma_submit's (THREAD0), per Verifier
     FlagSet pf_land_sets_[2 * 64 * 2] = {};                       // QuantLab (11/23) STRATA_QL_PF_LAND: the prefetch flag's
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);

@@ -5096,7 +5096,10 @@ void ql_prefetch_land_skipped();
 // (the flag keeps the larger value, so group 1's direct raise could pass group 0's wait while group 0's copies are queued -
 // engine 3's review 1.2, B3); one group as before (raise_flagB: the GPU is past the earlier steps' waits by then).
 void Verifier::raise_flagB_ordered(uint32_t want) {
-    if (ql_pf_queue() && ql_cur_G_ > 1 && ql_dma_thread0_on() && sink_.pcie_mode == 0) {
+    // QuantLab (11/26, review #2): behind the DMA queue in every two-group THREAD0 window, not with PF_QUEUE only - with
+    // STRATA_QL_PF_QUEUE=0 group 1's raise with no copy of its own went straight to flag B while group 0's copies could
+    // still be queued in the DMA thread, so group 0's wait could pass before its staging landed
+    if (ql_cur_G_ > 1 && ql_dma_thread0_on() && sink_.pcie_mode == 0) {
         QlDmaJob j;
         j.want = want;
         ql_dma_push(j);
@@ -5147,6 +5150,10 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     if (ql_flagb_skip0_on()) g_ql_flagb_calls.fetch_add(1, std::memory_order_relaxed);
     v->copy_used_ = true;
     uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
+    // QuantLab (11/26, review #2): the plan sends at most staging_cap (<= kStagingBlobs) experts a group over PCIe
+    // (expert_source's plan: fetches < P.staging_cap), so every DMA step fits a QlDmaJob and goes through the DMA thread in
+    // order; a step past 16 would bypass the queue below and could raise flag B ahead of the other group's queued copies
+    static_assert(Verifier::kStagingBlobs <= 16, "QlDmaJob holds 16 copies: a larger staging lets a step bypass the DMA queue");
     if (((ql_dma_gpuflag() && ql_dma_thread_on()) || ql_dma_thread0_on()) && n <= 16) {   // QuantLab (11/9, 11/23 THREAD0): the DMA thread
         QlDmaJob j;
         j.stage = stage;
@@ -5395,9 +5402,10 @@ void Verifier::ql_dma_submit(const QlDmaJob& j) {
         }
     }
     if (ql_dma_thread0_on()) {   // QuantLab (11/23) STRATA_QL_DMA_THREAD0: fetch_dma's host-function raise, from this thread
-        // (the record outlives the call: 64 steps of slack; the copy stream runs the functions in order, a step's soon after)
-        static FlagSet sets[64];
-        FlagSet& fs = sets[j.want % 64];
+        // (the record outlives the call: one per step; the copy stream runs the functions in order, a step's soon after).
+        // QuantLab (11/26, review #1): the Verifier's own records - a function-local static was shared by every Verifier (a
+        // layer split, --pipeline-windows 2: one's raise could take another's flag), and held 64 steps where a window has 96
+        FlagSet& fs = dma_flag_sets_[j.want % (sizeof dma_flag_sets_ / sizeof dma_flag_sets_[0])];
         fs.flag = h_flagB_;
         fs.value = j.want;
         cudaLaunchHostFunc(copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
