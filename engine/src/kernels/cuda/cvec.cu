@@ -44,6 +44,11 @@ bool upload2_here(std::string& err) {
         cudaMemcpy(t.s, g_s2_host.data(), g_s2_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(t.tau, tau.data(), tau.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "control vector 2: device allocation failed";
+        // QuantLab (11/26, review #4): what was allocated before the failure is freed (it was left behind)
+        if (t.dir != nullptr) cudaFree(t.dir);
+        if (t.s != nullptr) cudaFree(t.s);
+        if (t.tau != nullptr) cudaFree(t.tau);
+        cudaGetLastError();
         t = DevTables2{};
         return false;
     }
@@ -340,7 +345,13 @@ bool cvec2_upload(const std::vector<float>& dir2, const std::vector<float>& s2, 
     g_tau2_host = tau2;
     const char* sp = std::getenv("STRATA_QL_CVEC2_SPLIT");   // 11/25: 1 = the second projection in its own kernel (as 11/24)
     g_cvec2_split = sp != nullptr && sp[0] == '1';
-    return upload2_here(err);
+    if (!upload2_here(err)) {   // QuantLab (11/26, review #4): not loaded after a failure (cvec_apply would throw on every call)
+        g_dir2_host.clear();
+        g_s2_host.clear();
+        g_tau2_host.clear();
+        return false;
+    }
+    return true;
 }
 
 bool cvec2_loaded() { return !g_dir2_host.empty(); }

@@ -3324,19 +3324,29 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
             std::vector<double> thr((size_t) L, 0.0);
             std::vector<bool> has_thr((size_t) L, false);
             bool any_thr = false;
+            // QuantLab (11/26, review #4): a layer number is the whole rest of the name (no "direction.4.alt" read as 4, no
+            // "threshold.meta" as 0); a value that is not finite stops the load instead of reaching every token's residual
+            auto layer_of = [](const std::string& name, size_t at) -> long {
+                const char* b = name.c_str() + at;
+                char* e = nullptr;
+                const long l = std::strtol(b, &e, 10);
+                return (e == b || *e != '\0') ? -1 : l;
+            };
             for (const strata::TensorInfo& t : f.tensors()) {
                 if (t.name.rfind("threshold.", 0) != 0) continue;
-                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                const long l = layer_of(t.name, 10);
                 if (t.type != 0 || t.elements() != 1) { err = std::string(p2) + ": " + t.name + " must be 1 f32"; return false; }
                 if (l < 0 || l >= L) continue;
-                thr[(size_t) l] = *reinterpret_cast<const float*>(f.tensor_data(t));
+                const float tv = *reinterpret_cast<const float*>(f.tensor_data(t));
+                if (!std::isfinite(tv)) { err = std::string(p2) + ": " + t.name + " is not finite"; return false; }
+                thr[(size_t) l] = tv;
                 has_thr[(size_t) l] = true;
                 any_thr = true;
             }
             if (any_thr) tau2.assign((size_t) L, 0.0f);
             for (const strata::TensorInfo& t : f.tensors()) {
                 if (t.name.rfind("direction.", 0) != 0) continue;
-                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                const long l = layer_of(t.name, 10);
                 if (l < first || l > last || l >= L || s[(size_t) l] == 0.0f) continue;
                 if (t.type != 0 || t.elements() != (uint64_t) N) {
                     err = std::string(p2) + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
@@ -3344,17 +3354,35 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
                 }
                 const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
                 const float* v = dir.data() + (size_t) (l * N);
-                double n0 = 0.0, c = 0.0;
-                for (int64_t j = 0; j < N; ++j) { n0 += (double) src[j] * src[j]; c += (double) src[j] * v[j]; }
-                if (n0 <= 0.0) continue;
+                // QuantLab (11/26, review #4): Gram-Schmidt against v as stored (fp32, |v|^2 = 1 only up to rounding: divided by
+                // v . v) and once more, so the second direction is orthogonal to the first to fp64 - the fused kernel takes
+                // both out of the same h, and a u left with a part along v would take that part out twice
+                double n0 = 0.0, vv = 0.0, c = 0.0;
+                for (int64_t j = 0; j < N; ++j) {
+                    if (!std::isfinite(src[j])) { err = std::string(p2) + ": " + t.name + " has values that are not finite"; return false; }
+                    n0 += (double) src[j] * src[j];
+                    vv += (double) v[j] * v[j];
+                    c += (double) src[j] * v[j];
+                }
+                if (!(n0 > 0.0) || !(vv > 0.0) || !std::isfinite(n0)) continue;
                 std::vector<double> u((size_t) N);
+                for (int64_t j = 0; j < N; ++j) u[(size_t) j] = (double) src[j] - (c / vv) * v[j];
+                double c2 = 0.0;
+                for (int64_t j = 0; j < N; ++j) c2 += u[(size_t) j] * v[j];
                 double nu = 0.0;
-                for (int64_t j = 0; j < N; ++j) { u[(size_t) j] = (double) src[j] - c * v[j]; nu += u[(size_t) j] * u[(size_t) j]; }
+                for (int64_t j = 0; j < N; ++j) { u[(size_t) j] -= (c2 / vv) * v[j]; nu += u[(size_t) j] * u[(size_t) j]; }
                 nu = std::sqrt(nu);
-                cmax = std::max(cmax, std::fabs(c) / std::sqrt(n0));
-                if (nu <= 1e-6 * std::sqrt(n0)) continue;   // (nearly) the first direction itself: nothing left
+                cmax = std::max(cmax, std::fabs(c) / std::sqrt(n0 * vv));
+                if (!(nu > 1e-6 * std::sqrt(n0))) continue;   // (nearly) the first direction itself: nothing left
                 if (any_thr) {
                     if (!has_thr[(size_t) l]) { err = std::string(p2) + ": " + t.name + " has no threshold." + std::to_string(l); return false; }
+                    // the threshold is along the file's unit direction after the first is projected out completely (h . v = 0
+                    // there): only a first at strength 1 leaves that (review #4) - another strength would move it
+                    if (std::fabs((double) s[(size_t) l] - 1.0) > 1e-4) {
+                        err = std::string(p2) + ": the one-sided form (threshold." + std::to_string(l) +
+                              ") needs the first control vector at strength 1 on its layers (here " + std::to_string(s[(size_t) l]) + ")";
+                        return false;
+                    }
                     tau2[(size_t) l] = (float) (thr[(size_t) l] * std::sqrt(n0) / nu);
                 }
                 for (int64_t j = 0; j < N; ++j) dir2[(size_t) (l * N + j)] = (float) (u[(size_t) j] / nu);
