@@ -9,6 +9,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_prompt_attn.hpp"   // QuantLab (11/26, C5): the chunked copies' prompt attention
 #include "strata/kernels/qsa_select.hpp"
 
 #include <cuda_runtime.h>
