@@ -125,8 +125,26 @@ std::atomic<QlStepHook> g_ql_step_hook{nullptr};
 std::atomic<void*> g_ql_step_ctx{nullptr};
 std::atomic<QlCopyHook> g_ql_copy_hook{nullptr};   // QuantLab (11/24) ql_set_copy_hook
 std::atomic<void*> g_ql_copy_ctx{nullptr};
+// QuantLab (11/26, review #5): the hook calls in flight.  A caller counts itself in, then reads the hook again; taking a hook
+// away (fn = nullptr) clears the function first, waits until no call is in flight, then the context - so no call runs with a
+// cleared context (the setter used to clear the context first) or after its owner went (~SpUnhook, then sp_q is destroyed).
+// No lock: the steps' calls (the verify thread, the DMA thread) never wait for each other; the common case (no hook) is the
+// one load it was.  seq_cst on both sides: a caller that counted itself in after the setter's check reads the cleared hook.
+std::atomic<int> g_ql_hook_calls{0};
 inline void ql_copy_hook_call(int phase) {
-    if (const QlCopyHook hk = g_ql_copy_hook.load(std::memory_order_acquire)) hk(g_ql_copy_ctx.load(std::memory_order_acquire), phase);
+    if (g_ql_copy_hook.load(std::memory_order_acquire) == nullptr) return;
+    g_ql_hook_calls.fetch_add(1, std::memory_order_seq_cst);
+    if (const QlCopyHook hk = g_ql_copy_hook.load(std::memory_order_seq_cst)) hk(g_ql_copy_ctx.load(std::memory_order_seq_cst), phase);
+    g_ql_hook_calls.fetch_sub(1, std::memory_order_seq_cst);
+}
+inline void ql_step_hook_call() {
+    if (g_ql_step_hook.load(std::memory_order_acquire) == nullptr) return;
+    g_ql_hook_calls.fetch_add(1, std::memory_order_seq_cst);
+    if (const QlStepHook hk = g_ql_step_hook.load(std::memory_order_seq_cst)) hk(g_ql_step_ctx.load(std::memory_order_seq_cst));
+    g_ql_hook_calls.fetch_sub(1, std::memory_order_seq_cst);
+}
+void ql_hook_calls_drain() {
+    while (g_ql_hook_calls.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
 }
 }  // namespace
 
@@ -4770,7 +4788,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
         // QuantLab (11/23) the step's end (ql_set_step_hook): after the step's own times are counted, before the next wait
-        if (const QlStepHook hk = g_ql_step_hook.load(std::memory_order_acquire)) hk(g_ql_step_ctx.load(std::memory_order_acquire));
+        ql_step_hook_call();   // (11/26, review #5: counted in, so taking the hook away waits for it)
     }
     // QuantLab (11/13) STRATA_QL_PREFETCH / PREDICT_STATS=2: every step's E0 landed before its doorbell (joined into the
     // main stream before the router), so the flags start the next window at 0 (a window launched ahead of this point
@@ -5043,12 +5061,26 @@ void Verifier::pf_land_reset() {
     if (h_pfland_ != nullptr) *(volatile uint32_t*) h_pfland_ = 0;
 }
 
-void ql_set_step_hook(QlStepHook fn, void* ctx) {   // QuantLab (11/23): the context first, so a caller seeing fn sees it too
+// Setting: the context first, so a caller seeing fn sees it too.  Taking away (fn = nullptr; QuantLab 11/26, review #5): the
+// function first, then every call in flight finishes, then the context - the caller (~SpUnhook) frees what ctx points at next.
+void ql_set_step_hook(QlStepHook fn, void* ctx) {   // QuantLab (11/23)
+    if (fn == nullptr) {
+        g_ql_step_hook.store(nullptr, std::memory_order_seq_cst);
+        ql_hook_calls_drain();
+        g_ql_step_ctx.store(nullptr, std::memory_order_seq_cst);
+        return;
+    }
     g_ql_step_ctx.store(ctx, std::memory_order_release);
     g_ql_step_hook.store(fn, std::memory_order_release);
 }
 
 void ql_set_copy_hook(QlCopyHook fn, void* ctx) {   // QuantLab (11/24)
+    if (fn == nullptr) {
+        g_ql_copy_hook.store(nullptr, std::memory_order_seq_cst);
+        ql_hook_calls_drain();
+        g_ql_copy_ctx.store(nullptr, std::memory_order_seq_cst);
+        return;
+    }
     g_ql_copy_ctx.store(ctx, std::memory_order_release);
     g_ql_copy_hook.store(fn, std::memory_order_release);
 }
@@ -5171,6 +5203,10 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     // the loop the engine always ran, errors unchecked (it never stops the engine).  A batch mode whose uploads
     // cannot be submitted stops the engine: flag B must not release the consumers to expert weights that were never
     // copied.
+    // QuantLab (11/26, review #17): the copy hook here too (verify.hpp: the DMA thread, or the verify thread without it) -
+    // Linux (GPUFLAG, no DMA thread) and Radeon issue the step's own copies here, so the stats line's count and
+    // STRATA_QL_SWAP_PACE=2's share after them were missing there
+    ql_copy_hook_call(0);
     const int batch_mode = strata::core::dma_batch_mode();
     if (v->sink_.fetch_sizes != nullptr && batch_mode != 0 && n <= 64) {
         // QuantLab (11/9): a mixed layer's copies as one batch as well (STRATA_DMA_BATCH=1|2): one submission, one interrupt
@@ -5201,6 +5237,7 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
         }
     }
     v->raise_flagB(want);   // copy_used_ is set: the host function (or the GPU's raise, STRATA_QL_DMA_GPUFLAG) runs after this group's uploads
+    ql_copy_hook_call(1);   // QuantLab (11/26, review #17: after the step's own copies and its flag-B raise; STRATA_QL_SWAP_PACE=2)
 }
 
 void Verifier::ql_dma_push(const QlDmaJob& j) {

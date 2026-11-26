@@ -16819,6 +16819,10 @@ int main(int argc, char** argv) {
             std::atomic<int64_t> own_steps{0}, behind{0}, dma_pumps{0};   // steps with own copies; of them queued behind a paced copy
             std::atomic<bool> stepped{false};   // (mode 2) a share went out at this step's own copies
             int mode = 1;
+            int ev_dev = 0;   // QuantLab (11/26, review #5): the card of the event after a share (home 0's)
+            // QuantLab (11/26, review #17): the event may still be pending (recorded after a share, not yet seen done) - a
+            // step's check queries it only then (the same count: a done event counts nothing), so no query a step otherwise
+            std::atomic<bool> ev_live{false};
             void push(const SpItem& it) {
                 std::lock_guard<std::mutex> lk(mu);
                 q.push_back(it);
@@ -16873,15 +16877,30 @@ int main(int argc, char** argv) {
                 static std::atomic<bool> sp_ev_set{false};
                 if (sp_ev == nullptr && cudaEventCreateWithFlags(&sp_ev, cudaEventDisableTiming) != cudaSuccess) sp_ev = nullptr;
                 if (sp_ev != nullptr) {
-                    sp_q.after = [&ahomes]() {
-                        if (cudaEventRecord(sp_ev, ahomes[0].stream) == cudaSuccess) sp_ev_set.store(true, std::memory_order_release);
+                    // QuantLab (11/26, review #5): on home 0's card - the share is pumped by the verify thread or the DMA thread
+                    // of whichever card's step it is (a layer split's second card would record on another card's stream);
+                    // a failed call's error is cleared, not left for the next check of the request
+                    sp_q.ev_dev = ahomes[0].dev;
+                    sp_q.after = [&ahomes, &sp_q]() {
+                        const strata::core::OnDevice on(ahomes[0].dev);
+                        if (cudaEventRecord(sp_ev, ahomes[0].stream) == cudaSuccess) {
+                            sp_ev_set.store(true, std::memory_order_release);
+                            sp_q.ev_live.store(true, std::memory_order_release);
+                        } else cudaGetLastError();
                     };
                     strata::core::ql_set_copy_hook(+[](void* c, int phase) {
                         SpQueue* q = static_cast<SpQueue*>(c);
                         if (phase == 0) {   // before a step's own copies: is a paced copy still running?
                             q->own_steps.fetch_add(1, std::memory_order_relaxed);
-                            if (sp_ev_set.load(std::memory_order_acquire) && cudaEventQuery(sp_ev) == cudaErrorNotReady)
-                                q->behind.fetch_add(1, std::memory_order_relaxed);
+                            if (sp_ev_set.load(std::memory_order_acquire) && q->ev_live.load(std::memory_order_acquire)) {
+                                const strata::core::OnDevice on(q->ev_dev);
+                                const cudaError_t qr = cudaEventQuery(sp_ev);
+                                if (qr == cudaErrorNotReady) q->behind.fetch_add(1, std::memory_order_relaxed);
+                                else {
+                                    if (qr != cudaSuccess) cudaGetLastError();
+                                    q->ev_live.store(false, std::memory_order_relaxed);   // done: no query until the next share
+                                }
+                            }
                             return;
                         }
                         if (q->mode == 2 && q->left.load(std::memory_order_acquire) > 0) {   // after them: mode 2's share
@@ -17117,6 +17136,10 @@ int main(int argc, char** argv) {
             if (!ajob) return 0;                // bit 2 paced copies waiting for a verify step (STRATA_QL_SWAP_PACE)
             int b = ajob->idle() ? 0 : 1;
             if (sp_use && sp_q.left.load(std::memory_order_acquire) > 0) b |= 4;
+            // QuantLab (11/26, review #5): a home's mark (h.used, h.ev) is written by sp_q's pump, which mode 2 runs on the DMA
+            // thread - read under its lock (the stats line only: STRATA_QL_SWAP_TIMING)
+            std::unique_lock<std::mutex> sp_lk(sp_q.mu, std::defer_lock);
+            if (sp_use) sp_lk.lock();
             for (AHome& h : ahomes)
                 if (h.used) {
                     const strata::core::OnDevice on(h.dev);
