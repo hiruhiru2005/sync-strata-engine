@@ -40,7 +40,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "s26_tsum.cuh"
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || !defined(STRATA_HIP_GFX906)   // QuantLab (11/26): HIP wave32 too (the interleaved path; HIP's __ldg)
 #include "q8_1_il.cuh"
 #endif
 #include "strata/kernels/pdl.hpp"
@@ -740,14 +740,25 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
     }
     return d * sumf;
 }
-#if !defined(__HIPCC__)   // CUDA only: the native_mmvq_il_pf_kernel family below (itself CUDA only) is the only user
+// CUDA, and since QuantLab (11/26, Radeon; onto 0.2.23 11/30) HIP wave32 too (not gfx906's wave64): the native_mmvq_il_pf_kernel
+// family below is the only user.  On HIP the interleaved path is used only with STRATA_HIP_MMVQ_IL=1 (hip_mmvq_il_on; opt-in
+// until measured on Radeons): the PTX helpers (ldg_nc_*, madw) have plain HIP forms, the same values; the rest is the same source.
+#if !defined(__HIPCC__) || !defined(STRATA_HIP_GFX906)
+#define STRATA_MMVQ_IL_BUILT 1
 
 // P1: loads the compiler may not sink into a later branch (it moved the Q6_K scale and d loads of the hoisted group
 // into the dot sections, where each one is a dependent L1 round trip); the same ld.global.nc the __restrict__ loads use
+#if !defined(__HIPCC__)
 __device__ __forceinline__ int ldg_nc_u16(const void* p) { unsigned v; asm volatile("ld.global.nc.u16 %0, [%1];" : "=r"(v) : "l"(p)); return int(v); }
 __device__ __forceinline__ int ldg_nc_s8(const void* p) { int v; asm volatile("ld.global.nc.s8 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
 __device__ __forceinline__ int ldg_nc_u8(const void* p) { unsigned v; asm volatile("ld.global.nc.u8 %0, [%1];" : "=r"(v) : "l"(p)); return int(v); }
 __device__ __forceinline__ int ldg_nc_s32(const void* p) { int v; asm volatile("ld.global.nc.s32 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
+#else   // HIP: plain loads of the same widths and signedness (a volatile load would bypass the caches on AMD)
+__device__ __forceinline__ int ldg_nc_u16(const void* p) { return int(*static_cast<const uint16_t*>(p)); }
+__device__ __forceinline__ int ldg_nc_s8(const void* p) { return int(*static_cast<const int8_t*>(p)); }
+__device__ __forceinline__ int ldg_nc_u8(const void* p) { return int(*static_cast<const uint8_t*>(p)); }
+__device__ __forceinline__ int ldg_nc_s32(const void* p) { return *static_cast<const int*>(p); }
+#endif
 __device__ __forceinline__ int ldg_nc_b2(const void* p, int i32) {   // load_int_b2 pinned: two u16, little-endian
     const auto* x = static_cast<const uint16_t*>(p) + 2 * i32;
     return ldg_nc_u16(x) | (ldg_nc_u16(x + 1) << 16);
@@ -755,9 +766,13 @@ __device__ __forceinline__ int ldg_nc_b2(const void* p, int i32) {   // load_int
 // P1: base + k * stride as one IMAD.WIDE.U32 (an asm so the front end does not share k * stride between pointers and
 // turn each into a 64-bit add pair)
 __device__ __forceinline__ const void* madw(const void* base, int k, int stride) {
+#if !defined(__HIPCC__)
     const void* r;
     asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(r) : "r"(k), "r"(stride), "l"(base));
     return r;
+#else   // HIP: the same address (mad.wide.u32: the unsigned 32 x 32 -> 64-bit product plus the base)
+    return static_cast<const char*>(base) + uint64_t(uint32_t(k)) * uint64_t(uint32_t(stride));
+#endif
 }
 // P2: (float) p for |p| < 2^22 as an add on the FMA pipe instead of the quarter-rate I2F: p + 1.5 * 2^23
 // as float bits is exactly 1.5 * 2^23 + p (unit ulp), and the subtraction is exact (Sterbenz), so the value is the
@@ -1841,7 +1856,7 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
     }
 }
 
-#if !defined(__HIPCC__)   // CUDA only: the HIP paths keep native_mmvq's kernels
+#if defined(STRATA_MMVQ_IL_BUILT)   // CUDA, and HIP wave32 with STRATA_HIP_MMVQ_IL=1 (else native_mmvq's kernels); not gfx906
 // ============================ ncols = 2..4 from interleaved activations (fork F4, Eddoursul) ============================
 //
 // `native_quantize_q8_1_il` also writes the columns interleaved (native_mmvq.hpp), so one load reads the same int of
@@ -4223,13 +4238,44 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     }
 }
 
-#if !defined(__HIPCC__)
+#if defined(STRATA_MMVQ_IL_BUILT)
+namespace {
+// QuantLab (11/26, Radeon) STRATA_HIP_MMVQ_IL=1: the interleaved kernels on a Radeon (HIP wave32 builds).  Off (unset): every
+// entry point below behaves as the HIP build did before it had them (native_mmvq's kernels, the same scratch sizes, the
+// same errors).  A CUDA build ignores the variable.
+[[maybe_unused]] bool hip_mmvq_il_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIP_MMVQ_IL");
+        const bool o = v != nullptr && v[0] == '1';
+#if defined(__HIPCC__)
+        if (o) std::fprintf(stderr, "strata: STRATA_HIP_MMVQ_IL=1: the interleaved 2-8 column dense kernels on this Radeon\n");
+#endif
+        return o;
+    }();
+    return on;
+}
+// the interleaved path's entry points run here: always in a CUDA build, with STRATA_HIP_MMVQ_IL=1 in a HIP one
+bool il_built_on() {
+#if defined(__HIPCC__)
+    return hip_mmvq_il_on();
+#else
+    return true;
+#endif
+}
+}  // namespace
+
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
+#if defined(__HIPCC__)   // (11/30: the HIP text only; true on CUDA)
+    if (!il_built_on()) return native_q8_1_bytes(n_in, ncols) * 2;   // HIP without STRATA_HIP_MMVQ_IL: the size it had
+#endif
     validate_shape(n_in, ncols);
     return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + sizeof(float));
 }
 
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
+#if defined(__HIPCC__)   // (11/30: the HIP text only; true on CUDA)
+    if (!il_built_on()) throw std::invalid_argument("native_quantize_q8_1_il: HIP needs STRATA_HIP_MMVQ_IL=1");
+#endif
     validate_shape(n_in, ncols);
     if (ncols < 2 || ncols > 4) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 4");
     validate_pointer(x);
@@ -4247,6 +4293,9 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
 }
 
 void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
+#if defined(__HIPCC__)   // (11/30: the HIP text only; true on CUDA)
+    if (!il_built_on()) throw std::invalid_argument("native_q8_1_interleave: HIP needs STRATA_HIP_MMVQ_IL=1");
+#endif
     validate_shape(n_in, ncols);
     if (ncols < 2 || ncols > 8) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 8");
     validate_pointer(x_q8_1);
@@ -4548,6 +4597,12 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
 }
 namespace {
 int il_cc() {
+#if defined(__HIPCC__)
+    // QuantLab (11/26, Radeon): a gfx number is not a compute capability (gfx1201 would read as 12.0, a Blackwell's key):
+    // a Radeon is "unknown" - the shared table at 2-4 columns, native_mmvq's kernels at 1 and 5-8 - and STRATA_MMVQ_TUNE
+    // picks among the interleaved variants on the card itself
+    return 0;
+#else
     static int cc[16] = {};   // by device ordinal, 0 unknown
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
@@ -4566,6 +4621,7 @@ int il_cc() {
         cudaGetLastError();
     }
     return cc[dev];
+#endif
 }
 int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
 int il_pf_table(int type, int ncols, int n_out) {
@@ -4616,6 +4672,9 @@ bool sm60_table_on() { const char* v = std::getenv("STRATA_SM60_TABLE"); return 
 // native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  STRATA_SM61_TABLE=0 keeps native_mmvq's kernels.
 bool sm61_table_on() { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
 bool il_arch_ok() {
+#if defined(__HIPCC__)
+    return hip_mmvq_il_on();   // QuantLab (11/26, Radeon): every wave32 Radeon alike, opt-in (no per-card rule)
+#else
     static int ok[16] = {};   // 0 unknown, 1 yes, -1 no, by device ordinal
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
@@ -4628,6 +4687,7 @@ bool il_arch_ok() {
                     (major == 6 && minor == 0 && sm60_table_on()) || (major == 6 && minor == 1 && sm61_table_on()))) ? 1 : -1;
     }
     return ok[dev] > 0;
+#endif
 }
 }  // namespace
 
@@ -4730,7 +4790,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     launch_check();
 }
 
-#else  // HIP: no interleaved path
+#else  // gfx906 (wave64): no interleaved path
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
 void native_quantize_q8_1_il(const float*, void*, void*, int, int, void*) {
     throw std::invalid_argument("native_quantize_q8_1_il is CUDA only");
@@ -4933,6 +4993,8 @@ std::string native_mmvq_tune_own(const std::vector<MmvqTuneShape>& shapes, int m
               cudaMalloc((void**) &dflag, 2 * kMaxCand * sizeof(int)) == cudaSuccess;
 #if !defined(__HIPCC__)
     ok = ok && cudaMalloc(&dil, native_q8_1_il_bytes(max_in, 8)) == cudaSuccess;
+#elif defined(STRATA_MMVQ_IL_BUILT)   // QuantLab (11/26, Radeon; 11/30): HIP wave32 with STRATA_HIP_MMVQ_IL=1 too
+    if (il_built_on()) ok = ok && cudaMalloc(&dil, native_q8_1_il_bytes(max_in, 8)) == cudaSuccess;
 #endif
     for (int i = 0; ok && i < 2 * kMaxCand; ++i) ok = cudaEventCreate(&ev[i]) == cudaSuccess;
     std::string rep;
@@ -4984,7 +5046,7 @@ std::string native_mmvq_tune_own(const std::vector<MmvqTuneShape>& shapes, int m
             for (int ncols = 1; ncols <= max_cols && !over; ++ncols) {
                 if (elapsed_ms() > budget_ms) { over = true; break; }
                 native_quantize_q8_1(dx, dq, n_in, ncols, s);
-#if !defined(__HIPCC__)
+#if defined(STRATA_MMVQ_IL_BUILT)   // il_eligible: on HIP only with STRATA_HIP_MMVQ_IL=1
                 const bool il_ok = sh.il_path && il_eligible(type, ncols);
                 if (il_ok && ncols >= 2) native_q8_1_interleave(dq, dil, n_in, ncols, s);
 #else
@@ -4992,7 +5054,7 @@ std::string native_mmvq_tune_own(const std::vector<MmvqTuneShape>& shapes, int m
 #endif
                 // today's choice, as the caller makes it (verify's mm: the interleaved kernel where the tables support it)
                 TuneCand today{2, 0, 0, ncols == 1 || !tune_b6_type(type) || s26_tsum_on() ? 0 : std::max(0, b6_rows_mode())};
-#if !defined(__HIPCC__)
+#if defined(STRATA_MMVQ_IL_BUILT)
                 const bool today_il = il_ok && native_mmvq_il_supported(type, ncols, n_out);
                 if (today_il) {
                     int pf_rows = 0;
@@ -5041,7 +5103,7 @@ std::string native_mmvq_tune_own(const std::vector<MmvqTuneShape>& shapes, int m
                             if (today_il) native_mmvq_il(type, w, dq, dil, y, n_in, n_out, ncols, s);
                             else native_mmvq(type, w, dq, y, n_in, n_out, ncols, s);
                         } else if (c.kind == 1) {
-#if !defined(__HIPCC__)
+#if defined(STRATA_MMVQ_IL_BUILT)
                             il_launch_rp(type, c.rows, c.pf, w, ncols == 1 ? dq : dil, y, n_in, n_out, ncols, s);
 #endif
                         } else if (c.kind == 3) {   // QuantLab (11/30): upstream's INT8 Tensor Core GEMV
