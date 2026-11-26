@@ -309,8 +309,10 @@ inline bool ql_pf_e1() {
 // during layer l's waits - layer l's MoE input (mixed_, the router's own input) through layer l+1's router (STRATA_QL_GPU_AHEAD's
 // arithmetic) on the prefetch stream, forked after layer l's VRAM groups (stamp 20: the GPU then only waits for flag B and the CPU
 // rows) and joined at the end of post(l): nothing is added to the layer's front half, and layer l+1's ids land about a layer
-// before its doorbell, so the host issues its copies as it enters that step.  The window's first layer keeps E1 (the attention-
-// side router).  The ids and the prefetch slots go by layer parity (two banks): layer l+1's are written while layer l's are read.
+// before its doorbell, so the host issues its copies as it enters that step.  The window's first layer keeps E0 (its own
+// FFN-side read; 11/26, review #19c: this said E1, but STRATA_QL_PF_SRC=e2 is not e1, so pf_launch has always run E0 there -
+// the better guess of the two, 83% against 65%, and left as it is).  The ids and the prefetch slots go by layer parity (two
+// banks): layer l+1's are written while layer l's are read.
 inline bool ql_pf_e2() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_SRC"); return v != nullptr && (v[0] == 'e' || v[0] == 'E') && v[1] == '2'; }();
     return on;
@@ -625,7 +627,8 @@ bool ql_pf_hostflag() {
 }
 
 // QuantLab (11/24) STRATA_QL_PF_QUEUE=1: the prefetch copies as the DMA thread's second queue (see Verifier::QlPfqJob).  It
-// needs PF_LAND (its own flag) and THREAD0 (the DMA thread with host-function raises), and no bounce or prefetch thread.
+// needs PF_LAND (its own flag) and THREAD0 (the DMA thread with host-function raises), and no prefetch thread; with it
+// STRATA_QL_PF_BOUNCE's ring is not used (11/26, review #19b: nor page-locked any more).
 bool ql_dma_thread0_on();
 bool ql_pf_queue() {
     static const bool on = [] {
@@ -1302,7 +1305,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (h_pf_flag_ != nullptr) *(volatile uint32_t*) h_pf_flag_ = 0;
     if (h_pfland_ != nullptr) *(volatile uint32_t*) h_pfland_ = 0;
-    if (pf_m_ > 0 && strata::core::ql_pf_bounce() && h_pfb_ == nullptr) {   // QuantLab (11/23) STRATA_QL_PF_BOUNCE: the ring
+    // QuantLab (11/23) STRATA_QL_PF_BOUNCE: the ring.  (11/26, review #19b) not with STRATA_QL_PF_QUEUE: the queue's picks
+    // never go through it (fetch_window passes no `unp` then), so the ring was page-locked RAM for nothing
+    if (pf_m_ > 0 && strata::core::ql_pf_bounce() && !ql_pf_queue() && h_pfb_ == nullptr) {
         const size_t sz = (size_t) 4 * (size_t) pf_m_ * strata::kernels::cpu::expert_layout().max_blob;
         if (cudaHostAlloc((void**) &h_pfb_, sz, cudaHostAllocPortable) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -1638,7 +1643,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess &&
                 cudaStreamCreateWithPriority(&pf_cs_, cudaStreamNonBlocking, hi) == cudaSuccess) {
                 std::fprintf(stderr, "strata ql prefetch: E0's stream at priority %d (the device's highest; its lowest %d)%s\n", hi, lo,
-                             ql_pf_e2() ? ", E2 = layer l+1's guess in layer l's waits (STRATA_QL_PF_SRC=e2; the window's first layer E1)"
+                             ql_pf_e2() ? ", E2 = layer l+1's guess in layer l's waits (STRATA_QL_PF_SRC=e2; the window's first layer E0)"
                              : ql_pf_e1() ? ", E0 = the router on the attention-side mixed (STRATA_QL_PF_SRC=e1)" : "");
                 return cudaSuccess;
             }
