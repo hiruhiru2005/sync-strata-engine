@@ -1257,8 +1257,8 @@ bool g_b6_test = false;   // native_mmvq_set_b6_rows was called (tests, benchmar
 // native_mmvq's kernels with B6 mode `b6` (2+ columns; 0 = the exact multi-column kernel); il_rows 1 / 2 / 4: the
 // interleaved kernels (CUDA) at that many rows a warp with variant `pf`.  Written before the first graph is captured,
 // read-only after; a shape without an entry keeps today's tables.
-struct TunePick { int il_rows = 0; int pf = 0; int b6 = 0; };
-struct TuneEntry { int dev, type, n_in, n_out, ncols; TunePick pick; };
+struct TunePick { int il_rows = 0; int pf = 0; int b6 = 0; bool keep = false; };   // keep: QuantLab 11/26 - today's tables (review #10)
+struct TuneEntry { int dev, type, n_in, n_out, ncols; bool il_path; TunePick pick; };   // il_path: QuantLab 11/26, review #10
 std::vector<TuneEntry>& tune_table() { static std::vector<TuneEntry> t; return t; }
 thread_local bool tl_tuning = false;   // inside native_mmvq_tune: today's tables only
 thread_local int tl_b6_force = -1;     // the B6 mode of the native_mmvq call in flight (a pick or a tune candidate)
@@ -1269,14 +1269,18 @@ int tune_dev() {
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return -1; }
     return dev;
 }
-// the pick for this call; n_in < 0 (a caller that does not pass it): only when one n_in has this (type, n_out, columns)
-const TunePick* tune_find(int type, int n_in, int n_out, int ncols) {
+// the pick for this call; n_in < 0 (a caller that does not pass it): only when one n_in has this (type, n_out, columns).
+// QuantLab (11/26, review #10): il_only = the interleaved path's question (native_mmvq_il_supported) - only the entries of
+// shapes on that path (a shape that never takes it, the shared expert's, has no say); every tuned shape has an entry (a
+// kept one too: today's pick), so two n_in with one (type, n_out, columns) are seen as ambiguous instead of one answering
+const TunePick* tune_find(int type, int n_in, int n_out, int ncols, bool il_only = false) {
     std::vector<TuneEntry>& t = tune_table();
     if (t.empty() || tl_tuning || g_b6_test || g_tune_rows_set || g_tune_pf_set) return nullptr;
     const int dev = tune_dev();
     const TuneEntry* hit = nullptr;
     for (const TuneEntry& e : t) {
         if (e.dev != dev || e.type != type || e.n_out != n_out || e.ncols != ncols) continue;
+        if (il_only && !e.il_path) continue;
         if (n_in >= 0) { if (e.n_in == n_in) return &e.pick; continue; }
         if (hit != nullptr && hit->n_in != e.n_in) return nullptr;   // ambiguous without n_in: today's tables
         hit = &e;
@@ -1286,7 +1290,7 @@ const TunePick* tune_find(int type, int n_in, int n_out, int ncols) {
 // the B6 mode of one native_mmvq multi-column call: the tune's candidate, else the start-up pick, else STRATA_B6_MMVQ_ROWS
 int b6_mode_for(int type, int n_in, int n_out, int ncols) {
     if (tl_b6_force >= 0) return tl_b6_force;
-    if (const TunePick* p = tune_find(type, n_in, n_out, ncols); p != nullptr && p->il_rows == 0) return p->b6;
+    if (const TunePick* p = tune_find(type, n_in, n_out, ncols); p != nullptr && !p->keep && p->il_rows == 0) return p->b6;
     return b6_rows_mode();
 }
 
@@ -4419,7 +4423,8 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (!il_eligible(ggml_type, ncols)) return false;
     // QuantLab (complete build, 11/30): STRATA_MMVQ_TUNE's start-up pick first (the person: Sync's mechanism works where upstream
     // has a like one), then upstream's decline for the INT8 Tensor Core dense GEMM (the tune does not time that path)
-    if (const TunePick* p = tune_find(ggml_type, -1, n_out, ncols)) return p->il_rows != 0;   // STRATA_MMVQ_TUNE's pick
+    // STRATA_MMVQ_TUNE's pick (the interleaved path's shapes only; a kept one, or none: today's tables - review #10)
+    if (const TunePick* p = tune_find(ggml_type, -1, n_out, ncols, true); p != nullptr && !p->keep) return p->il_rows != 0;
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
     if (g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
@@ -4434,6 +4439,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     // QuantLab (11/24) STRATA_MMVQ_TUNE: this shape's start-up pick (the interleaved kernel's rows and variant, or
     // native_mmvq's kernels, whose B6 mode b6_mode_for finds); without one, today's tables
     const TunePick* p = il_eligible(ggml_type, ncols) ? tune_find(ggml_type, n_in, n_out, ncols) : nullptr;
+    if (p != nullptr && p->keep) p = nullptr;   // QuantLab (11/26, review #10): a kept shape - today's tables, as without an entry
     const int r = p != nullptr ? p->il_rows
                                : !il_eligible(ggml_type, ncols) ? 0 : (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out));
     if (r == 0) {
@@ -4795,12 +4801,15 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                 differ += nd;
                 ++cases;
                 const bool better = best != 0;
-                if (better) {
+                {   // QuantLab (11/26, review #10): a kept shape has an entry too, marked keep (its callers take today's
+                    // tables, exactly as without one), so the interleaved path's question without n_in sees every tuned
+                    // shape of its (type, n_out, T) and a second n_in makes it ambiguous instead of another shape answering
                     TunePick pk;
-                    if (cand[best].kind == 1) { pk.il_rows = cand[best].rows; pk.pf = cand[best].pf; }
+                    if (!better) pk.keep = true;
+                    else if (cand[best].kind == 1) { pk.il_rows = cand[best].rows; pk.pf = cand[best].pf; }
                     else pk.b6 = cand[best].b6;
-                    tab.push_back(TuneEntry{dev, type, n_in, n_out, ncols, pk});
-                    ++changed;
+                    tab.push_back(TuneEntry{dev, type, n_in, n_out, ncols, sh.il_path, pk});
+                    if (better) ++changed;
                 }
                 std::snprintf(line, sizeof line, "strata: mmvq tune %s (type %d %d->%d) T%d: today (%s) %.2f us -> %s %.2f us%s\n",
                               sh.name.c_str(), type, n_in, n_out, ncols, tune_cand_name(today, ncols).c_str(), med[0],
