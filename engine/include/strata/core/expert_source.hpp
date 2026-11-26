@@ -1495,6 +1495,7 @@ private:
     /// stage buffer, none into the ring); published (dyn_off_) once read.  Called with stage_mu_ held (dyn_reserve).
     uint8_t* dyn_reserve(size_t index, uint64_t bytes, uint64_t skip, int64_t& boff);
     void dyn_publish(size_t index, int64_t boff);
+    void dyn_cancel(size_t index);   ///< QuantLab (11/26): a reserved slot whose read failed - not published, evictable again
     bool dyn_place(uint64_t size, uint64_t align, uint64_t now, uint64_t& at);   ///< dyn_mu_ held
     std::unique_ptr<std::atomic<uint8_t>[]> dyn_resv_;   ///< per layer*n_expert: a slot reserved, its read in flight
     struct StageDirect { uint8_t* ptr; int64_t boff; size_t index; };

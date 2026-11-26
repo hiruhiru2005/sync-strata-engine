@@ -2759,7 +2759,10 @@ bool FileExpertSource::dyn_place(uint64_t size, uint64_t align, uint64_t now, ui
         while (!dyn_fifo_.empty() && in_range(dyn_fifo_.front())) {
             const DynEntry& d = dyn_fifo_.front();
             const int64_t was = dyn_off_[d.index].exchange(-1, std::memory_order_seq_cst);
-            if (dyn_last_[d.index].load(std::memory_order_seq_cst) + 2 > now) {   // in use: keep it, stop here
+            // in use, or (11/26, review bug 3) reserved with its direct read still in flight: keep it, stop here.  The read
+            // writes into the slot until publish_stage; a reservation evicted after 2 layers let the next entry take the
+            // space while the read could still land in it.  A failed read gives its reservation back (dyn_cancel).
+            if (dyn_resv_[d.index].load(std::memory_order_relaxed) || dyn_last_[d.index].load(std::memory_order_seq_cst) + 2 > now) {
                 if (was >= 0) dyn_off_[d.index].store(was, std::memory_order_seq_cst);
                 return false;
             }
@@ -2822,6 +2825,14 @@ void FileExpertSource::dyn_publish(size_t index, int64_t boff) {
     dyn_last_[index].store(io_epoch_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     dyn_off_[index].store(boff, std::memory_order_release);
     dyn_ins_.fetch_add(1, std::memory_order_relaxed);
+}
+
+// QuantLab (11/26, review bug 3): the reservation of a direct read that failed: not published (its offset stays -1, nothing
+// reads it); its FIFO entry becomes evictable in turn, as any other
+void FileExpertSource::dyn_cancel(size_t index) {
+    std::lock_guard<std::mutex> lk(dyn_mu_);
+    if (!dyn_on() || !dyn_resv_[index].load(std::memory_order_relaxed)) return;
+    dyn_resv_[index].store(0, std::memory_order_relaxed);
 }
 
 uint64_t FileExpertSource::ql_file_off(int64_t layer, int64_t expert, int drive) const {
@@ -3014,6 +3025,15 @@ bool FileExpertSource::fill_stage(size_t v, int64_t layer, int64_t expert, uint8
 
 void FileExpertSource::publish_stage(size_t v, int64_t layer, bool ok, double us) {
     file_us_.fetch_add((uint64_t) us, std::memory_order_relaxed);
+    if (!ok) {   // QuantLab (11/26, review bug 3): a direct read into a ring slot failed - its reservation goes (not published)
+        int64_t dboff = -1;
+        size_t didx = 0;
+        {
+            std::lock_guard<std::mutex> lk(stage_mu_);
+            if (const auto it = stage_direct_.find(v); it != stage_direct_.end()) { dboff = it->second.boff; didx = it->second.index; }
+        }
+        if (dboff >= 0) dyn_cancel(didx);
+    }
     // QuantLab 11/8 STRATA_QL_DYN_TIER_GIB: a blob read from the file (after the RAM copy is built) is kept in the ring
     static const bool dyn_env = [] { const char* e = std::getenv("STRATA_QL_DYN_TIER_GIB"); return e != nullptr && std::atof(e) > 0; }();
     // QuantLab 11/8 STRATA_QL_DYN_LATE=1: the copy into the ring after the publish below, so the layer waiting for this
