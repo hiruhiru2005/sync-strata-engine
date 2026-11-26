@@ -182,9 +182,16 @@ template <int M> __device__ __forceinline__ float dpp_xor(float v) {
 }
 #endif
 
+// (11/26) the DPP path only where the kernel is compiled for wave32 (RDNA's default; the distributed gfx103x / gfx110x /
+// gfx1151 / gfx120x all have DPP16 row_xmask and v_permlanex16): __builtin_amdgcn_wavefrontsize() is a constant of the
+// target, so a wave64 compile drops the branch and keeps the shuffle
+#if defined(STRATA_MMVQ_DPP_BUILT)
+__device__ __forceinline__ bool mmvq_dpp_on() { return __builtin_amdgcn_wavefrontsize() == 32 && g_mmvq_dpp != 0; }
+#endif
+
 __device__ __forceinline__ float warp_sum(float x) {
 #if defined(STRATA_MMVQ_DPP_BUILT)
-    if (g_mmvq_dpp) {
+    if (mmvq_dpp_on()) {
         x += dpp_xor<16>(x); x += dpp_xor<8>(x); x += dpp_xor<4>(x); x += dpp_xor<2>(x); x += dpp_xor<1>(x);
         return x;
     }
@@ -198,7 +205,7 @@ __device__ __forceinline__ float warp_sum(float x) {
 
 __device__ __forceinline__ float warp_max(float x) {
 #if defined(STRATA_MMVQ_DPP_BUILT)
-    if (g_mmvq_dpp) {
+    if (mmvq_dpp_on()) {
         x = fmaxf(x, dpp_xor<16>(x)); x = fmaxf(x, dpp_xor<8>(x)); x = fmaxf(x, dpp_xor<4>(x));
         x = fmaxf(x, dpp_xor<2>(x)); x = fmaxf(x, dpp_xor<1>(x));
         return x;
