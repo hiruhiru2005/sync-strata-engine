@@ -68,7 +68,7 @@ bool g_chunks = false;          // `chunks`: every case also runs on the chunked
 int64_t g_chunk_cells = 256;    // STRATA_QL_KV_CHUNK_CELLS (small: many chunks inside one selection)
 int64_t g_masked = 0;           // the selected cells of masked pages the gather check met (their rows must be zeros)
 double g_att_em = 0, g_att_eu = 0;   // qsa_attend on those rows against the decode attention: masked / unmasked (max rel.)
-int64_t g_att_rows = 0;
+int64_t g_att_rows = 0, g_att_unmasked_w = 0;   // ... and the masked cells' weights the unmasked run gave above 0
 
 // the flat array of `a` (K, V, K scales, V scales as kv_chunks.hpp orders them)
 const uint8_t* flat_of(const k::QsaAttnPools& p, int a) {
@@ -371,13 +371,24 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
                 int64_t row_masked = 0;
                 for (int64_t i = 0; i < nid && i < cap; ++i) row_masked += hpt[(size_t) (hid[(size_t) i] / s.page_size)] < 0 ? 1 : 0;
                 if (cok && row_masked > 0) {
-                    float *pm = nullptr, *pu = nullptr;
+                    float *pm = nullptr, *pu = nullptr, *wm = nullptr, *wu = nullptr;
                     ck(cudaMalloc(&pm, (size_t) (NH * HD) * 4));
                     ck(cudaMalloc(&pu, (size_t) (NH * HD) * 4));
-                    k::qsa_attend_step(d_qcur + t * NH * HD, g[0], g[1], st, cap, s, pm, nullptr, nullptr, ids, sl.page_table);
-                    k::qsa_attend_step(d_qcur + t * NH * HD, g[0], g[1], st, cap, s, pu, nullptr, nullptr);
+                    ck(cudaMalloc(&wm, (size_t) (NH * cap) * 4));
+                    ck(cudaMalloc(&wu, (size_t) (NH * cap) * 4));
+                    k::qsa_attend_step(d_qcur + t * NH * HD, g[0], g[1], st, cap, s, pm, wm, nullptr, ids, sl.page_table);
+                    k::qsa_attend_step(d_qcur + t * NH * HD, g[0], g[1], st, cap, s, pu, wu, nullptr);
                     ck(cudaDeviceSynchronize());
                     const std::vector<float> hm = down(pm, (size_t) (NH * HD)), hu = down(pu, (size_t) (NH * HD));
+                    // the mask itself: every masked cell's weight exactly 0 on every head (weights[h * n_ids + j])
+                    const std::vector<float> hwm = down(wm, (size_t) (NH * nid)), hwu = down(wu, (size_t) (NH * nid));
+                    bool wzero = true;
+                    for (int64_t i = 0; i < nid; ++i)
+                        if (hpt[(size_t) (hid[(size_t) i] / s.page_size)] < 0)
+                            for (int64_t h = 0; h < NH; ++h) {
+                                wzero = wzero && hwm[(size_t) (h * nid + i)] == 0.0f;
+                                g_att_unmasked_w += hwu[(size_t) (h * nid + i)] > 0.0f ? 1 : 0;
+                            }
                     double em = 0, eu = 0, mag = 0;
                     for (size_t j = 0; j < hm.size(); ++j) {
                         const double ref = a0[(size_t) (t * NH * HD) + j];
@@ -388,9 +399,12 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
                     g_att_em = std::max(g_att_em, em / (mag + 1e-9));
                     g_att_eu = std::max(g_att_eu, eu / (mag + 1e-9));
                     ++g_att_rows;
-                    if (!(em < eu)) fail("qsa_attend with the masked cells masked is not closer to the decode attention", t);
+                    if (!wzero) fail("qsa_attend gave a masked cell a weight above 0", t);
+                    else if (!(em <= eu)) fail("qsa_attend with the masked cells masked is farther from the decode attention", t);
                     ck(cudaFree(pm));
                     ck(cudaFree(pu));
+                    ck(cudaFree(wm));
+                    ck(cudaFree(wu));
                 }
             }
             // the appends: one new cell at the row's last position into both, then every array equal
@@ -469,7 +483,8 @@ int main(int argc, char** argv) {
                          : "");
     if (g_chunks)
         std::printf("  (the gathers met %lld selected cells of masked pages: zeros on the flat pools and the chunked copies;\n"
-                    "   qsa_attend on the %lld rows that met one, against the decode attention: max rel. error %.2e with them\n"
-                    "   masked, %.2e without)\n", (long long) g_masked, (long long) g_att_rows, g_att_em, g_att_eu);
+                    "   qsa_attend on the %lld rows that met one: every masked cell's weight 0 with the mask (without it %lld\n"
+                    "   head-cells above 0); against the decode attention max rel. error %.2e masked, %.2e without)\n",
+                    (long long) g_masked, (long long) g_att_rows, (long long) g_att_unmasked_w, g_att_em, g_att_eu);
     return 0;
 }
