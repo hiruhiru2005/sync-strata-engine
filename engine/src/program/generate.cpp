@@ -5206,6 +5206,10 @@ int main(int argc, char** argv) {
 #endif
             }
             strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, o.batch, kMmqBuilt);
+            // QuantLab (11/26, Radeon 2) STRATA_HIP_DPP=1: the MMVQ warp sums in registers (native_mmvq.hpp); here, before any capture
+            if (strata::kernels::native_mmvq_hip_dpp_init())
+                std::fprintf(stderr, "strata: STRATA_HIP_DPP=1: the MMVQ kernels' warp sums by DPP / v_permlanex16 (in registers, "
+                                     "the same bits) instead of ds_bpermute\n");
 #if defined(_WIN32)
             const bool win_host = true;
 #else

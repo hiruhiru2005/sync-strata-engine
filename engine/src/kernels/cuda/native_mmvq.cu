@@ -166,7 +166,29 @@ static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
 static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
+// QuantLab (11/26, Radeon 2) STRATA_HIP_DPP=1 (HIP wave32 builds, opt-in; native_mmvq_hip_dpp_init sets it per device at the
+// start): the warp's butterfly with its lane exchanges in registers - DPP row_xmask within a 16-lane row, v_permlanex16
+// across the two rows - instead of __shfl_xor_sync, which HIP lowers to ds_bpermute_b32 through the LDS pipe (5 a sum with
+// a wait between, on every output of every MMVQ kernel: gfx1201's b6_8_8 epilogue 320 of them).  The same xor 16, 8, 4, 2,
+// 1 order moves the same values, so every sum is the same bits (qsa_decode_attn.cu's RDNA2 kernel does the same).  A CUDA
+// build and gfx906 (wave64) compile none of it; unset, the constant stays 0 and the kernels take the shuffle as before.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#define STRATA_MMVQ_DPP_BUILT 1
+__constant__ int g_mmvq_dpp = 0;
+template <int M> __device__ __forceinline__ float dpp_xor(float v) {
+    const int x = __float_as_int(v);
+    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
+    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));   // row_xmask:M
+}
+#endif
+
 __device__ __forceinline__ float warp_sum(float x) {
+#if defined(STRATA_MMVQ_DPP_BUILT)
+    if (g_mmvq_dpp) {
+        x += dpp_xor<16>(x); x += dpp_xor<8>(x); x += dpp_xor<4>(x); x += dpp_xor<2>(x); x += dpp_xor<1>(x);
+        return x;
+    }
+#endif
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
@@ -175,6 +197,13 @@ __device__ __forceinline__ float warp_sum(float x) {
 }
 
 __device__ __forceinline__ float warp_max(float x) {
+#if defined(STRATA_MMVQ_DPP_BUILT)
+    if (g_mmvq_dpp) {
+        x = fmaxf(x, dpp_xor<16>(x)); x = fmaxf(x, dpp_xor<8>(x)); x = fmaxf(x, dpp_xor<4>(x));
+        x = fmaxf(x, dpp_xor<2>(x)); x = fmaxf(x, dpp_xor<1>(x));
+        return x;
+    }
+#endif
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));
@@ -4748,6 +4777,27 @@ bool tune_same(const TuneCand& a, const TuneCand& b, int ncols) {
     return ncols == 1 || a.b6 == b.b6;
 }
 }  // namespace
+
+// QuantLab (11/26, Radeon 2) STRATA_HIP_DPP=1: the DPP butterfly (warp_sum / warp_max above) on every visible device -
+// __constant__ memory is per device; called once at the engine's start, before any capture (a copy to a symbol is not
+// allowed while a stream is captured).  False (nothing done) unless built for it and asked for.
+bool native_mmvq_hip_dpp_init() {
+#if defined(STRATA_MMVQ_DPP_BUILT)
+    const char* v = std::getenv("STRATA_HIP_DPP");
+    if (v == nullptr || v[0] != '1') return false;
+    int prev = 0, n = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess || cudaGetDeviceCount(&n) != cudaSuccess) { cudaGetLastError(); return false; }
+    const int one = 1;
+    bool ok = true;
+    for (int d = 0; d < n; ++d)
+        ok = cudaSetDevice(d) == cudaSuccess && cudaMemcpyToSymbol(g_mmvq_dpp, &one, sizeof one) == cudaSuccess && ok;
+    cudaSetDevice(prev);
+    cudaGetLastError();
+    return ok;
+#else
+    return false;
+#endif
+}
 
 bool native_mmvq_tune_enabled() {
     const char* v = std::getenv("STRATA_MMVQ_TUNE");
