@@ -1007,8 +1007,11 @@ KQ_LIB = "strata_kq.dll" if WIN else "libstrata_kq.so"
 # QuantLab (11/30, R5): and the decode kernels of the formats a model may not use (strata_iqx, strata_mmvqx, ...): every
 # library of the engine is strata_*.dll / libstrata_*.so, so one glob takes the ones to come as well
 ENGINE_LIB_GLOB = "strata_*.dll" if WIN else "libstrata_*.so"
+# QuantLab (11/26, C5): the chunked K/V's attention kernels (STRATA_QL_KV_CHUNKS=1) are a library next to the CUDA engine too,
+# opened only when the chunked K/V is turned on (an engine without it refuses that switch at start; the default runs as before)
+KVC_LIB = "strata_kvc.dll" if WIN else "libstrata_kvc.so"
 # the libraries beside the engine that a zip of another build may lack: an older one is never left beside a new engine
-ENGINE_LIBS = (KQ_LIB,)
+ENGINE_LIBS = (KQ_LIB, KVC_LIB)
 ENGINE_LIB_GLOBS = (ENGINE_LIB_GLOB,)
 
 

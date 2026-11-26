@@ -21,6 +21,7 @@ class MissingFiles(unittest.TestCase):
         d = Path(d)
         (d / "strata.exe").write_bytes(make_pe(["cublas64_13.dll", "KERNEL32.dll", "api-ms-win-crt-runtime-l1-1-0.dll"]))
         (d / "strata_kq.dll").write_bytes(make_pe(["KERNEL32.dll"]))
+        (d / "strata_kvc.dll").write_bytes(make_pe(["KERNEL32.dll"]))
         if with_cublas:
             (d / "cublas64_13.dll").write_bytes(make_pe(["cublasLt64_13.dll", "KERNEL32.dll"]))
             (d / "cublasLt64_13.dll").write_bytes(make_pe(["KERNEL32.dll"]))

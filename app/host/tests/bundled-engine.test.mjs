@@ -14,7 +14,8 @@ function makePackage(root, version, { body = 'engine-' + version, backend = 'cud
   const name = `${version}-${platform}-${backend}-${variant}`;
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true });
-  const files = { 'strata.exe': Buffer.from(body), 'strata_kq.dll': Buffer.from('kq-' + body), 'BUILD.json': Buffer.from('{}') };
+  const files = { 'strata.exe': Buffer.from(body), 'strata_kq.dll': Buffer.from('kq-' + body), 'strata_kvc.dll': Buffer.from('kvc-' + body),
+                  'BUILD.json': Buffer.from('{}') };
   for (const [file, data] of Object.entries(files)) writeFileSync(join(dir, file), data);
   writeFileSync(join(dir, 'engine-component.json'), JSON.stringify({
     schema_version: 2, id: 'strata-engine', name: 'strata-engine', version, platform, backend, archs: ['sm_86'], ...(minDriver ? { min_driver: { nvidia: minDriver } } : {}), build_id: 'x', entrypoint: 'strata.exe',

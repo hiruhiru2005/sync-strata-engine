@@ -77,8 +77,10 @@ ALLOWED = {
     # spill 4 / 4 at 64 registers under __launch_bounds__(THREADS = 256); its cc[NC] / kk[NC][8] / pp[NC][16] / acc[G]
     # stay in registers
     "strata::kernels::{anonymous}::attn_chunk_kernel_pre75": {"sm_86": (8, 0)},
-    # float qr[G][8] (G = 12): the thread's query rows (no spill; sm_120 keeps them in registers)
-    "strata::kernels::{anonymous}::attn_chunk_slots_kernel": {"sm_86": (384, 0)},
+    # float qr[G][8] (G = 12): the thread's query rows (no spill; sm_120 keeps them in registers).  QuantLab (11/26, C5): the
+    # chunked K/V's lane-cell instantiations (strata_kvc, KV modes 1 and 3) hold 16 bytes more (400, ptxas -v on sm_86, with a
+    # 4-byte spill); sm_75 / sm_120 of them not measured here (no cuobjdump on the build PC)
+    "strata::kernels::{anonymous}::attn_chunk_slots_kernel": {"sm_86": (400, 0)},
     # spill 4 / 4 at 80 registers under __launch_bounds__(SCORE_WARPS * 32 = 256); its qr[NQ][IDX_HEADS] /
     # qv[IDX_HEADS][8] stay in registers
     "strata::kernels::{anonymous}::block_scores_rows_kernel": {"sm_120": (8, 0)},

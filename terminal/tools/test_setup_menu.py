@@ -228,6 +228,7 @@ class KqLibrary(unittest.TestCase):
         # QuantLab (11/30, R5): strata_iqx / strata_mmvqx (and any later library, by the engine's glob) the same way: replaced by
         # a zip that has one, moved to .previous by a zip that has none
         self.assertIn(setup.KQ_LIB, setup.ENGINE_LIBS)
+        self.assertIn(setup.KVC_LIB, setup.ENGINE_LIBS)   # (QuantLab 11/26, C5: strata_kvc, as C5's test)
         iqx = setup.ENGINE_LIB_GLOB.replace("*", "iqx")
         mmvqx = setup.ENGINE_LIB_GLOB.replace("*", "mmvqx")
         for lib in setup.ENGINE_LIBS + (iqx, mmvqx):

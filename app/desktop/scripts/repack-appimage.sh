@@ -4,7 +4,7 @@
 #   app/desktop/scripts/repack-appimage.sh <in.AppImage> <out.AppImage> [--resources <src-tauri/resources>] [--check]
 #
 # Why: Tauri hands the AppDir to linuxdeploy, which treats every ELF file under usr/lib as a library to fix up: it rewrites the RPATH of
-# the engine (strata, libstrata_kq.so, libcudart), of the bundled Python and Node and of the Harness's native modules. The files then no
+# the engine (strata, libstrata_kq.so, libstrata_kvc.so, libcudart), of the bundled Python and Node and of the Harness's native modules. The files then no
 # longer match the SHA-256 and size their manifests list (engine-component.json), so the host refuses the bundled engine, and the
 # installer's own integrity promise ("what we staged is what runs") is broken. This script unpacks the AppImage, copies the staged
 # folders (control, harness, node, engine-bundle) over the AppDir byte for byte, and packs it again with the same runtime.
