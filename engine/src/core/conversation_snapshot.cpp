@@ -1303,10 +1303,7 @@ bool conversation_kv_stream_target(const SessionFileKv& image, const QsaState& s
     }
     for (size_t i = 0; i < sizes.size(); ++i)
         if (image.parts[i].bytes != (uint64_t) sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
-    if (st.kv_chunked >= 0) {   // QuantLab (11/26, C5): no single run to stream a part into - the file's buffered restore
-        error = "conversation snapshot: a chunked K/V (STRATA_QL_KV_CHUNKS) is not streamed in place";
-        return false;
-    }
+    // (QuantLab 11/26, C5: a chunked state's parts are written run by run - conversation_stream_restore's sink)
     const auto p = pools(st);
     for (size_t i = 0; i < sizes.size(); ++i)
         if (sizes[i] && !p[i]) { error = "conversation snapshot: missing target state buffer"; return false; }

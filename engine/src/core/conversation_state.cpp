@@ -1217,6 +1217,12 @@ ConversationRestore conversation_stream_restore(SessionFileStream& file, Session
             const uint64_t size = f.kv[p.index].parts[p.part].bytes;
             if (p.at > size || n > size - p.at) return fail(error, "streamed restore: K/V out of range");
             if (n == 0) return true;
+            // QuantLab (11/26, C5): a chunked state's K/V part goes run by run into its blocks
+            const QsaState& stj = p.index < layers ? owned(ss, p.index) : draft;
+            if (stj.kv_chunked >= 0 && p.part < 4)
+                return qsa_kv_chunk_visit(stj, (int) p.part, p.at, n, [&](uint8_t* q, size_t m, size_t rel) {
+                           return copy(q, data + rel, m, error);
+                       }) || fail(error, "streamed restore: a chunked K/V part out of its blocks");
             return copy(static_cast<uint8_t*>(kv_dst[p.index][p.part]) + p.at, data, n, error);
         }
         return fail(error, "streamed restore: an unknown piece");
