@@ -4570,23 +4570,24 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
     if (n_use == 0) return std::string();
     struct Off { bool& b; ~Off() { b = false; } } tuning{tl_tuning};
     tl_tuning = true;
-    float *dx = nullptr, *dy0 = nullptr, *dy1 = nullptr;
+    float *dx = nullptr, *dx2 = nullptr, *dy0 = nullptr, *dy1 = nullptr;
     void *dq = nullptr, *dil = nullptr;
-    int* dflag = nullptr;
+    int* dflag = nullptr;   // [0, kMaxCand): the pseudo-random input's parity; [kMaxCand, 2 kMaxCand): the edge-value input's
     constexpr int kMaxCand = 40;
     cudaEvent_t ev[2 * kMaxCand] = {};
     bool ok = cudaMalloc((void**) &dx, (size_t) max_in * 8 * sizeof(float)) == cudaSuccess &&
+              cudaMalloc((void**) &dx2, (size_t) max_in * 8 * sizeof(float)) == cudaSuccess &&
               cudaMalloc((void**) &dy0, (size_t) max_out * 8 * sizeof(float)) == cudaSuccess &&
               cudaMalloc((void**) &dy1, (size_t) max_out * 8 * sizeof(float)) == cudaSuccess &&
               cudaMalloc(&dq, native_q8_1_bytes(max_in, 8)) == cudaSuccess &&
-              cudaMalloc((void**) &dflag, kMaxCand * sizeof(int)) == cudaSuccess;
+              cudaMalloc((void**) &dflag, 2 * kMaxCand * sizeof(int)) == cudaSuccess;
 #if !defined(__HIPCC__)
     ok = ok && cudaMalloc(&dil, native_q8_1_il_bytes(max_in, 8)) == cudaSuccess;
 #endif
     for (int i = 0; ok && i < 2 * kMaxCand; ++i) ok = cudaEventCreate(&ev[i]) == cudaSuccess;
     std::string rep;
     char line[640];
-    int changed = 0, cases = 0, differ = 0;
+    int changed = 0, cases = 0, differ = 0, differ_edge = 0;
     bool over = false, failed = false;   // 11/26 review #3: failed = stopped by a launch that failed (not the time budget)
     if (!ok) {
         cudaGetLastError();
@@ -4599,6 +4600,32 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
             v = (float) ((int) (st % 2001u) - 1000) / 250.0f;
         }
         cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+        // QuantLab (11/26, engine 3): a second parity input with the values the pseudo-random one never gives, so a candidate
+        // whose path splits on a value cannot pass: per 32-value block (one Q8_1 block) in turn - all zero (d = 0); tiny
+        // (amax 1e-3: d a half subnormal); tinier (amax 1e-6: d rounds to 0 in half while the int8 values do not); float
+        // subnormals; large (+-1500, the block sum still a finite half); one spike of 6e4 among zeros; the +-4 of the
+        // timing input.  Only parity reads it (the timing keeps the first input), so no choice depends on it.
+        {
+            std::vector<float> he((size_t) max_in * 8);
+            uint32_t se = 0x85ebca6bu;
+            auto rnd = [&]() {   // uniform in [-1, 1]
+                se ^= se << 13; se ^= se >> 17; se ^= se << 5;
+                return (float) ((int) (se % 2001u) - 1000) / 1000.0f;
+            };
+            for (size_t i = 0; i < he.size(); ++i) {
+                const size_t blk = i / 32, j = i % 32;
+                switch (blk % 7) {
+                    case 0: he[i] = 0.0f; break;
+                    case 1: he[i] = 1e-3f * rnd(); break;
+                    case 2: he[i] = 1e-6f * rnd(); break;
+                    case 3: he[i] = 1e-39f * rnd(); break;
+                    case 4: he[i] = 1500.0f * rnd(); break;
+                    case 5: he[i] = j == (blk / 7) % 32 ? ((blk & 1) ? 6e4f : -6e4f) : 0.0f; break;
+                    default: he[i] = 4.0f * rnd(); break;
+                }
+            }
+            cudaMemcpy(dx2, he.data(), he.size() * sizeof(float), cudaMemcpyHostToDevice);
+        }
         bool warmed = false;
         for (const MmvqTuneShape& sh : shapes) {
             if (!usable(sh) || over) continue;
@@ -4689,34 +4716,47 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                     }
                     warmed = true;
                 }
-                // parity: every candidate's output against today's, on the device
+                // parity: every candidate's output against today's, on the device - first on the edge-value input (11/26,
+                // engine 3), then on the pseudo-random one (left quantized in dq / dil for the timing below)
                 const int ny = n_out * ncols;
-                cudaMemsetAsync(dflag, 0, kMaxCand * sizeof(int), s);
-                if (!launch(cand[0], sh.weights[0], dy0)) {
+                cudaMemsetAsync(dflag, 0, 2 * kMaxCand * sizeof(int), s);
+                int hfail[kMaxCand] = {};
+                bool today_ran = true;
+                for (int pass = 0; pass < 2 && today_ran; ++pass) {
+                    const float* xin = pass == 0 ? dx2 : dx;
+                    int* fl = dflag + (pass == 0 ? kMaxCand : 0);
+                    native_quantize_q8_1(xin, dq, n_in, ncols, s);
+                    if (il_ok && ncols >= 2) native_q8_1_interleave(dq, dil, n_in, ncols, s);
+                    if (!launch(cand[0], sh.weights[0], dy0)) { today_ran = false; break; }
+                    for (int c = 1; c < nc; ++c) {
+                        if (hfail[c]) continue;
+                        // every bit set (a NaN pattern no kernel writes for these inputs): a candidate that writes nothing differs
+                        cudaMemsetAsync(dy1, 0xff, (size_t) ny * sizeof(float), s);
+                        if (!launch(cand[c], sh.weights[0], dy1)) { hfail[c] = 1; continue; }
+                        tune_cmp_kernel<<<64, 256, 0, s>>>((const unsigned*) dy0, (const unsigned*) dy1, ny, fl + c);
+                        if (cudaGetLastError() != cudaSuccess) hfail[c] = 1;
+                    }
+                }
+                if (!today_ran) {
                     std::snprintf(line, sizeof line, "strata: mmvq tune %s (type %d %d->%d) T%d: today's kernel did not launch - skipped\n",
                                   sh.name.c_str(), type, n_in, n_out, ncols);
                     rep += line;
                     continue;
                 }
-                int hfail[kMaxCand] = {};
-                for (int c = 1; c < nc; ++c) {
-                    // every bit set (a NaN pattern no kernel writes for these inputs): a candidate that writes nothing differs
-                    cudaMemsetAsync(dy1, 0xff, (size_t) ny * sizeof(float), s);
-                    if (!launch(cand[c], sh.weights[0], dy1)) { hfail[c] = 1; continue; }
-                    tune_cmp_kernel<<<64, 256, 0, s>>>((const unsigned*) dy0, (const unsigned*) dy1, ny, dflag + c);
-                    if (cudaGetLastError() != cudaSuccess) hfail[c] = 1;
-                }
-                int hflag[kMaxCand] = {};
-                if (cudaMemcpyAsync(hflag, dflag, nc * sizeof(int), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                int hflag[2 * kMaxCand] = {};
+                if (cudaMemcpyAsync(hflag, dflag, 2 * kMaxCand * sizeof(int), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
                     cudaStreamSynchronize(s) != cudaSuccess) {
                     cudaGetLastError();
                     rep += "strata: STRATA_MMVQ_TUNE: a launch failed - stopped, today's tables for the rest\n";
                     over = failed = true;
                     break;
                 }
-                int nfail = 0;
-                for (int c = 1; c < nc; ++c)
+                int nfail = 0, nd_edge = 0;
+                for (int c = 1; c < nc; ++c) {
                     if (hfail[c]) { hflag[c] = 1; ++nfail; }   // dropped like a candidate whose output differs
+                    else if (hflag[kMaxCand + c]) { hflag[c] = 1; ++nd_edge; }   // differed on the edge-value input
+                }
+                differ_edge += nd_edge;
                 // timing (11/25): the layers rotating (cold reads); a batch of k calls between two events, k set so one batch
                 // takes about 60 us (a small matrix needs more calls for the events' own cost to stay small); two stages:
                 //   1. every candidate, 2 rounds in turns, each candidate's best round;
@@ -4811,10 +4851,13 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                     tab.push_back(TuneEntry{dev, type, n_in, n_out, ncols, sh.il_path, pk});
                     if (better) ++changed;
                 }
+                char why[128] = "";
+                if (nd)
+                    std::snprintf(why, sizeof why, " (%s - dropped; %d on the edge-value input)",
+                                  nfail ? "some candidates differed or did not launch" : "some candidates differed", nd_edge);
                 std::snprintf(line, sizeof line, "strata: mmvq tune %s (type %d %d->%d) T%d: today (%s) %.2f us -> %s %.2f us%s\n",
                               sh.name.c_str(), type, n_in, n_out, ncols, tune_cand_name(today, ncols).c_str(), med[0],
-                              better ? tune_cand_name(cand[best], ncols).c_str() : "keep", better ? med[best] : med[0],
-                              nd ? (nfail ? " (some candidates differed or did not launch - dropped)" : " (some candidates differed - dropped)") : "");
+                              better ? tune_cand_name(cand[best], ncols).c_str() : "keep", better ? med[best] : med[0], why);
                 rep += line;
             }
         }
@@ -4826,6 +4869,7 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
     }
     for (int i = 0; i < 2 * kMaxCand; ++i) if (ev[i]) cudaEventDestroy(ev[i]);
     if (dx) cudaFree(dx);
+    if (dx2) cudaFree(dx2);
     if (dy0) cudaFree(dy0);
     if (dy1) cudaFree(dy1);
     if (dq) cudaFree(dq);
@@ -4833,10 +4877,10 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
     if (dflag) cudaFree(dflag);
     cudaGetLastError();
     std::snprintf(line, sizeof line,
-                  "strata: STRATA_MMVQ_TUNE: %d shapes x T 1..%d, %d cases, %d picks changed, %d candidates differed%s, %.0f ms "
-                  "(STRATA_MMVQ_TUNE=0: today's tables)\n",
-                  n_use, max_cols, cases, changed, differ, failed ? ", stopped by a launch that failed" : over ? ", stopped at the time budget" : "",
-                  elapsed_ms());
+                  "strata: STRATA_MMVQ_TUNE: %d shapes x T 1..%d, %d cases, %d picks changed, %d candidates differed "
+                  "(%d on the edge-value input)%s, %.0f ms (STRATA_MMVQ_TUNE=0: today's tables)\n",
+                  n_use, max_cols, cases, changed, differ, differ_edge,
+                  failed ? ", stopped by a launch that failed" : over ? ", stopped at the time budget" : "", elapsed_ms());
     return std::string(line) + rep;
 }
 
