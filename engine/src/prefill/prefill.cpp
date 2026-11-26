@@ -3402,11 +3402,12 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             strata::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, m.cs);
             strata::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
         }
+        const strata::kernels::KvChunkTab ckv = core::qsa_kv_chunk_tab(st);   // QuantLab (11/26, C5)
         if (st.kv_q4) {
-            strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host);
+            strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host, nullptr, &ckv);
         } else {
             kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
+                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host, nullptr, &ckv);
         }
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
@@ -5544,23 +5545,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                            sk = strata::kernels::kv_hybrid_k_half(m.stage),
                                                            sv = strata::kernels::kv_hybrid_v_half(m.stage);
                         const bool mirror = st.host.present();
+                        const strata::kernels::KvChunkTab ckk = core::qsa_kv_chunk_tab(st, strata::kernels::kKvcK, strata::kernels::kKvcK),
+                            cvv = core::qsa_kv_chunk_tab(st, strata::kernels::kKvcV, strata::kernels::kKvcV);   // (C5)
                         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                                   st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, mirror ? &hk : nullptr,
-                                  staged ? &sk : nullptr);
+                                  staged ? &sk : nullptr, &ckk);
                         strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
-                                                      mirror ? &hv : nullptr, staged ? &sv : nullptr);
+                                                      mirror ? &hv : nullptr, staged ? &sv : nullptr, &cvv);
                     } else {
+                        const strata::kernels::KvChunkTab ckv = core::qsa_kv_chunk_tab(st);   // (C5)
                         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
                             strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         }
                         if (st.kv_q4)
                             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
-                                                          host_w, staged ? &m.stage : nullptr);
+                                                          host_w, staged ? &m.stage : nullptr, &ckv);
                         else
                             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                                      host_w, staged ? &m.stage : nullptr);
+                                      host_w, staged ? &m.stage : nullptr, &ckv);
                         if (host_by_dma)
                             strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
@@ -10050,23 +10054,26 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                sk = strata::kernels::kv_hybrid_k_half(m.stage),
                                                                sv = strata::kernels::kv_hybrid_v_half(m.stage);
                             const bool mirror = st.host.present();
+                            const strata::kernels::KvChunkTab ckk = core::qsa_kv_chunk_tab(st, strata::kernels::kKvcK, strata::kernels::kKvcK),
+                                cvv = core::qsa_kv_chunk_tab(st, strata::kernels::kKvcV, strata::kernels::kKvcV);   // (C5)
                             kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                                       st.k_q, st.k_q, st.k_scale, st.k_scale, cs, mirror ? &hk : nullptr,
-                                      staged ? &sk : nullptr);
+                                      staged ? &sk : nullptr, &ckk);
                             strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, cs,
-                                                          mirror ? &hv : nullptr, staged ? &sv : nullptr);
+                                                          mirror ? &hv : nullptr, staged ? &sv : nullptr, &cvv);
                         } else {
+                            const strata::kernels::KvChunkTab ckv = core::qsa_kv_chunk_tab(st);   // (C5)
                             if (st.kv_rot) {
                                 strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, cs);
                                 strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
                             }
                             if (st.kv_q4)
                                 strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, cs,
-                                                              host_w, staged ? &m.stage : nullptr);
+                                                              host_w, staged ? &m.stage : nullptr, &ckv);
                             else
                                 kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                           st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, cs,
-                                          host_w, staged ? &m.stage : nullptr);
+                                          host_w, staged ? &m.stage : nullptr, &ckv);
                             if (host_by_dma)
                                 strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
                                                                     core::qsa_kv_format(st), p0 / s.page_size,

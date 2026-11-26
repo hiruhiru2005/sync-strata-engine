@@ -96,6 +96,14 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     return {host ? st.host.k_pool : st.k_pool, host ? st.host.v_pool : st.v_pool, nullptr, nullptr, st.idx_pooled};
 }
 
+// QuantLab (11/26, C5): part `i`'s bytes [at, at + n) on the device as f(pointer, bytes, offset from `at`) - one run for
+// flat pools, a run per chunk for a chunked state's (STRATA_QL_KV_CHUNKS: one block per chunk of pages, qsa_kv_chunk_visit)
+template <class F>
+bool part_runs(const QsaState& st, const std::array<void*, 5>& p, size_t i, size_t at, size_t n, F&& f) {
+    if (i < 4 && st.kv_chunked >= 0) return qsa_kv_chunk_visit(st, (int) i, (uint64_t) at, (uint64_t) n, f);
+    return f(static_cast<uint8_t*>(p[i]) + at, n, size_t(0));
+}
+
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
@@ -474,8 +482,12 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                                   (st.kv_mode == 0 || on_device(src[i]));   // (kv_mode 0: the pools are device memory)
                 if (fits) {
                     const size_t at0 = s.used;
-                    const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0, src[i], sizes[i], true);
-                    if (e != cudaSuccess) { error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e); return false; }
+                    cudaError_t e = cudaSuccess;
+                    const bool ran = part_runs(st, src, i, 0, sizes[i], [&](uint8_t* q, size_t m, size_t rel) {
+                        e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0 + rel, q, m, true);
+                        return e == cudaSuccess;
+                    });
+                    if (!ran || e != cudaSuccess) { error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e); return false; }
                     s.parts.push_back({image.dev_tag, i, at0, sizes[i]});
                     s.used += sizes[i];
                     dst[i]->resize_for_overwrite(sizes[i]);
@@ -486,7 +498,10 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 } else {
                     dst[i]->resize(sizes[i]);
                     if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                            return transfer(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
+                            if (!src[i]) return transfer(p, nullptr, n, error);
+                            return part_runs(st, src, i, at, n, [&](uint8_t* q, size_t m, size_t rel) {
+                                return transfer(p + rel, q, m, error);
+                            });
                         })) return false;
                 }
                 if (reused_bytes) *reused_bytes += keep;
@@ -508,10 +523,15 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const auto t2 = tick();
         if (trace) kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
         const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                const uint8_t* s = src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr;
-                if (!staged) return transfer(p, s, n, error);
-                const cudaError_t e = conversation_detail::copy_nonblocking(a.stage + a.used, s, n, true);
-                if (e != cudaSuccess) { error = std::string("conversation snapshot stage copy: ") + cudaGetErrorString(e); return false; }
+                if (!src[i]) return transfer(p, nullptr, n, error);
+                if (!staged)
+                    return part_runs(st, src, i, at, n, [&](uint8_t* q, size_t m, size_t rel) { return transfer(p + rel, q, m, error); });
+                cudaError_t e = cudaSuccess;
+                const bool ran = part_runs(st, src, i, at, n, [&](uint8_t* q, size_t m, size_t rel) {
+                    e = conversation_detail::copy_nonblocking(a.stage + a.used + rel, q, m, true);
+                    return e == cudaSuccess;
+                });
+                if (!ran || e != cudaSuccess) { error = std::string("conversation snapshot stage copy: ") + cudaGetErrorString(e); return false; }
                 a.items.push_back({p, n, a.used});
                 a.used += n;
                 return true;
@@ -643,8 +663,15 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-        const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
-        if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+        cudaError_t e = cudaSuccess;
+        // (C5: a run of the target's, then of the source's inside it - one run each for flat pools)
+        const bool ran = part_runs(to, dst, i, 0, sizes[i], [&](uint8_t* q, size_t m, size_t rel) {
+            return part_runs(from, src, i, rel, m, [&](uint8_t* r, size_t k, size_t rel2) {
+                e = conversation_detail::copy_nonblocking(q + rel2, r, k, queued);
+                return e == cudaSuccess;
+            });
+        });
+        if (!ran || e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
     if (queued && to.kv_mode != 0) {
         const cudaError_t e = conversation_detail::order_after_queued();
@@ -674,7 +701,9 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
-            if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+            if (sizes[i] && !part_runs(st, dst, i, 0, sizes[i], [&](uint8_t* q, size_t m, size_t rel) {
+                    return transfer(q, static_cast<const uint8_t*>(slot->p) + off[i] + rel, m, error);
+                })) return false;
         return refresh_residency(st, g, upto, error);
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
@@ -694,7 +723,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                return part_runs(st, dst, i, at, n, [&](uint8_t* q, size_t m, size_t rel) { return transfer(q, p + rel, m, error); });
             })) return false;
     return refresh_residency(st, g, upto, error);
 }
@@ -720,7 +749,9 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
-            if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+            if (sizes[i] && !part_runs(st, dst, i, 0, sizes[i], [&](uint8_t* q, size_t m, size_t rel) {
+                    return transfer(q, static_cast<const uint8_t*>(slot->p) + off[i] + rel, m, error);
+                })) return false;
         return refresh_residency(st, g, upto, error);
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
@@ -740,7 +771,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                return part_runs(st, dst, i, at, n, [&](uint8_t* q, size_t m, size_t rel) { return transfer(q, p + rel, m, error); });
             })) return false;
     return refresh_residency(st, g, upto, error);
 }
@@ -1005,9 +1036,13 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     const auto src = pools(st);
     const auto sizes = s.sizes;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    const QsaState* stp = &st;   // (C5: a chunked state's runs; the session's states outlive the source)
+    s.read = [src, sizes, why, stp](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
-        return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
+        if (!src[part]) return transfer(dst, nullptr, n, *why);
+        return part_runs(*stp, src, part, offset, n, [&](uint8_t* q, size_t m, size_t rel) {
+            return transfer(static_cast<uint8_t*>(dst) + rel, q, m, *why);
+        });
     };
     s.error = [why] { return *why; };
     out = std::move(s);
@@ -1037,7 +1072,9 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     const auto authoritative = pools(st);
     for (size_t i = 0; i < saved.size(); ++i)
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
+                return part_runs(st, authoritative, i, at, n, [&](uint8_t* q, size_t m, size_t rel) {
+                    return compare(q, p + rel, m, true);
+                });
             })) return false;
     if (st.kv_mode == 2 && image.cells > 0) {
         const auto resident = pools(st, true);
@@ -1266,6 +1303,10 @@ bool conversation_kv_stream_target(const SessionFileKv& image, const QsaState& s
     }
     for (size_t i = 0; i < sizes.size(); ++i)
         if (image.parts[i].bytes != (uint64_t) sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
+    if (st.kv_chunked >= 0) {   // QuantLab (11/26, C5): no single run to stream a part into - the file's buffered restore
+        error = "conversation snapshot: a chunked K/V (STRATA_QL_KV_CHUNKS) is not streamed in place";
+        return false;
+    }
     const auto p = pools(st);
     for (size_t i = 0; i < sizes.size(); ++i)
         if (sizes[i] && !p[i]) { error = "conversation snapshot: missing target state buffer"; return false; }

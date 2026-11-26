@@ -1,6 +1,7 @@
 // src/kernels/cuda/kv_q8.cu - see include/strata/kernels/kv_q8.hpp.
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/kv_chunks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -35,7 +36,7 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
                                     int head_dim, int page_size, KvHostPools host, int step_stride = 0,
-                                    int cur_stride = 0) {
+                                    int cur_stride = 0, KvChunkTab ch = {}) {
     if constexpr (MULTI) {
         const int j = blockIdx.z >> 1;
         step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
@@ -63,8 +64,8 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
+        (is_v ? kvc_rt(v_q, ch, ch.a_v, row) : kvc_rt(k_q, ch, ch.a_k, row))[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) (is_v ? kvc_rt(v_scale, ch, ch.a_vs, row) : kvc_rt(k_scale, ch, ch.a_ks, row))[row * groups + g] = sbits;
     }
     if (host.k_q != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
@@ -79,7 +80,8 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
                                     const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+                                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
+                                    KvChunkTab ch = {}) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 4;
     const long long total = n_ids * kv_heads * per;
@@ -93,10 +95,10 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
     const int d = q4 * 4;
     const int groups = head_dim / KV_Q8_GROUP;
-    const float ks = f32_from_f16(k_scale[row * groups + d / KV_Q8_GROUP]);
-    const float vs = f32_from_f16(v_scale[row * groups + d / KV_Q8_GROUP]);
-    const char4 kc = reinterpret_cast<const char4*>(k_q + row * head_dim)[q4];
-    const char4 vc = reinterpret_cast<const char4*>(v_q + row * head_dim)[q4];
+    const float ks = f32_from_f16(kvc_rt(k_scale, ch, ch.a_ks, row)[row * groups + d / KV_Q8_GROUP]);
+    const float vs = f32_from_f16(kvc_rt(v_scale, ch, ch.a_vs, row)[row * groups + d / KV_Q8_GROUP]);
+    const char4 kc = reinterpret_cast<const char4*>(kvc_rt(k_q, ch, ch.a_k, row) + row * head_dim)[q4];
+    const char4 vc = reinterpret_cast<const char4*>(kvc_rt(v_q, ch, ch.a_v, row) + row * head_dim)[q4];
     ushort4 ko, vo;
     ko.x = f16_from_f32((float) kc.x * ks); ko.y = f16_from_f32((float) kc.y * ks);
     ko.z = f16_from_f32((float) kc.z * ks); ko.w = f16_from_f32((float) kc.w * ks);
@@ -122,7 +124,8 @@ __global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const i
                                          const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                                          const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                          const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                                         uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+                                         uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
+                                         KvChunkTab ch = {}) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 8;
     const long long total = n_ids * kv_heads * per;
@@ -136,10 +139,10 @@ __global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const i
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
     const int d = q8 * 8;                    // 8 divides KV_Q8_GROUP, so all 8 values share the group's scale
     const int groups = head_dim / KV_Q8_GROUP;
-    const float ks = f32_from_f16(k_scale[row * groups + d / KV_Q8_GROUP]);
-    const float vs = f32_from_f16(v_scale[row * groups + d / KV_Q8_GROUP]);
-    const uint2 kraw = *reinterpret_cast<const uint2*>(k_q + row * head_dim + d);   // one 8-byte load
-    const uint2 vraw = *reinterpret_cast<const uint2*>(v_q + row * head_dim + d);
+    const float ks = f32_from_f16(kvc_rt(k_scale, ch, ch.a_ks, row)[row * groups + d / KV_Q8_GROUP]);
+    const float vs = f32_from_f16(kvc_rt(v_scale, ch, ch.a_vs, row)[row * groups + d / KV_Q8_GROUP]);
+    const uint2 kraw = *reinterpret_cast<const uint2*>(kvc_rt(k_q, ch, ch.a_k, row) + row * head_dim + d);   // one 8-byte load
+    const uint2 vraw = *reinterpret_cast<const uint2*>(kvc_rt(v_q, ch, ch.a_v, row) + row * head_dim + d);
     const int8_t* kc = reinterpret_cast<const int8_t*>(&kraw);
     const int8_t* vc = reinterpret_cast<const int8_t*>(&vraw);
     uint4 ko, vo;
@@ -181,30 +184,30 @@ bool pre75_q8_gather() {
 
 void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                       const KvHostPools* host) {
+                       const KvHostPools* host, const KvChunkTab* ch) {
     validate(s, "kv_append_q8");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
     kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{});
+        (int) s.page_size, host ? *host : KvHostPools{}, 0, 0, ch ? *ch : KvChunkTab{});
     check("kv_append_q8 launch");
 }
 
 void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                         const int32_t* step, int step_stride, const float* kcur, const float* vcur, int cur_stride,
-                        int n_tok, const QsaShapes& s, void* stream, const KvHostPools* host) {
+                        int n_tok, const QsaShapes& s, void* stream, const KvHostPools* host, const KvChunkTab* ch) {
     validate(s, "kv_append_q8 (steps)");
     if (n_tok < 1) return;
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
     kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride);
+        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride, ch ? *ch : KvChunkTab{});
     check("kv_append_q8 (steps) launch");
 }
 
 void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_scale, const uint16_t* v_scale,
                        const int32_t* page_table, const int32_t* ids, const int32_t* step, int64_t max_ids,
-                       const QsaShapes& s, uint16_t* k_scratch, uint16_t* v_scratch, void* stream) {
+                       const QsaShapes& s, uint16_t* k_scratch, uint16_t* v_scratch, void* stream, const KvChunkTab* ch) {
     validate(s, "kv_gather_q8");
     if (max_ids <= 0) return;
 #if defined(STRATA_EXPERIMENTAL_SM60)
@@ -213,7 +216,7 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
         const unsigned blocks = (unsigned) ((total + 255) / 256);
         kv_gather_q8_wide_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
             k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim,
-            (int) s.page_size, k_scratch, v_scratch);
+            (int) s.page_size, k_scratch, v_scratch, ch ? *ch : KvChunkTab{});
         check("kv_gather_q8 wide launch");
         return;
     }
@@ -222,7 +225,7 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
     const unsigned blocks = (unsigned) ((total + 255) / 256);
     kv_gather_q8_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        k_scratch, v_scratch);
+        k_scratch, v_scratch, ch ? *ch : KvChunkTab{});
     check("kv_gather_q8 launch");
 }
 

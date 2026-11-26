@@ -91,6 +91,8 @@
 
 #include <cstdint>
 
+#include "strata/kernels/kv_chunks.hpp"   // QuantLab (11/26, C5): KvChunkTab
+
 namespace strata::kernels {
 
 /// Geometry of one QSA layer.  The real artifact: n_head 24, n_head_kv 2, head_dim 256, n_rot 64,
@@ -354,7 +356,7 @@ void topk_512_step(const float* cell_scores, const QsaShapes& s, int64_t cap, co
 /// `max_ids` must be the CAPACITY of `k_scratch`/`v_scratch` in ids.
 void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
                     const int32_t* ids, const int32_t* step, int64_t max_ids, const QsaShapes& s,
-                    uint16_t* k_scratch, uint16_t* v_scratch, void* stream);
+                    uint16_t* k_scratch, uint16_t* v_scratch, void* stream, const KvChunkTab* ch = nullptr);
 
 /// `max_ids` must be at least the largest selection the geometry can produce, because it sizes the SHARED
 /// memory the softmax works in.
@@ -368,6 +370,6 @@ struct KvHostPools;   // kv_stream.hpp
 /// the cell is written there too, and to VRAM only if its block is resident.
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                    const KvHostPools* host = nullptr);
+                    const KvHostPools* host = nullptr, const KvChunkTab* ch = nullptr);
 
 }  // namespace strata::kernels

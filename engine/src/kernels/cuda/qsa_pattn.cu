@@ -92,7 +92,9 @@ __device__ __forceinline__ long long cell_row(const QsaAttnPools& p, const int32
 }
 
 // the chunk's K codes (16-byte loads) and scales (as float) into shared memory; masked / absent cells read row 0
+template <bool KC = false>   // QuantLab (11/26, C5): KC - the pools in chunks (kv_chunks.hpp)
 __device__ __forceinline__ void stage_rows(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
+                                           const unsigned long long* ctab, int cshift,
                                            const long long* srow, int n_here, int t, int8_t (*sk)[HD],
                                            float (*sks)[NSC]) {
     uint4 kv[4];
@@ -101,14 +103,14 @@ __device__ __forceinline__ void stage_rows(const int8_t* __restrict__ codes, con
         const int idx = t + THREADS * j, c = idx >> 4, part = idx & 15;
         const long long row = srow[c];
         const long long rr = (c < n_here && row >= 0) ? row : 0;
-        kv[j] = __ldg(reinterpret_cast<const uint4*>(codes + rr * HD) + part);
+        kv[j] = __ldg(reinterpret_cast<const uint4*>(kvc<KC>(codes, ctab, cshift, kKvcK, rr) + rr * HD) + part);
     }
     float sc;
     {
         const int c = t >> 2, g = t & 3;
         const long long row = srow[c];
         const long long rr = (c < n_here && row >= 0) ? row : 0;
-        sc = __half2float(__ushort_as_half(__ldg(scales + rr * NSC + g)));
+        sc = __half2float(__ushort_as_half(__ldg(kvc<KC>(scales, ctab, cshift, kKvcKs, rr) + rr * NSC + g)));
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) reinterpret_cast<uint4*>(&sk[0][0])[t + THREADS * j] = kv[j];
@@ -206,7 +208,7 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
 }
 
 // ps_score_kernel with score_chunk_x (q loaded in the permuted slot order)
-template <int UNR>
+template <int UNR, bool KC = false>
 __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                 const int32_t* __restrict__ ids,
                                                                 const int32_t* __restrict__ step, int n_kv_heads,
@@ -237,7 +239,7 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
     float4 qa[G], qb[G];
     load_q_perm(q + (size_t) (kvh * G) * HD, lane, qa, qb);
     __syncthreads();
-    stage_rows(p.k_q, p.k_scale, srow, n_here, t, sk, sks);
+    stage_rows<KC>(p.k_q, p.k_scale, p.ctab, p.cshift, srow, n_here, t, sk, sks);
     __syncthreads();
     score_chunk_x<UNR>(qa, qb, sk, sks, srow, sp, n_here, scale, warp, lane);
     __syncthreads();
@@ -259,7 +261,7 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
 // QuantLab (11/16) V4 = true: K8V4 (int8 K, q4_0 V - the decode kernels' kv mode 3): a thread's four dims are four
 // nibbles of one q4_0 block (dims 4t..4t+3 never cross a 32-dim block): two 16-bit loads of the bytes, the block's fp16
 // scale, and each value is load_v1<3>'s (float) (nibble - 8) * d, so the sums are the decode kernels' bit for bit.
-template <bool V4>
+template <bool V4, bool KC = false>
 __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const int32_t* __restrict__ steps,
                                                          const float* __restrict__ blocks, int n_kv_heads, int n_chunks,
                                                          float* __restrict__ attn) {
@@ -350,14 +352,14 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
             if constexpr (V4) {
                 // block d0 / 32 of the row: an fp16 d, then 16 code bytes; the row (8 blocks of 18 bytes), the block and
                 // the 4-byte run at (d0 % 16) all start on even bytes, so 16-bit loads
-                const uint8_t* blk = p.v_q4 + rr * (long long) ((HD / QK4_0) * sizeof(block_q4_0)) +
+                const uint8_t* blk = kvc<KC>(p.v_q4, p.ctab, p.cshift, kKvcV, rr) + rr * (long long) ((HD / QK4_0) * sizeof(block_q4_0)) +
                                      (d0 / QK4_0) * (int) sizeof(block_q4_0);
                 const unsigned short* qs = reinterpret_cast<const unsigned short*>(blk + offsetof(block_q4_0, qs) + (d0 % 16));
                 codes = (uint32_t) __ldg(qs) | ((uint32_t) __ldg(qs + 1) << 16);
                 sc = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(blk + offsetof(block_q4_0, d)))));
             } else {
-                codes = __ldg(reinterpret_cast<const uint32_t*>(p.v_q + rr * HD + d0));
-                sc = __half2float(__ushort_as_half(__ldg(p.v_scale + rr * NSC + g)));
+                codes = __ldg(reinterpret_cast<const uint32_t*>(kvc<KC>(p.v_q, p.ctab, p.cshift, kKvcV, rr) + rr * HD + d0));
+                sc = __half2float(__ushort_as_half(__ldg(kvc<KC>(p.v_scale, p.ctab, p.cshift, kKvcVs, rr) + rr * NSC + g)));
             }
         };
         if (!s_masked) {
@@ -460,6 +462,17 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
         const float* qb = q + (size_t) t0 * s.n_head * HD;
         const int32_t* ib = ids + (size_t) t0 * cap;
         const int32_t* sb = steps + (size_t) t0 * kStepCount;
+        if (pools.ctab != nullptr) {   // QuantLab (11/26, C5): the chunked pools' own instantiations
+            ps_score_x_kernel<1, true><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size,
+                                                               scale, scratch, n_chunks, (int) cap);
+            if (v4)
+                ps_value_d4_kernel<true, true><<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
+                                                                  attn + (size_t) t0 * s.n_head * HD);
+            else
+                ps_value_d4_kernel<false, true><<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
+                                                                   attn + (size_t) t0 * s.n_head * HD);
+            continue;
+        }
         ps_score_x_kernel<1><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
                                                      scratch, n_chunks, (int) cap);
         if (v4)

@@ -2862,6 +2862,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
                     const float* vc_b = vcur_ + tb * NKV * HD;
+                    // QuantLab (11/26, C5): a chunked state's table (K8V4's folded halves: one array twice)
+                    const strata::kernels::KvChunkTab ckv = qsa_kv_chunk_tab(st),
+                        ckk = qsa_kv_chunk_tab(st, strata::kernels::kKvcK, strata::kernels::kKvcK),
+                        cvv = qsa_kv_chunk_tab(st, strata::kernels::kKvcV, strata::kernels::kKvcV);
                     if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
                         // #1188: a streamed state's host copy gets the window's cells too, as the per-token path below
                         // writes them - without it a block that was not resident when its cells were appended came
@@ -2869,25 +2873,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
                         const bool mirror = st.host.present();
                         kv_append_q8_steps(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_b, kStepCount,
-                                           kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr);
+                                           kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr, &ckk);
                         kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s, cs,
-                                           mirror ? &hv : nullptr);
+                                           mirror ? &hv : nullptr, &cvv);
                     } else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
-                                           &st.host);
+                                           &st.host, &ckv);
                     else if (st.kv_int8)
                         kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_b, kStepCount,
-                                           kc_b, vc_b, (int) (NKV * HD), n, s, cs, &st.host);
+                                           kc_b, vc_b, (int) (NKV * HD), n, s, cs, &st.host, &ckv);
                     else
                         for (int t = tb; t < te; ++t)
                             kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + t * kStepCount,
-                                           kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                                           kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host, &ckv);
                 } else
                 for (int t = tb; t < te;) {
                     const int first = t;
                     const QsaState& st = slot_ss(first).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
-                    // a slot's rows in one launch per pool (slot_runs), where the pool's kind has the launch
-                    t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_int8));
+                    const strata::kernels::KvChunkTab ckv = qsa_kv_chunk_tab(st),   // (C5)
+                        ckk = qsa_kv_chunk_tab(st, strata::kernels::kKvcK, strata::kernels::kKvcK),
+                        cvv = qsa_kv_chunk_tab(st, strata::kernels::kKvcV, strata::kernels::kKvcV);
+                    // a slot's rows in one launch per pool (slot_runs), where the pool's kind has the launch; (C5, onto 0.2.23) a
+                    // chunked state's rows one by one - the multi-step appends take no chunk table
+                    t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_int8) && ckv.tab == nullptr);
                     const int m = t - first;
                     const int32_t* step_t = step_ + first * kStepCount;
                     const float* kc = kcur_ + first * NKV * HD;
@@ -2902,20 +2910,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                mirror ? &hv : nullptr);
                         } else {
                             kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t, kc, kc, s, cs,
-                                              mirror ? &hk : nullptr);
+                                              mirror ? &hk : nullptr, &ckk);
                             kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vc, vc, s, cs,
-                                              mirror ? &hv : nullptr);
+                                              mirror ? &hv : nullptr, &cvv);
                         }
                     } else if (st.kv_q4) {
                         if (m > 1) kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_t, kStepCount, m, kc, vc, s, cs, &st.host);
-                        else kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kc, vc, s, cs, &st.host);
+                        else kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kc, vc, s, cs, &st.host, &ckv);
                     } else if (st.kv_int8) {
                         if (m > 1)
                             kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t, kStepCount, kc,
                                                vc, (int) (NKV * HD), m, s, cs, &st.host);
-                        else kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t, kc, vc, s, cs, &st.host);
+                        else kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t, kc, vc, s, cs, &st.host,
+                                               &ckv);
                     } else
-                        kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kc, vc, s, cs, &st.host);
+                        kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kc, vc, s, cs, &st.host, &ckv);
                 }
                 if (!sidem) idx_append(cs);
                 stamp(l, 9, grp);

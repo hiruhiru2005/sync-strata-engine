@@ -728,6 +728,143 @@ uint64_t qsa_kv_elastic_full_bytes() {
     for (const auto& p : g_pools) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
     return n;
 }
+
+// ---- QuantLab (11/26, Radeon C5) the chunked K/V (STRATA_QL_KV_CHUNKS; kv_chunks.hpp): one block per chunk of pages
+namespace {
+bool g_kv_chunked = false;
+int64_t g_kv_chunked_init = 16384;
+int64_t g_kv_chunk_cells = 2048;   // STRATA_QL_KV_CHUNK_CELLS (a power of two, a multiple of the page)
+struct ChunkedPool {
+    uint64_t row_bytes[strata::kernels::kKvChunkArrays] = {};   // bytes per pool row of each array (0: absent)
+    uint64_t sub[strata::kernels::kKvChunkArrays] = {};         // each array's offset in a block
+    uint64_t block_bytes = 0;
+    int shift = 0;                        // rows per chunk: 1 << shift
+    int64_t cells_per_chunk = 0, n_chunks = 0;
+    std::vector<uint8_t*> block;          // per chunk: its block (null: not placed)
+    std::vector<char> lent;               // 1: the block's bytes came from `take` (handed back), 0: cudaMalloc'd here
+    unsigned long long* tab = nullptr;    // device, [chunk][array]: the biased bases (kv_chunks.hpp)
+};
+std::vector<std::unique_ptr<ChunkedPool>> g_cpools;
+
+int64_t cpool_placed(const ChunkedPool& p) {   // chunks placed from the first on
+    int64_t c = 0;
+    while (c < p.n_chunks && p.block[(size_t) c] != nullptr) ++c;
+    return c;
+}
+int64_t cpool_chunks_for(const ChunkedPool& p, int64_t cells) {
+    return std::min<int64_t>(p.n_chunks, std::max<int64_t>(1, (cells + p.cells_per_chunk - 1) / p.cells_per_chunk));
+}
+// chunk c's table entries: each array's block start minus the chunk's first row times its row bytes (0: not placed)
+bool cpool_publish(const ChunkedPool& p, int64_t c) {
+    unsigned long long e[strata::kernels::kKvChunkArrays] = {};
+    const uint8_t* b = p.block[(size_t) c];
+    for (int a = 0; a < strata::kernels::kKvChunkArrays; ++a)
+        if (b != nullptr && p.row_bytes[a] != 0)
+            e[a] = (unsigned long long) (uintptr_t) (b + p.sub[a]) -
+                   ((unsigned long long) c << p.shift) * (unsigned long long) p.row_bytes[a];
+    return cudaMemcpy(p.tab + (size_t) c * strata::kernels::kKvChunkArrays, e, sizeof e, cudaMemcpyHostToDevice) ==
+           cudaSuccess;
+}
+bool cpool_place(ChunkedPool& p, int64_t c, uint8_t* at) {
+    uint8_t* b = at;
+    if (b == nullptr && cudaMalloc((void**) &b, (size_t) p.block_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    // what the bytes held before (an expert, another conversation's cells) is not K/V: zeroed, as a new session is
+    if (cudaMemset(b, 0, (size_t) p.block_bytes) != cudaSuccess) {
+        if (at == nullptr) cudaFree(b);
+        return false;
+    }
+    p.block[(size_t) c] = b;
+    p.lent[(size_t) c] = at != nullptr ? 1 : 0;
+    return cpool_publish(p, c);
+}
+const ChunkedPool* cpool_of(const QsaState& st) {
+    return st.kv_chunked >= 0 && (size_t) st.kv_chunked < g_cpools.size() ? g_cpools[(size_t) st.kv_chunked].get() : nullptr;
+}
+}  // namespace
+
+void qsa_set_kv_chunked(bool enabled, int64_t init_cells) {
+    g_kv_chunked = enabled;
+    if (init_cells > 0) g_kv_chunked_init = init_cells;
+    if (const char* v = std::getenv("STRATA_QL_KV_CHUNK_CELLS"); v != nullptr && std::atoll(v) >= 256 &&
+        (std::atoll(v) & (std::atoll(v) - 1)) == 0)
+        g_kv_chunk_cells = std::atoll(v);
+}
+bool qsa_kv_chunked() { return g_kv_chunked; }
+int64_t qsa_kv_chunked_cells() {
+    int64_t cells = std::numeric_limits<int64_t>::max();
+    for (const auto& p : g_cpools) cells = std::min<int64_t>(cells, cpool_placed(*p) * p->cells_per_chunk);
+    return cells;
+}
+std::vector<uint64_t> qsa_kv_chunked_need(int64_t cells) {
+    std::vector<uint64_t> need;
+    for (const auto& p : g_cpools)
+        for (int64_t c = cpool_placed(*p), e = cpool_chunks_for(*p, cells); c < e; ++c) need.push_back(p->block_bytes);
+    return need;
+}
+bool qsa_kv_chunked_grow(int64_t cells, const std::function<uint8_t*(uint64_t)>& take) {
+    for (auto& p : g_cpools)
+        for (int64_t c = cpool_placed(*p), e = cpool_chunks_for(*p, cells); c < e; ++c)
+            if (!cpool_place(*p, c, take(p->block_bytes))) {
+                std::fprintf(stderr, "strata: the chunked K/V could not place a %.1f MiB block (the driver has no VRAM "
+                                     "left)\n", (double) p->block_bytes / 1048576.0);
+                return false;
+            }
+    return cudaDeviceSynchronize() == cudaSuccess;
+}
+int64_t qsa_kv_chunked_shrink(int64_t cells, const std::function<void(uint8_t*, uint64_t)>& give) {
+    int64_t n = 0;
+    for (auto& p : g_cpools)   // (never below the first cells: their blocks are VRAM of their own, which the cache can't use)
+        for (int64_t c = p->n_chunks - 1, e = std::max(cpool_chunks_for(*p, cells), cpool_chunks_for(*p, g_kv_chunked_init));
+             c >= e; --c) {
+            uint8_t* b = p->block[(size_t) c];
+            if (b == nullptr) continue;
+            p->block[(size_t) c] = nullptr;
+            (void) cpool_publish(*p, c);   // the entries back to 0 first: nothing reads past the cells (synchronous)
+            if (p->lent[(size_t) c]) give(b, p->block_bytes);
+            else cudaFree(b);
+            ++n;
+        }
+    return n;
+}
+uint64_t qsa_kv_chunked_placed_bytes() {
+    uint64_t n = 0;
+    for (const auto& p : g_cpools) n += (uint64_t) cpool_placed(*p) * p->block_bytes;
+    return n;
+}
+uint64_t qsa_kv_chunked_full_bytes() {
+    uint64_t n = 0;
+    for (const auto& p : g_cpools) n += (uint64_t) p->n_chunks * p->block_bytes;
+    return n;
+}
+bool qsa_kv_chunk_visit(const QsaState& st, int part, uint64_t at, uint64_t n,
+                        const std::function<bool(uint8_t*, size_t, size_t)>& f) {
+    const ChunkedPool* p = cpool_of(st);
+    if (p == nullptr || part < 0 || part >= strata::kernels::kKvChunkArrays || p->row_bytes[part] == 0) return false;
+    const uint64_t piece = ((uint64_t) 1 << p->shift) * p->row_bytes[part];   // one chunk's bytes of the array
+    for (uint64_t done = 0; done < n;) {
+        const uint64_t off = at + done, c = off / piece, within = off % piece;
+        if ((int64_t) c >= p->n_chunks || p->block[(size_t) c] == nullptr) return false;
+        const uint64_t len = std::min<uint64_t>(n - done, piece - within);
+        if (!f(p->block[(size_t) c] + p->sub[part] + within, (size_t) len, (size_t) done)) return false;
+        done += len;
+    }
+    return true;
+}
+strata::kernels::KvChunkTab qsa_kv_chunk_tab(const QsaState& st, int k_arr, int v_arr) {
+    strata::kernels::KvChunkTab t;
+    const ChunkedPool* p = cpool_of(st);
+    if (p == nullptr) return t;
+    t.tab = p->tab;
+    t.shift = p->shift;
+    t.a_k = k_arr;
+    t.a_v = v_arr;
+    t.a_ks = k_arr == strata::kernels::kKvcV ? strata::kernels::kKvcVs : strata::kernels::kKvcKs;
+    t.a_vs = v_arr == strata::kernels::kKvcK ? strata::kernels::kKvcKs : strata::kernels::kKvcVs;
+    return t;
+}
 namespace {
 
 /// How one state holds its K/V: `mode` as in QsaState::kv_mode, `slots` VRAM pages of `pages` logical ones.
@@ -785,11 +922,23 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+namespace {
+// QuantLab (11/26, C5): a state the chunked K/V takes - mode 0 (fully resident), not elastic, whole pages a chunk and a
+// power of two rows a chunk (the kernels find the chunk as `row >> shift`)
+bool kv_chunkable(const QsaShapes& s, const KvPlan& p) {
+    const int64_t rows = g_kv_chunk_cells * s.n_head_kv;
+    return g_kv_chunked && !g_kv_elastic && p.mode == 0 && s.page_size > 0 && g_kv_chunk_cells % s.page_size == 0 &&
+           rows > 0 && (rows & (rows - 1)) == 0;
+}
+}  // namespace
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
-    if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
+    if (kv_chunkable(s, p))   // QuantLab (11/26, C5): the blocks are their own allocations; the chunk table is here
+        n += (uint64_t) ((max_cells + g_kv_chunk_cells - 1) / g_kv_chunk_cells) * strata::kernels::kKvChunkArrays * 8 + 16;
+    else if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     n += (uint64_t) p.pages * 4;                                               // page_table
@@ -825,6 +974,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
+    st.kv_chunked = -1;
     if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
@@ -860,6 +1010,48 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         } else { st.k_pool = (uint16_t*) (b + o[0]); st.v_pool = (uint16_t*) (b + o[1]); }
         st.kv_elastic = (int32_t) g_pools.size();
         g_pools.push_back(std::move(pool));
+    } else if (kv_chunkable(s, p)) {
+        // QuantLab (11/26, C5) the chunked K/V: a block per chunk of pages (each array's rows of the chunk, 256-aligned),
+        // the first cells placed in new VRAM now, the chunk table in the session buffer
+        namespace K = strata::kernels;
+        auto pool = std::make_unique<ChunkedPool>();
+        const uint64_t scale_row = (uint64_t) (s.head_dim / K::KV_Q8_GROUP) * 2;
+        uint64_t* rb = pool->row_bytes;
+        if (st.kv_hybrid) { rb[K::kKvcK] = s.head_dim; rb[K::kKvcV] = q4_row; rb[K::kKvcKs] = scale_row; }
+        else if (st.kv_q4) { rb[K::kKvcK] = q4_row; rb[K::kKvcV] = q4_row; }
+        else if (st.kv_int8) {
+            rb[K::kKvcK] = s.head_dim; rb[K::kKvcV] = s.head_dim; rb[K::kKvcKs] = scale_row; rb[K::kKvcVs] = scale_row;
+        } else { rb[K::kKvcK] = (uint64_t) s.head_dim * 2; rb[K::kKvcV] = (uint64_t) s.head_dim * 2; }
+        const uint64_t rows = (uint64_t) g_kv_chunk_cells * (uint64_t) s.n_head_kv;   // a power of two (kv_chunkable)
+        while (((uint64_t) 1 << pool->shift) < rows) ++pool->shift;
+        pool->cells_per_chunk = g_kv_chunk_cells;
+        pool->n_chunks = (max_cells + g_kv_chunk_cells - 1) / g_kv_chunk_cells;
+        uint64_t at = 0;
+        for (int a = 0; a < K::kKvChunkArrays; ++a)
+            if (rb[a] != 0) { pool->sub[a] = at; at += (rows * rb[a] + 255) / 256 * 256; }
+        pool->block_bytes = at;
+        pool->block.assign((size_t) pool->n_chunks, nullptr);
+        pool->lent.assign((size_t) pool->n_chunks, 0);
+        pool->tab = c.take<unsigned long long>((uint64_t) pool->n_chunks * K::kKvChunkArrays);
+        if (cudaMemset(pool->tab, 0, (size_t) pool->n_chunks * K::kKvChunkArrays * 8) != cudaSuccess) return 0;
+        for (int64_t ch = 0, e = cpool_chunks_for(*pool, g_kv_chunked_init); ch < e; ++ch)
+            if (!cpool_place(*pool, ch, nullptr)) {
+                std::fprintf(stderr, "strata: the chunked K/V could not place its first %lld cells\n",
+                             (long long) g_kv_chunked_init);
+                return 0;
+            }
+        uint8_t* b = pool->block[0];   // chunk 0's arrays: the pointers the presence checks see
+        const uint64_t* o = pool->sub;
+        if (st.kv_hybrid) { st.k_q = (int8_t*) (b + o[K::kKvcK]); st.k_scale = (uint16_t*) (b + o[K::kKvcKs]); st.v_q4 = b + o[K::kKvcV]; }
+        else if (st.kv_q4) { st.k_q4 = b + o[K::kKvcK]; st.v_q4 = b + o[K::kKvcV]; }
+        else if (st.kv_int8) {
+            st.k_q = (int8_t*) (b + o[K::kKvcK]);
+            st.v_q = (int8_t*) (b + o[K::kKvcV]);
+            st.k_scale = (uint16_t*) (b + o[K::kKvcKs]);
+            st.v_scale = (uint16_t*) (b + o[K::kKvcVs]);
+        } else { st.k_pool = (uint16_t*) (b + o[K::kKvcK]); st.v_pool = (uint16_t*) (b + o[K::kKvcV]); }
+        st.kv_chunked = (int32_t) g_cpools.size();
+        g_cpools.push_back(std::move(pool));
     } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
@@ -993,7 +1185,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
-    if (st.kv_hybrid) {
+    if (const ChunkedPool* cp = cpool_of(st)) {   // QuantLab (11/26, C5): the placed blocks (the rest is zeroed when placed)
+        for (int64_t ch = 0; ch < cp->n_chunks; ++ch)
+            if (cp->block[(size_t) ch] != nullptr) cudaMemsetAsync(cp->block[(size_t) ch], 0, (size_t) cp->block_bytes, cs);
+    } else if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
         cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
         cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
@@ -1025,6 +1220,7 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
     else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
+    if (const ChunkedPool* cp = cpool_of(st)) { pools.ctab = cp->tab; pools.cshift = cp->shift; }   // (QuantLab C5)
     return pools;
 }
 
@@ -1227,6 +1423,10 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
 // host-scalar wrappers would be correct here today and silently wrong in a graph.
+// QuantLab (11/26, C5): a chunked state's table for the appends (K8V4's folded halves: one array twice)
+const strata::kernels::KvChunkTab ch_kv = qsa_kv_chunk_tab(st),
+                                  ch_kk = qsa_kv_chunk_tab(st, strata::kernels::kKvcK, strata::kernels::kKvcK),
+                                  ch_vv = qsa_kv_chunk_tab(st, strata::kernels::kKvcV, strata::kernels::kKvcV);
 if (st.kv_hybrid) {
     // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the
     // output - a mix of rotated values - is rotated back after attention. Each append/gather call folds the
@@ -1237,17 +1437,17 @@ if (st.kv_hybrid) {
                                        hv = strata::kernels::kv_hybrid_v_half(st.host);
     const bool mirror = st.host.present();
     kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, st.step, b.kcur, b.kcur, s, stream,
-                      mirror ? &hk : nullptr);
+                      mirror ? &hk : nullptr, &ch_kk);
     strata::kernels::kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, st.step, b.vcur, b.vcur, s, stream,
-                                       mirror ? &hv : nullptr);
+                                       mirror ? &hv : nullptr, &ch_vv);
 } else {
 if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1
     strata::kernels::fwht256_inplace_cuda(b.kcur, g.n_head_kv, stream);
     strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
 }
 if (st.kv_q4) {
-    strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
-} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
+    strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, &ch_kv);
+} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, &ch_kv);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, &ch_kv); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
     try {
         native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
             (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, rope_scaling(), stream);
@@ -1288,15 +1488,18 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
         const strata::kernels::QsaAttnPools pools = qsa_attn_pools(st);
         strata::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);
     } else {
+    const strata::kernels::KvChunkTab ch_g = qsa_kv_chunk_tab(st),
+        ch_gkk = qsa_kv_chunk_tab(st, strata::kernels::kKvcK, strata::kernels::kKvcK),
+        ch_gvv = qsa_kv_chunk_tab(st, strata::kernels::kKvcV, strata::kernels::kKvcV);   // (C5)
     if (st.kv_hybrid) {
         kv_gather_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, b.ids, st.step, cap, s,
-                          b.k_scratch, b.k_scratch, stream);
+                          b.k_scratch, b.k_scratch, stream, &ch_gkk);
         strata::kernels::kv_gather_q4_step(st.v_q4, st.v_q4, st.page_table, b.ids, st.step, cap, s,
-                                           b.v_scratch, b.v_scratch, stream);
+                                           b.v_scratch, b.v_scratch, stream, &ch_gvv);
     }
-    else if (st.kv_q4) strata::kernels::kv_gather_q4_step(st.k_q4, st.v_q4, st.page_table, b.ids, st.step, cap, s, b.k_scratch, b.v_scratch, stream);
-    else if (st.kv_int8) kv_gather_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, b.ids, st.step, cap, s,                                 b.k_scratch, b.v_scratch, stream);
-    else kv_gather_step(st.k_pool, st.v_pool, st.page_table, b.ids, st.step, cap, s, b.k_scratch, b.v_scratch,                   stream);
+    else if (st.kv_q4) strata::kernels::kv_gather_q4_step(st.k_q4, st.v_q4, st.page_table, b.ids, st.step, cap, s, b.k_scratch, b.v_scratch, stream, &ch_g);
+    else if (st.kv_int8) kv_gather_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, b.ids, st.step, cap, s,                                 b.k_scratch, b.v_scratch, stream, &ch_g);
+    else kv_gather_step(st.k_pool, st.v_pool, st.page_table, b.ids, st.step, cap, s, b.k_scratch, b.v_scratch,                   stream, &ch_g);
     if (native_flash_attn_short) {
     if (st.max_cells < 1 || st.max_cells > 256 || !st.attention_status || !st.host_step) {
         err = v.name("native_flash_attn") + ": short adapter requires context <=256 and persistent status storage";

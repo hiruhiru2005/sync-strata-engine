@@ -240,6 +240,11 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+    /// QuantLab (11/26, C5) the chunked K/V (qsa_set_kv_chunked): this state's pools are one block per chunk of pages,
+    /// placed as the context needs - its index in layer.cpp's registry; -1: flat pools.  The pool pointers above are
+    /// chunk 0's arrays (always placed); readers take each row's base from the chunk table (qsa_attn_pools,
+    /// qsa_kv_chunk_tab).
+    int32_t kv_chunked = -1;
     strata::kernels::KvHostPools host;
     // The device aliases in `host` are not necessarily CPU addresses.  These
     // bounds identify the allocation from which those aliases were carved.
@@ -308,6 +313,35 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
+/// QuantLab (11/26, Radeon C5) THE CHUNKED K/V (STRATA_QL_KV_CHUNKS=1; kv_chunks.hpp): the elastic K/V for a driver
+/// with no virtual memory.  A mode-0 state's pools are one block per chunk of pages (its rows, every array of it);
+/// only the first `init_cells` are placed (new VRAM), and `qsa_kv_chunked_grow` places more as the context grows - in
+/// bytes the expert cache gives up (`take`), or new VRAM - while the chunk table, at a fixed address, tells the kernels
+/// where each chunk is: the captured graphs stay valid.  Not with the elastic K/V (VMM) on.  Set before sizing and
+/// initializing the session and the drafter.
+void qsa_set_kv_chunked(bool enabled, int64_t init_cells);
+bool qsa_kv_chunked();
+/// Cells every chunked state can hold now (INT64_MAX when none is chunked).
+int64_t qsa_kv_chunked_cells();
+/// The bytes of each block still to place for every chunked state to hold `cells` cells, in placing order.
+std::vector<uint64_t> qsa_kv_chunked_need(int64_t cells);
+/// Places them, each at `take(bytes)` (null: new VRAM), zeroed.  Synchronous; nothing may be running on the device.
+/// false: out of memory (what was placed stays placed).
+bool qsa_kv_chunked_grow(int64_t cells, const std::function<uint8_t*(uint64_t)>& take);
+/// Drops the blocks past `cells` cells: one `take` gave is handed to `give` (its bytes are the caller's again), one
+/// of new VRAM is freed.  Returns how many blocks went.  Synchronous, as grow.
+int64_t qsa_kv_chunked_shrink(int64_t cells, const std::function<void(uint8_t*, uint64_t)>& give);
+/// Bytes the chunked pools hold now, and what they would at the full context.
+uint64_t qsa_kv_chunked_placed_bytes();
+uint64_t qsa_kv_chunked_full_bytes();
+/// A chunked state's part `part` (0 K, 1 V, 2 K scales, 3 V scales - the conversation snapshot's order) bytes
+/// [at, at + n) as runs on the device: f(pointer, bytes, offset from `at`), in order.  false: out of range or f said so.
+bool qsa_kv_chunk_visit(const QsaState& st, int part, uint64_t at, uint64_t n,
+                        const std::function<bool(uint8_t*, size_t, size_t)>& f);
+/// The table the append / gather calls of a chunked state pass (null tab: flat).  `k_arr` / `v_arr`: the table's
+/// arrays of the K-side and V-side pointers the call passes (K8V4's folded halves pass one array twice).
+strata::kernels::KvChunkTab qsa_kv_chunk_tab(const QsaState& st, int k_arr = strata::kernels::kKvcK,
+                                             int v_arr = strata::kernels::kKvcV);
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.

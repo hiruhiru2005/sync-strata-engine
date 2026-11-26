@@ -55,7 +55,88 @@ struct Slot {
     int32_t* page_table = nullptr;
     void* bufs[6] = {};
     k::QsaAttnPools pools;
+    // QuantLab (11/26, C5) `qsa_slots_parity chunks`: the same pools as one block per chunk (kv_chunks.hpp), scattered
+    k::QsaAttnPools cpools;
+    std::vector<void*> blocks;
+    unsigned long long* tab = nullptr;
+    uint64_t rb[k::kKvChunkArrays] = {}, sub[k::kKvChunkArrays] = {}, block_bytes = 0;
+    int shift = 0;
+    int64_t n_chunks = 0;
 };
+bool g_chunks = false;          // `chunks`: every case also runs on the chunked copies, which must match bit for bit
+int64_t g_chunk_cells = 256;    // STRATA_QL_KV_CHUNK_CELLS (small: many chunks inside one selection)
+
+// the flat array of `a` (K, V, K scales, V scales as kv_chunks.hpp orders them)
+const uint8_t* flat_of(const k::QsaAttnPools& p, int a) {
+    if (a == k::kKvcK) return p.k_pool ? (const uint8_t*) p.k_pool : p.k_q ? (const uint8_t*) p.k_q : p.k_q4;
+    if (a == k::kKvcV) return p.v_pool ? (const uint8_t*) p.v_pool : p.v_q ? (const uint8_t*) p.v_q : p.v_q4;
+    return (const uint8_t*) (a == k::kKvcKs ? p.k_scale : p.v_scale);
+}
+// copies the slot's pools into blocks (allocated in a shuffled order with spacers, so no chunk follows the one before)
+void chunkify(Slot& sl, int fmt, const k::QsaShapes& s, std::mt19937& r) {
+    const uint64_t hd = (uint64_t) s.head_dim, q4b = (uint64_t) k::kv_q4_bytes_per_head((int) hd), scb = hd / k::KV_Q8_GROUP * 2;
+    if (fmt == 0) { sl.rb[k::kKvcK] = sl.rb[k::kKvcV] = hd * 2; }
+    else if (fmt == 1) { sl.rb[k::kKvcK] = sl.rb[k::kKvcV] = hd; sl.rb[k::kKvcKs] = sl.rb[k::kKvcVs] = scb; }
+    else if (fmt == 3) { sl.rb[k::kKvcK] = hd; sl.rb[k::kKvcKs] = scb; sl.rb[k::kKvcV] = q4b; }
+    else { sl.rb[k::kKvcK] = sl.rb[k::kKvcV] = q4b; }
+    const uint64_t rpc = (uint64_t) g_chunk_cells * (uint64_t) s.n_head_kv;
+    while (((uint64_t) 1 << sl.shift) < rpc) ++sl.shift;
+    const uint64_t rows = (uint64_t) kMaxCells * (uint64_t) s.n_head_kv;
+    sl.n_chunks = (int64_t) (rows >> sl.shift);
+    for (int a = 0; a < k::kKvChunkArrays; ++a)
+        if (sl.rb[a]) { sl.sub[a] = sl.block_bytes; sl.block_bytes += (rpc * sl.rb[a] + 255) / 256 * 256; }
+    std::vector<int64_t> order((size_t) sl.n_chunks);
+    std::iota(order.begin(), order.end(), 0);
+    std::shuffle(order.begin(), order.end(), r);
+    sl.blocks.assign((size_t) sl.n_chunks, nullptr);
+    std::vector<void*> spacers;
+    std::vector<unsigned long long> tab((size_t) sl.n_chunks * k::kKvChunkArrays, 0);
+    for (const int64_t c : order) {
+        void* sp = nullptr;
+        ck(cudaMalloc(&sp, 256 * (1 + r() % 7)));
+        spacers.push_back(sp);
+        uint8_t* b = nullptr;
+        ck(cudaMalloc((void**) &b, (size_t) sl.block_bytes));
+        sl.blocks[(size_t) c] = b;
+        for (int a = 0; a < k::kKvChunkArrays; ++a) {
+            if (!sl.rb[a]) continue;
+            const uint64_t piece = rpc * sl.rb[a];
+            ck(cudaMemcpy(b + sl.sub[a], flat_of(sl.pools, a) + (uint64_t) c * piece, (size_t) piece, cudaMemcpyDeviceToDevice));
+            tab[(size_t) c * k::kKvChunkArrays + a] =
+                (unsigned long long) (uintptr_t) (b + sl.sub[a]) - ((unsigned long long) c << sl.shift) * sl.rb[a];
+        }
+    }
+    for (void* sp : spacers) ck(cudaFree(sp));
+    sl.tab = up(tab);
+    sl.cpools = k::QsaAttnPools{};
+    sl.cpools.page_table = sl.page_table;
+    sl.cpools.ctab = sl.tab;
+    sl.cpools.cshift = sl.shift;
+    // the flat fields point at chunk 0's arrays (the format is read from which are set; nothing reads through them)
+    uint8_t* b0 = (uint8_t*) sl.blocks[0];
+    if (fmt == 0) { sl.cpools.k_pool = (const uint16_t*) (b0 + sl.sub[0]); sl.cpools.v_pool = (const uint16_t*) (b0 + sl.sub[1]); }
+    else if (fmt == 1 || fmt == 3) {
+        sl.cpools.k_q = (const int8_t*) (b0 + sl.sub[k::kKvcK]);
+        sl.cpools.k_scale = (const uint16_t*) (b0 + sl.sub[k::kKvcKs]);
+        if (fmt == 1) {
+            sl.cpools.v_q = (const int8_t*) (b0 + sl.sub[k::kKvcV]);
+            sl.cpools.v_scale = (const uint16_t*) (b0 + sl.sub[k::kKvcVs]);
+        } else {
+            sl.cpools.v_q4 = b0 + sl.sub[k::kKvcV];
+        }
+    } else { sl.cpools.k_q4 = b0 + sl.sub[k::kKvcK]; sl.cpools.v_q4 = b0 + sl.sub[k::kKvcV]; }
+}
+// the chunked copy of array `a` back in the flat layout, against the flat array: equal bytes
+bool chunks_equal(const Slot& sl, int a) {
+    if (!sl.rb[a]) return true;
+    const uint64_t piece = ((uint64_t) 1 << sl.shift) * sl.rb[a];
+    std::vector<uint8_t> f = down(flat_of(sl.pools, a), (size_t) (piece * (uint64_t) sl.n_chunks)), c(piece);
+    for (int64_t ch = 0; ch < sl.n_chunks; ++ch) {
+        ck(cudaMemcpy(c.data(), (uint8_t*) sl.blocks[(size_t) ch] + sl.sub[a], (size_t) piece, cudaMemcpyDeviceToHost));
+        if (std::memcmp(c.data(), f.data() + (size_t) ((uint64_t) ch * piece), (size_t) piece) != 0) return false;
+    }
+    return true;
+}
 
 Slot make_slot(int fmt, const k::QsaShapes& s, int64_t max_blocks, std::mt19937& r) {
     Slot sl;
@@ -106,6 +187,8 @@ Slot make_slot(int fmt, const k::QsaShapes& s, int64_t max_blocks, std::mt19937&
 void free_slot(Slot& sl) {
     ck(cudaFree(sl.pooled)); ck(cudaFree(sl.dead)); ck(cudaFree(sl.page_table));
     for (void* b : sl.bufs) if (b) ck(cudaFree(b));
+    for (void* b : sl.blocks) if (b) ck(cudaFree(b));
+    if (sl.tab) ck(cudaFree(sl.tab));
 }
 
 enum Result { kPass, kFail, kSkip };
@@ -189,6 +272,117 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
     double mag = 0;   // the attention output is not trivially zero
     for (float v : a0) mag += std::fabs(v);
     if (ok && !(mag > 0)) { std::fprintf(stderr, "FAIL fmt=%d rows=%d: attention output is zero\n", fmt, m); ok = false; }
+    if (g_chunks && (ok || res == kSkip)) {
+        bool cok = true;
+        // QuantLab (11/26, C5): the chunked copies through every reader and writer, against the flat pools, bit for bit
+        for (auto& sl : slots) chunkify(sl, fmt, s, r);
+        const size_t na = (size_t) (m * NH * HD);
+        float *ac = nullptr, *scr = nullptr;
+        ck(cudaMalloc(&ac, na * 4));
+        ck(cudaMalloc(&scr, (size_t) (m * sf) * 4));
+        auto fail = [&](const char* what, int t) {
+            std::fprintf(stderr, "FAIL chunks fmt=%d rows=%d row=%d ctx=%lld: %s\n", fmt, m, t, (long long) ctx[t], what);
+            cok = false;
+        };
+        ck(cudaMemset(ac, 0, na * 4));
+        for (int t = 0; t < m; ++t)   // the per-row decode attention
+            k::qsa_decode_attn_batch(d_qcur + t * NH * HD, slots[t].cpools, sel[0] + t * cap, d_steps + t * k::kStepCount,
+                                     cap, s, scr + t * sf, ac + t * NH * HD, 1, nullptr);
+        ck(cudaDeviceSynchronize());
+        if (std::memcmp(down(ac, na).data(), a0.data(), na * 4)) fail("decode attention (per row) differs", 0);
+        k::QsaAttnSlotPools pc;   // the slots launch
+        for (int t = 0; t < m; ++t) pc.p[t] = slots[t].cpools;
+        ck(cudaMemset(ac, 0, na * 4));
+        if (cok && res == kPass && k::qsa_decode_attn_slots(d_qcur, pc, sel[1], d_steps, cap, s, scr, ac, m, nullptr)) {
+            ck(cudaDeviceSynchronize());
+            if (std::memcmp(down(ac, na).data(), a1.data(), na * 4)) fail("decode attention (slots launch) differs", 0);
+        }
+        const size_t sh = (size_t) (cap * s.n_head_kv * HD);   // fp16 gather scratch, per side
+        uint16_t *g[4] = {};
+        for (auto& x : g) ck(cudaMalloc(&x, sh * 2));
+        for (int t = 0; t < m && cok; ++t) {
+            const int32_t* ids = sel[0] + t * cap;
+            const int32_t* st = d_steps + t * k::kStepCount;
+            // the prompt path's attention, one query (false on both where no kernel of it runs here)
+            float *p0 = nullptr, *p1 = nullptr;
+            ck(cudaMalloc(&p0, (size_t) (NH * HD) * 4));
+            ck(cudaMalloc(&p1, (size_t) (NH * HD) * 4));
+            ck(cudaMemset(p0, 0, (size_t) (NH * HD) * 4));
+            ck(cudaMemset(p1, 0, (size_t) (NH * HD) * 4));
+            const bool f0 = k::qsa_prompt_attn_batch(d_qcur + t * NH * HD, slots[t].pools, ids, st, cap, s, p0, 1, nullptr);
+            const bool f1 = k::qsa_prompt_attn_batch(d_qcur + t * NH * HD, slots[t].cpools, ids, st, cap, s, p1, 1, nullptr);
+            ck(cudaDeviceSynchronize());
+            if (f0 != f1) fail("prompt attention ran on one copy only", t);
+            else if (f0 && std::memcmp(down(p0, (size_t) (NH * HD)).data(), down(p1, (size_t) (NH * HD)).data(),
+                                       (size_t) (NH * HD) * 4))
+                fail("prompt attention differs", t);
+            ck(cudaFree(p0));
+            ck(cudaFree(p1));
+            // the gathers (fp16 scratch)
+            const Slot& sl = slots[t];
+            k::KvChunkTab ch{sl.tab, sl.shift}, chk{sl.tab, sl.shift}, chv{sl.tab, sl.shift};
+            chk.a_k = chk.a_v = k::kKvcK; chk.a_ks = chk.a_vs = k::kKvcKs;
+            chv.a_k = chv.a_v = k::kKvcV;
+            const k::QsaAttnPools& f = sl.pools;
+            const k::QsaAttnPools& c = sl.cpools;
+            for (auto& x : g) ck(cudaMemset(x, 0, sh * 2));
+            if (fmt == 0) {
+                k::kv_gather_step(f.k_pool, f.v_pool, f.page_table, ids, st, cap, s, g[0], g[1], nullptr);
+                k::kv_gather_step(c.k_pool, c.v_pool, c.page_table, ids, st, cap, s, g[2], g[3], nullptr, &ch);
+            } else if (fmt == 1) {
+                k::kv_gather_q8_step(f.k_q, f.v_q, f.k_scale, f.v_scale, f.page_table, ids, st, cap, s, g[0], g[1], nullptr);
+                k::kv_gather_q8_step(c.k_q, c.v_q, c.k_scale, c.v_scale, c.page_table, ids, st, cap, s, g[2], g[3], nullptr, &ch);
+            } else if (fmt == 2) {
+                k::kv_gather_q4_step(f.k_q4, f.v_q4, f.page_table, ids, st, cap, s, g[0], g[1], nullptr);
+                k::kv_gather_q4_step(c.k_q4, c.v_q4, c.page_table, ids, st, cap, s, g[2], g[3], nullptr, &ch);
+            } else {   // K8V4's folded halves, as layer.cpp gathers them
+                k::kv_gather_q8_step(f.k_q, f.k_q, f.k_scale, f.k_scale, f.page_table, ids, st, cap, s, g[0], g[0], nullptr);
+                k::kv_gather_q4_step(f.v_q4, f.v_q4, f.page_table, ids, st, cap, s, g[1], g[1], nullptr);
+                k::kv_gather_q8_step(c.k_q, c.k_q, c.k_scale, c.k_scale, c.page_table, ids, st, cap, s, g[2], g[2], nullptr, &chk);
+                k::kv_gather_q4_step(c.v_q4, c.v_q4, c.page_table, ids, st, cap, s, g[3], g[3], nullptr, &chv);
+            }
+            ck(cudaDeviceSynchronize());
+            if (std::memcmp(down(g[0], sh).data(), down(g[2], sh).data(), sh * 2) ||
+                std::memcmp(down(g[1], sh).data(), down(g[3], sh).data(), sh * 2))
+                fail("gather differs", t);
+            // the appends: one new cell at the row's last position into both, then every array equal
+            std::vector<float> kv((size_t) (s.n_head_kv * HD) * 2);
+            for (auto& v : kv) v = nd(r);
+            float* d_kv = up(kv);
+            const float *kc = d_kv, *vc = d_kv + s.n_head_kv * HD;
+            auto mut = [](const void* p) { return const_cast<void*>(p); };
+            if (fmt == 0) {
+                k::kv_append_step((uint16_t*) mut(f.k_pool), (uint16_t*) mut(f.v_pool), f.page_table, st, kc, vc, s, nullptr);
+                k::kv_append_step((uint16_t*) mut(c.k_pool), (uint16_t*) mut(c.v_pool), c.page_table, st, kc, vc, s, nullptr,
+                                  nullptr, &ch);
+            } else if (fmt == 1) {
+                k::kv_append_q8_step((int8_t*) mut(f.k_q), (int8_t*) mut(f.v_q), (uint16_t*) mut(f.k_scale),
+                                     (uint16_t*) mut(f.v_scale), f.page_table, st, kc, vc, s, nullptr);
+                k::kv_append_q8_step((int8_t*) mut(c.k_q), (int8_t*) mut(c.v_q), (uint16_t*) mut(c.k_scale),
+                                     (uint16_t*) mut(c.v_scale), c.page_table, st, kc, vc, s, nullptr, nullptr, &ch);
+            } else if (fmt == 2) {
+                k::kv_append_q4_step((uint8_t*) mut(f.k_q4), (uint8_t*) mut(f.v_q4), f.page_table, st, kc, vc, s, nullptr);
+                k::kv_append_q4_step((uint8_t*) mut(c.k_q4), (uint8_t*) mut(c.v_q4), c.page_table, st, kc, vc, s, nullptr,
+                                     nullptr, &ch);
+            } else {
+                k::kv_append_q8_step((int8_t*) mut(f.k_q), (int8_t*) mut(f.k_q), (uint16_t*) mut(f.k_scale),
+                                     (uint16_t*) mut(f.k_scale), f.page_table, st, kc, kc, s, nullptr);
+                k::kv_append_q4_step((uint8_t*) mut(f.v_q4), (uint8_t*) mut(f.v_q4), f.page_table, st, vc, vc, s, nullptr);
+                k::kv_append_q8_step((int8_t*) mut(c.k_q), (int8_t*) mut(c.k_q), (uint16_t*) mut(c.k_scale),
+                                     (uint16_t*) mut(c.k_scale), c.page_table, st, kc, kc, s, nullptr, nullptr, &chk);
+                k::kv_append_q4_step((uint8_t*) mut(c.v_q4), (uint8_t*) mut(c.v_q4), c.page_table, st, vc, vc, s, nullptr,
+                                     nullptr, &chv);
+            }
+            ck(cudaDeviceSynchronize());
+            ck(cudaFree(d_kv));
+            for (int a = 0; a < k::kKvChunkArrays && cok; ++a)
+                if (!chunks_equal(sl, a)) fail("an array differs after the append", t);
+        }
+        for (auto& x : g) ck(cudaFree(x));
+        ck(cudaFree(ac));
+        ck(cudaFree(scr));
+        if (!cok) { ok = false; res = kFail; }
+    }
     if (res == kPass && !ok) res = kFail;
     for (int v = 0; v < 2; ++v) { ck(cudaFree(sc[v])); ck(cudaFree(sel[v])); ck(cudaFree(scratch[v])); ck(cudaFree(attn[v])); }
     ck(cudaFree(d_qidx)); ck(cudaFree(d_qcur)); ck(cudaFree(d_steps));
@@ -198,7 +392,9 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    g_chunks = argc > 1 && std::strcmp(argv[1], "chunks") == 0;   // QuantLab (11/26, C5)
+    if (const char* v = std::getenv("STRATA_QL_KV_CHUNK_CELLS"); v != nullptr && std::atoll(v) >= 64) g_chunk_cells = std::atoll(v);
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::puts("SKIP: no CUDA device");
@@ -219,7 +415,9 @@ int main() {
         }
     if (cases == 0) return 77;
     std::printf("PASS: %d cases (4 KV formats x 1/2/4/8 rows of different slots%s, %d declined): scores, ids and "
-                "attention bitwise identical to one call per row\n", cases,
-                std::getenv("STRATA_ATTN_LANECELL") ? ", lane-cell" : "", skipped);
+                "attention bitwise identical to one call per row%s\n", cases,
+                std::getenv("STRATA_ATTN_LANECELL") ? ", lane-cell" : "", skipped,
+                g_chunks ? "; the chunked copies (decode / slots / prompt attention, gathers, appends) bitwise the flat pools'"
+                         : "");
     return 0;
 }

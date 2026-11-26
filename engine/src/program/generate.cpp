@@ -8649,12 +8649,26 @@ int main(int argc, char** argv) {
             // gives up go into the RAM copy (kvg_ensure's ql_stage / ql_install), or are read from the drive.  Unset: refused,
             // as upstream.
             const bool ql_res = ql_kv_grow_resident() && o.resident_cpu_experts;
-            const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
+            const bool grow_ok = asked && !multi_gpu && o.kv_resident <= 0 &&
                             !o.expert_profile.empty() && (!o.resident_cpu_experts || ql_res) && o.expert_cache != 0 && !remote &&
-                            strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
-            if (asked && !on)
+            // QuantLab (11/26, Radeon C5) STRATA_QL_KV_CHUNKS=1: the chunked K/V in place of the VMM range - for a driver
+            // without virtual memory (most Windows Radeon ones; `strata --hip-vmm-probe` tells), and on any GPU to check
+            // it against the VMM one.  The cache is then one plain allocation and gives its slots' bytes to the K/V's blocks.
+            const char* cv = std::getenv("STRATA_QL_KV_CHUNKS");
+            const bool chunks = grow_ok && cv != nullptr && cv[0] == '1';
+            const bool on = grow_ok && !chunks && strata::core::vmm_available();
+            if (chunks)
+                std::fprintf(stderr, "strata generate: QuantLab: the chunked K/V (STRATA_QL_KV_CHUNKS=1): one block per %s "
+                                     "cells a layer, placed in the bytes the expert cache gives up as the context grows "
+                                     "(no virtual memory needed; virtual memory %s here)\n",
+                             std::getenv("STRATA_QL_KV_CHUNK_CELLS") ? std::getenv("STRATA_QL_KV_CHUNK_CELLS") : "2048",
+                             strata::core::vmm_available() ? "available" : "not available");
+            else if (cv != nullptr && cv[0] == '1')
+                std::fprintf(stderr, "strata generate: QuantLab: STRATA_QL_KV_CHUNKS=1 does nothing without --kv-grow's "
+                                     "conditions (one GPU, a profile, the whole K/V in VRAM, no --batch)\n");
+            if (asked && !on && !chunks)
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
             if (ql_kv_grow_resident()) {   // QuantLab (10/29): what decided, one line
@@ -8688,6 +8702,7 @@ int main(int argc, char** argv) {
             }
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
+            strata::core::qsa_set_kv_chunked(chunks, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
@@ -12595,6 +12610,10 @@ int main(int argc, char** argv) {
         int64_t step = 8192;              // the K/V grows in whole steps of cells
         int64_t cells = 0;                // what every K/V pool holds now
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
+        // QuantLab (11/26, Radeon C5) the chunked K/V (STRATA_QL_KV_CHUNKS=1, no VMM): the slots [lo, top)'s bytes hold
+        // the K/V's blocks; `cfree` - byte ranges of the arena [begin, end) given up and not (yet) under a block
+        bool chunked = false;
+        std::vector<std::pair<uint64_t, uint64_t>> cfree;
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
         // QuantLab (10/29), STRATA_QL_KV_GROW_RESIDENT=1 with the resident RAM mode: `ql` the QuantLab steps of kvg_ensure /
         // kvg_trim, `demote` the given-back experts go into the RAM copy, `moves` hotter experts move into colder slots
@@ -12619,25 +12638,92 @@ int main(int argc, char** argv) {
     // cache that cannot give slots (no VMM range, residency table or expert source, or a top at or under the floor)
     // only means the K/V grows from new VRAM (kv_grow_rules.hpp).  Before, such a start left the pools at their first
     // cells and a longer prompt wrote past them (an illegal memory access).
+    // QuantLab (11/26, C5): what the K/V holds and needs, from the VMM range or the chunked blocks (kvg.chunked)
+    auto kvg_cells_now = [&]() -> int64_t {
+        return kvg.chunked ? strata::core::qsa_kv_chunked_cells() : strata::core::qsa_kv_elastic_cells();
+    };
+    auto kvg_held_bytes = [&]() -> uint64_t {
+        return kvg.chunked ? strata::core::qsa_kv_chunked_placed_bytes() : strata::core::qsa_kv_elastic_mapped_bytes();
+    };
+    auto kvg_full_bytes = [&]() -> uint64_t {
+        return kvg.chunked ? strata::core::qsa_kv_chunked_full_bytes() : strata::core::qsa_kv_elastic_full_bytes();
+    };
+    // what `cells` still needs: VMM chunks, or (chunked) the blocks' bytes
+    auto kvg_need_units = [&](int64_t cells) -> int64_t {
+        if (!kvg.chunked) return strata::core::qsa_kv_elastic_need(cells);
+        uint64_t b = 0;
+        for (const uint64_t x : strata::core::qsa_kv_chunked_need(cells)) b += x;
+        return (int64_t) b;
+    };
+    // the chunked K/V's free byte ranges of the arena: added as slots are given up or blocks dropped (merged), taken
+    // first fit at 256-byte boundaries; `fits` tries a list of blocks on a copy
+    auto cfree_add = [&](uint64_t a, uint64_t b) {
+        if (b <= a) return;
+        auto& v = kvg.cfree;
+        v.emplace_back(a, b);
+        std::sort(v.begin(), v.end());
+        std::vector<std::pair<uint64_t, uint64_t>> m;
+        for (const auto& r : v) {
+            if (!m.empty() && r.first <= m.back().second) m.back().second = std::max(m.back().second, r.second);
+            else m.push_back(r);
+        }
+        v.swap(m);
+    };
+    auto cfree_take_in = [](std::vector<std::pair<uint64_t, uint64_t>>& v, uint64_t bytes) -> int64_t {
+        for (size_t i = 0; i < v.size(); ++i) {
+            const uint64_t a = (v[i].first + 255) / 256 * 256, e = v[i].second;
+            if (a + bytes > e) continue;
+            const uint64_t s0 = v[i].first;
+            v.erase(v.begin() + (ptrdiff_t) i);
+            if (a + bytes < e) v.insert(v.begin() + (ptrdiff_t) i, {a + bytes, e});
+            if (s0 < a) v.insert(v.begin() + (ptrdiff_t) i, {s0, a});
+            return (int64_t) a;
+        }
+        return -1;
+    };
+    auto cfree_fits = [&](const std::vector<uint64_t>& need) -> bool {
+        std::vector<std::pair<uint64_t, uint64_t>> v = kvg.cfree;
+        for (const uint64_t b : need)
+            if (cfree_take_in(v, b) < 0) return false;
+        return true;
+    };
+    auto cfree_remove = [&](uint64_t a, uint64_t b) -> bool {   // [a, b) must lie in one free range
+        auto& v = kvg.cfree;
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (v[i].first > a || v[i].second < b) continue;
+            const auto r = v[i];
+            v.erase(v.begin() + (ptrdiff_t) i);
+            if (b < r.second) v.insert(v.begin() + (ptrdiff_t) i, {b, r.second});
+            if (r.first < a) v.insert(v.begin() + (ptrdiff_t) i, {r.first, a});
+            return true;
+        }
+        return false;
+    };
     auto kvg_start = [&](int64_t top, int64_t top_cap = -1) {   // (QuantLab: top_cap, STRATA_QL_KV_LOAN)
+        // (QuantLab 11/26 C5; onto 0.2.23 11/30) the chunked K/V's pools are elastic too, and its cache - one plain
+        // allocation - gives its slots' bytes as a VMM range gives chunks; a cache that cannot (from_cache false) leaves the
+        // chunked K/V to new VRAM alone, as C5's fresh_only did
+        kvg.chunked = strata::core::qsa_kv_chunked();
         const strata::core::KvGrowStart s = strata::core::kv_grow_start(
-            strata::core::qsa_kv_elastic(), xcache.vmm_range() != nullptr, d_res != nullptr && !host_res.empty(),
-            srcp != nullptr, top, kvg.floor);
+            strata::core::qsa_kv_elastic() || kvg.chunked, xcache.vmm_range() != nullptr || kvg.chunked,
+            d_res != nullptr && !host_res.empty(), srcp != nullptr, top, kvg.floor);
         kvg.on = s.on;
         kvg.from_cache = s.from_cache;
         if (!kvg.on) return;
         kvg.top = kvg.lo = kvg.top0 = top;
         kvg.top_cap = std::max<int64_t>(top, top_cap);
-        kvg.cells = strata::core::qsa_kv_elastic_cells();
+        kvg.cells = kvg_cells_now();
         if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
         if (!kvg.from_cache) return;
         // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
         if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0) kvg.floor = std::atoll(v);
-        std::fprintf(stderr, "strata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
+        std::fprintf(stderr, kvg.chunked ? "strata generate: chunked K/V (QuantLab C5): %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
+                             "cache (%lld slots) gives the K/V room below slot %lld as the context grows\n"
+                           : "strata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
                              "cache (%lld slots) gives the K/V room below slot %lld as the context grows\n",
                      (long long) kvg.cells, (long long) o.max_context,
-                     (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                     (double) strata::core::qsa_kv_elastic_full_bytes() / 1073741824.0, (long long) xcache.slots(),
+                     (double) kvg_held_bytes() / 1073741824.0,
+                     (double) kvg_full_bytes() / 1073741824.0, (long long) xcache.slots(),
                      (long long) top);
         // QuantLab (10/29): beside the resident RAM mode, say what the K/V not mapped yet gave the cache, and how far the
         // K/V can grow from the cache's slots below the loan (past that it maps new VRAM, which may not be there)
@@ -12646,9 +12732,9 @@ int main(int argc, char** argv) {
             // (not with STRATA_EXCHANGE_ROTATE: its ownership table moves the places, ql_take_into_ram refuses every move)
             kvg.demote = ql_kv_grow_demote() && srcp == &src && src.complement_ready() && !src.exchange_rotation();
             kvg.moves = ql_kv_grow_moves();
-            const uint64_t G = strata::core::vmm_granularity();
-            const uint64_t mapped = strata::core::qsa_kv_elastic_mapped_bytes();
-            const uint64_t full = strata::core::qsa_kv_elastic_full_bytes();
+            const uint64_t G = kvg.chunked ? 1 : strata::core::vmm_granularity();   // (C5: bytes for the blocks)
+            const uint64_t mapped = kvg_held_bytes();
+            const uint64_t full = kvg_full_bytes();
             const uint64_t unmapped = full > mapped ? full - mapped : 0;
             int64_t extra = 0;   // the cache's last (coldest) slots that the K/V's unmapped bytes hold
             uint64_t extra_b = 0;
@@ -12668,7 +12754,7 @@ int main(int argc, char** argv) {
                 int64_t lo = 1, hi = (o.max_context + kvg.step - 1) / kvg.step;
                 while (lo <= hi) {
                     const int64_t mid = lo + (hi - lo) / 2;
-                    if (strata::core::qsa_kv_elastic_need(target_of(mid)) <= room) {
+                    if (kvg_need_units(target_of(mid)) <= room) {
                         reach = std::max<int64_t>(reach, target_of(mid));
                         lo = mid + 1;
                     } else {
@@ -12695,7 +12781,7 @@ int main(int argc, char** argv) {
                 int64_t lo = 1, hi = (o.max_context + kvg.step - 1) / kvg.step;
                 while (lo <= hi) {
                     const int64_t mid = lo + (hi - lo) / 2;
-                    if (strata::core::qsa_kv_elastic_need(target_of(mid)) <= room_l) {
+                    if (kvg_need_units(target_of(mid)) <= room_l) {
                         reach_loan = std::max<int64_t>(reach_loan, target_of(mid));
                         lo = mid + 1;
                     } else {
@@ -12721,11 +12807,11 @@ int main(int argc, char** argv) {
     // into the K/V - the spare ones first, then the slots the K/V would give (below the loan, then the loan's lowest).
     // False when nothing could go.  (complete build, 11/30: 6361ec363's `kvg.fresh_only` is upstream's `!kvg.from_cache`)
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce, int64_t release = 0) -> bool {
-        if (release > 0 && (!kvg.on || !kvg.from_cache)) return false;
+        if (release > 0 && (!kvg.on || !kvg.from_cache || kvg.chunked)) return false;   // (C5: one allocation: nothing back to the driver)
         if (release <= 0 && (!kvg.on || cells <= kvg.cells)) return true;
         const int64_t target = release > 0 ? kvg.cells : strata::core::kv_grow_target(cells, kvg.step, o.max_context);
-        const int64_t need = release > 0 ? release : strata::core::qsa_kv_elastic_need(target);
-        if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
+        const int64_t need = release > 0 ? release : kvg_need_units(target);
+        if (need == 0) { kvg.cells = kvg_cells_now(); return true; }
         quiesce();
         int64_t gave = 0, moved = 0;
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
@@ -12734,8 +12820,8 @@ int main(int argc, char** argv) {
         int64_t q_demoted = 0, q_in_ram = 0, q_on_file = 0;   // QuantLab (10/29): where the experts the cache gives up are read (reported below)
         double q_ms = 0;
         if (kvg.from_cache) {
-            strata::core::VmmRange& r = *xcache.vmm_range();
-            const uint64_t G = strata::core::vmm_granularity();
+            strata::core::VmmRange* const rp = xcache.vmm_range();   // (null for the chunked K/V, C5)
+            const uint64_t G = kvg.chunked ? 1 : strata::core::vmm_granularity();
             std::vector<int32_t> owner;   // slot -> residency index
             // The slots given up are the ones just below the prompt path's loan, and the loan is most of the cache: they
             // hold experts of middling heat.  So an expert there that is hotter than the coldest one in the loan region
@@ -12752,8 +12838,13 @@ int main(int argc, char** argv) {
                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
                 const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
                 int64_t k = 0;
-                for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
+                for (int64_t c = c0; c < c1; ++c) k += rp->mapped(c) ? 1 : 0;
                 return k;
+            };
+            // QuantLab (11/26, C5) the chunked K/V: short while the blocks `target` needs do not all fit the free ranges
+            const std::vector<uint64_t> cneed = kvg.chunked ? strata::core::qsa_kv_chunked_need(target) : std::vector<uint64_t>{};
+            auto short_of = [&]() -> bool {
+                return kvg.chunked ? !cfree_fits(cneed) : (int64_t) kvg.spare.size() + freeable() < need;
             };
             // QuantLab (10/29), STRATA_QL_KV_GROW_RESIDENT: the resident RAM copy holds only the experts no slot held at start,
             // so an expert given up here is read from the drive unless it goes into the copy.  ql_stage(i, slot) picks, for
@@ -12886,16 +12977,17 @@ int main(int argc, char** argv) {
                 }
                 owner[(size_t) s] = -1;
             };
-            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
+            while (short_of() && kvg.lo > kvg.floor) {
                 init_owner();
                 --kvg.lo;
                 ++gave;
                 give((int32_t) kvg.lo);
+                if (kvg.chunked) cfree_add(xcache.slot_offset(kvg.lo), xcache.slot_offset(kvg.lo + 1));   // (C5)
             }
             // QuantLab (10/31), STRATA_QL_KV_LOAN: past the floor, the loan's lowest slots (it starts higher: `top` moves up)
             // (QuantLab 11/18: the VRAM pressure may go further, to a 256-token chunk's room - kvg.top_cap_vpr)
             const int64_t loan_cap = release > 0 ? std::max<int64_t>(kvg.top_cap, kvg.top_cap_vpr) : kvg.top_cap;
-            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.loan && kvg.top < loan_cap) {
+            while (short_of() && kvg.loan && kvg.top < loan_cap) {
                 init_owner();
                 const int32_t s = (int32_t) kvg.top;
                 if (const int32_t so = owner[(size_t) s]; so >= 0)   // it is no colder slot to move into any more
@@ -12908,6 +13000,7 @@ int main(int argc, char** argv) {
                 ++gave;
                 ++took;
                 give(s);
+                if (kvg.chunked) cfree_add(xcache.slot_offset(s), xcache.slot_offset(s + 1));   // (C5)
             }
             // a device-to-device cudaMemcpy does not wait for the copy: the moves still read the slots given up, and a
             // chunk unmapped under a copy faults it (the error then sticks to whatever runs next)
@@ -12915,12 +13008,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata: moving experts for the K/V failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
-            {
+            if (!kvg.chunked) {
                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
                 const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
                 for (int64_t c = c0; c < c1; ++c)
-                    if (r.mapped(c))
-                        if (const strata::core::VmmChunk h = r.unmap(c)) kvg.spare.push_back(h);
+                    if (rp->mapped(c))
+                        if (const strata::core::VmmChunk h = rp->unmap(c)) kvg.spare.push_back(h);
             }
             if (gave > 0 &&
                 cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -12955,18 +13048,27 @@ int main(int argc, char** argv) {
             kvg.spare.pop_back();
             return h;
         };
-        bool ok = strata::core::qsa_kv_elastic_grow(target, grow_take);
+        // (C5) a block's bytes: first fit in the free ranges of the arena, else new VRAM
+        uint8_t* const abase = xcache.device_slot(0) - xcache.slot_offset(0);
+        auto grow_take_c = [&](uint64_t bytes) -> uint8_t* {
+            const int64_t a = cfree_take_in(kvg.cfree, bytes);
+            if (a < 0) { ++fresh; return nullptr; }
+            return abase + a;
+        };
+        bool ok = kvg.chunked ? strata::core::qsa_kv_chunked_grow(target, grow_take_c)
+                              : strata::core::qsa_kv_elastic_grow(target, grow_take);
         // STRATA_PARK_VRAM_MIB: the parked conversations' VRAM copies of their K/V give way to the K/V itself
         if (!ok && strata::core::conversation_park_vram_release_all() > 0) {
             (void) cudaGetLastError();
-            ok = strata::core::qsa_kv_elastic_grow(target, grow_take);
+            ok = kvg.chunked ? strata::core::qsa_kv_chunked_grow(target, grow_take_c)
+                             : strata::core::qsa_kv_elastic_grow(target, grow_take);
         }
         kvg.fresh += fresh;
-        kvg.cells = strata::core::qsa_kv_elastic_cells();
+        kvg.cells = kvg_cells_now();
         ++kvg.grows;
         std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
                              "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
-                     (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
+                     (long long) kvg.cells, (double) kvg_held_bytes() / 1073741824.0,
                      (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
                      (long long) xcache.slots(),
                      fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
@@ -13002,6 +13104,7 @@ int main(int argc, char** argv) {
     // unmapped chunk up - and those slots refill as here; the K/V stays as it is
     auto kvg_trim = [&](int64_t cells, int64_t hold, int64_t back = 0) -> bool {   // `hold`: the cells a parked conversation could need
         if (!kvg.on || !kvg.from_cache) return true;   // new VRAM only: nothing to hand back to the cache (11/17: fresh_only)
+        if (back > 0 && kvg.chunked) return true;     // (QuantLab 11/26, C5: no VRAM was given to the driver)
         if (back > 0) {
             if (kvg.lo >= kvg.top) return true;
         } else {
@@ -13011,11 +13114,18 @@ int main(int argc, char** argv) {
             const int64_t want = std::max<int64_t>(cells, hold);
             const int64_t target = std::max<int64_t>(kvg.step, (want + kvg.step - 1) / kvg.step * kvg.step);
             if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
-            strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
-            kvg.cells = strata::core::qsa_kv_elastic_cells();
+            if (kvg.chunked) {   // (C5) the blocks the arena lent go back to the free ranges
+                uint8_t* const abase = xcache.device_slot(0) - xcache.slot_offset(0);
+                strata::core::qsa_kv_chunked_shrink(target, [&](uint8_t* p, uint64_t n) {
+                    cfree_add((uint64_t) (p - abase), (uint64_t) (p - abase) + n);
+                });
+            } else {
+                strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
+            }
+            kvg.cells = kvg_cells_now();
         }
-        strata::core::VmmRange& r = *xcache.vmm_range();
-        const uint64_t G = strata::core::vmm_granularity();
+        strata::core::VmmRange* rp = xcache.vmm_range();   // (null for the chunked K/V, C5)
+        const uint64_t G = kvg.chunked ? 1 : strata::core::vmm_granularity();
         int64_t newc = 0;   // QuantLab (11/18): chunks of new VRAM asked for (map_range makes one where `take` gives 0)
         auto take = [&]() -> strata::core::VmmChunk {   // the chunks handed back first
             if (kvg.spare.empty()) { ++newc; return 0; }
@@ -13024,6 +13134,8 @@ int main(int argc, char** argv) {
             return h;
         };
         const int64_t top_was = kvg.top;
+        if (!kvg.chunked) {
+        strata::core::VmmRange& r = *rp;
         while (back > 0 && newc < back && kvg.top > kvg.top0 && kvg.top > kvg.lo) {   // QuantLab (11/18): the loan's first
             const int64_t s = kvg.top - 1;
             if (!r.map_range((int64_t) (xcache.slot_offset(s) / G), (int64_t) ((xcache.slot_offset(s + 1) + G - 1) / G),
@@ -13042,12 +13154,16 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, back > 0 ? "strata: QuantLab: the expert cache could not take VRAM back from the driver\n"
                                               : "strata: the expert cache could not take its VRAM back from the K/V\n");
         }
+        }
         const int64_t lo0 = kvg.lo;
+        if (kvg.chunked) {   // (C5) a slot whose bytes are all free again holds an expert again
+            while (kvg.lo < kvg.top && cfree_remove(xcache.slot_offset(kvg.lo), xcache.slot_offset(kvg.lo + 1))) ++kvg.lo;
+        } else
         while (kvg.lo < kvg.top) {   // a slot whose chunks are all mapped again holds an expert again
             const int64_t a = (int64_t) (xcache.slot_offset(kvg.lo) / G);
             const int64_t b = (int64_t) ((xcache.slot_offset(kvg.lo + 1) + G - 1) / G);
             bool all = true;
-            for (int64_t c = a; c < b && all; ++c) all = r.mapped(c);
+            for (int64_t c = a; c < b && all; ++c) all = rp->mapped(c);
             if (!all) break;
             ++kvg.lo;
         }
@@ -26752,13 +26868,19 @@ int main(int argc, char** argv) {
                     return h;
                 };
                 // the cells [c0, c1) of one int8 K or V pool ([page][kv_head][page_size][head_dim]), bytes per value `w`
-                auto hash_cells = [&](const void* pool, int64_t per_cell, int64_t c0, int64_t c1, uint64_t h) {
+                // (QuantLab 11/26, C5: a chunked state's part `part` is read chunk by chunk - the same bytes in the same order)
+                auto hash_cells = [&](const void* pool, int64_t per_cell, int64_t c0, int64_t c1, uint64_t h,
+                                      const strata::core::QsaState* cst = nullptr, int part = 0) {
                     const int64_t ps = qs.page_size;
                     for (int64_t pg = c0 / ps; pg * ps < c1; ++pg)
                         for (int64_t hd = 0; hd < qs.n_head_kv; ++hd) {
                             const int64_t a = std::max(c0, pg * ps) - pg * ps, e = std::min(c1, (pg + 1) * ps) - pg * ps;
                             const size_t off = (size_t) (((pg * qs.n_head_kv + hd) * ps + a) * per_cell);
-                            h = hash_dev((const uint8_t*) pool + off, (size_t) ((e - a) * per_cell), h);
+                            if (cst != nullptr && cst->kv_chunked >= 0)
+                                hash_ok = hash_ok && strata::core::qsa_kv_chunk_visit(*cst, part, off, (uint64_t) ((e - a) * per_cell),
+                                    [&](uint8_t* q, size_t m, size_t) { h = hash_dev(q, m, h); return hash_ok; });
+                            else
+                                h = hash_dev((const uint8_t*) pool + off, (size_t) ((e - a) * per_cell), h);
                         }
                     return h;
                 };
@@ -26784,20 +26906,20 @@ int main(int argc, char** argv) {
                 // a state's K/V arrays and their bytes per (cell, head) row: the host copy when it has one
                 auto kv_arrays = [&](const strata::core::QsaState& st) {
                     const bool h = st.kv_mode != 0;
-                    std::vector<std::pair<const void*, int64_t>> a;
+                    std::vector<std::tuple<const void*, int64_t, int>> a;   // (pool, bytes per row, part)
                     if (st.kv_q4) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
-                        a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
+                        a = {{h ? st.host.k_q4 : st.k_q4, q4b, 0}, {h ? st.host.v_q4 : st.v_q4, q4b, 1}};
                     } else if (st.kv_hybrid) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
-                        a = {{h ? st.host.k_q : st.k_q, kvb}, {h ? st.host.v_q4 : st.v_q4, q4b},
-                             {h ? st.host.k_scale : st.k_scale, scb}};
+                        a = {{h ? st.host.k_q : st.k_q, kvb, 0}, {h ? st.host.v_q4 : st.v_q4, q4b, 1},
+                             {h ? st.host.k_scale : st.k_scale, scb, 2}};
                     } else if (st.kv_int8) {
-                        a = {{h ? st.host.k_q : st.k_q, kvb}, {h ? st.host.v_q : st.v_q, kvb},
-                             {h ? st.host.k_scale : st.k_scale, scb}, {h ? st.host.v_scale : st.v_scale, scb}};
+                        a = {{h ? st.host.k_q : st.k_q, kvb, 0}, {h ? st.host.v_q : st.v_q, kvb, 1},
+                             {h ? st.host.k_scale : st.k_scale, scb, 2}, {h ? st.host.v_scale : st.v_scale, scb, 3}};
                     } else {
-                        a = {{h ? st.host.k_pool : st.k_pool, qs.head_dim * 2},
-                             {h ? st.host.v_pool : st.v_pool, qs.head_dim * 2}};
+                        a = {{h ? st.host.k_pool : st.k_pool, qs.head_dim * 2, 0},
+                             {h ? st.host.v_pool : st.v_pool, qs.head_dim * 2, 1}};
                     }
                     return a;
                 };
@@ -26811,17 +26933,17 @@ int main(int argc, char** argv) {
                     h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
                                            h_pool_full);
                     // KV streaming: the host copy is the identity layout and holds every cell
-                    for (const auto& [pool, w] : kv_arrays(st)) {
-                        h_kv = hash_cells(pool, w, 0, L, h_kv);
-                        h_stale = hash_cells(pool, w, L, end_cell, h_stale);
+                    for (const auto& [pool, w, part] : kv_arrays(st)) {
+                        h_kv = hash_cells(pool, w, 0, L, h_kv, &st, part);
+                        h_stale = hash_cells(pool, w, L, end_cell, h_stale, &st, part);
                     }
                 }
                 uint64_t h_mtp = 1469598103934665603ull;
                 if (use_mtp) {
                     const strata::core::QsaState& ms = mtp.kv_state();
                     const int64_t mL = std::min<int64_t>(L, ms.max_cells);
-                    for (const auto& [pool, w] : kv_arrays(ms))
-                        if (pool != nullptr) h_mtp = hash_cells(pool, w, 0, mL, h_mtp);
+                    for (const auto& [pool, w, part] : kv_arrays(ms))
+                        if (pool != nullptr) h_mtp = hash_cells(pool, w, 0, mL, h_mtp, &ms, part);
                 }
                 if (!hash_ok) {
                     std::printf("ERR reading state fingerprint\n");

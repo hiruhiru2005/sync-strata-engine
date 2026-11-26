@@ -30,6 +30,10 @@ struct QsaAttnPools {
     const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
     const uint8_t* v_q4 = nullptr;
     const int32_t* page_table = nullptr;
+    /// QuantLab (11/26, C5) STRATA_QL_KV_CHUNKS: the pools in chunks - each row's base from this table (kv_chunks.hpp:
+    /// [chunk][array] biased bases, 1 << cshift rows a chunk).  Null: the flat pools above (the default).
+    const unsigned long long* ctab = nullptr;
+    int cshift = 0;
 };
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
