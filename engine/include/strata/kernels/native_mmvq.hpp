@@ -205,8 +205,8 @@ struct MmvqTuneShape {
     std::vector<const void*> weights;
     bool il_path = true;
 };
-/// False with STRATA_MMVQ_TUNE=0, or when STRATA_MMVQ_IL_PF / STRATA_MMVQ_IL_ROWS choose explicitly.  HIP builds: false unless
-/// STRATA_MMVQ_TUNE=1 (QuantLab 11/25: off on Radeon until it has run on one).
+/// False with STRATA_MMVQ_TUNE=0, or when STRATA_MMVQ_IL_PF / STRATA_MMVQ_IL_ROWS choose explicitly.  On by default on every
+/// GPU (QuantLab 11/26: 11/25's HIP default off ended after a run on a Radeon).
 bool native_mmvq_tune_enabled();
 /// On the current device, for each shape and 1..max_cols columns: times today's kernel and every kernel whose output is
 /// bitwise today's (checked on the device first), and keeps a faster one (3% and 0.3 us) for native_mmvq_il /
