@@ -216,6 +216,11 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 /// layer's ADAPT_FETCH target carries the expert's K tag like its staged copy).
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
                  const unsigned long long* dst2);
+/// QuantLab (11/26, Radeon) STRATA_QL_KMODE_LEAN: fetch_blobs (`mixed` false) or fetch_blobs_mixed (true; STRATA_QL_FETCH2
+/// picks the per-blob copy as there) and rebase_ptrs in one launch - the same staging bytes, and the rebased pointers
+/// (slot k = dst + k * slot_bytes, src[k]'s top byte kept) written to out[0 .. *n) instead of over src.
+void fetch_blobs_rebased(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t slot_bytes, bool mixed,
+                         int64_t gu_unit, int64_t d_unit, int64_t sc_bytes, int cap, unsigned long long* out, void* stream);
 
 // ---- the MTP draft layer (src/core/mtp.cpp)
 /// R[t][c][:] = h[t][c][:] + e[t][:]  (the embedding branch added to every stream).

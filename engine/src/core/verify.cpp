@@ -643,6 +643,25 @@ bool ql_flagb_skip0_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_FLAGB_SKIP0"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// QuantLab (11/26, Radeon) STRATA_QL_KMODE_LEAN=1 (opt-in): with --pcie-mode kernel / direct the host raises flag B right after
+// flag A, copying nothing (fetch_dma gets no blobs), so the PCIe experts' bytes are in mapped RAM already when the plan is:
+// the window does not wait for flag B there; and in kernel mode the copy kernel also writes the staged pointers
+// (fetch_blobs_rebased; no rebase_ptrs launch).  The same bytes and the same order of every sum.  Not with
+// set_pcie_balance or a device plan (their waits on flag B carry stamps / skips).
+static bool ql_kmode_lean_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QL_KMODE_LEAN");
+        const bool o = v != nullptr && v[0] == '1';
+        if (o) std::fprintf(stderr, "strata: STRATA_QL_KMODE_LEAN=1: --pcie-mode kernel / direct without the flag-B wait, the copy and the rebase in one launch\n");
+        return o;
+    }();
+    return on;
+}
+// (11/30) STRATA_ADAPT_FETCH as generate.cpp reads it (0..2; 0 = off): KMODE_LEAN's fused copy is not used with it
+static bool ql_adapt_fetch_env() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_ADAPT_FETCH"); return e != nullptr && std::atoi(e) > 0; }();
+    return on;
+}
 static std::atomic<long long> g_ql_flagb_calls{0}, g_ql_flagb_skips{0};
 void ql_flagb_counts(long long& calls, long long& skips) { calls = g_ql_flagb_calls.load(); skips = g_ql_flagb_skips.load(); }
 
@@ -1481,6 +1500,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
+        // (11/30, onto 0.2.23) the fused copy + rebase only without STRATA_ADAPT_FETCH: it does not write the admissions'
+        // second targets (dst2), so with ADAPT_FETCH on the 0.2.23 launches run (the flag-B part of KMODE_LEAN stays)
+        if (ql_kmode_lean_on() && !ql_adapt_fetch_env()) kptr_ = b.take<unsigned long long>(2 * (uint64_t) kStagingBlobs);   // a group's rebased pointers
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
@@ -3409,6 +3431,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
+            else if (sink_.pcie_mode != 0 && ql_kmode_lean_on()) {}   // QuantLab (11/26): no copy behind flag B (ql_kmode_lean_on)
             else if (ql_flagb_skip0_on()) wait_flag_ge_unless0(m_flagB_, ring, pl + 2, cs);   // QuantLab (11/15): pl[2] = the PCIe count
             else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
             // QuantLab (11/23) STRATA_QL_PF_LAND: the prefetched experts (PCIe groups reading the prefetch slots) also wait for
@@ -3430,17 +3453,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // QuantLab (10/31): an R1Q2 blob's own size is its codes, 16-aligned, its scales (the same bytes
                     // at every K), 256-aligned
                     const int64_t sc_bytes = f.r1q2 ? (int64_t) strata::kernels::cpu::ql_r1q2_scale_bytes(f) : 0;
-                    fetch_blobs_mixed(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), gu_unit, d_unit, (int) per, cs,
-                                      sc_bytes, p_dst2);
+                    if (kptr_ != nullptr)   // QuantLab (11/26) STRATA_QL_KMODE_LEAN: the copy writes the staged pointers
+                        fetch_blobs_rebased(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), true, gu_unit, d_unit, sc_bytes,
+                                            (int) per, kptr_ + (size_t) grp * kStagingBlobs, cs);
+                    else
+                        fetch_blobs_mixed(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), gu_unit, d_unit, (int) per, cs,
+                                          sc_bytes, p_dst2);
+                } else if (kptr_ != nullptr) {
+                    fetch_blobs_rebased(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), false, 0, 0, 0, (int) per,
+                                        kptr_ + (size_t) grp * kStagingBlobs, cs);
                 } else {
                     fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
                 }
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
+                if (kptr_ == nullptr)   // (KMODE_LEAN: fetch_blobs_rebased wrote kptr_)
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
             }
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            grouped(p_ptr2, p_start2, p_counts + 2, ql_pcie_group_rows(kPcieGroupRows), hit_out, false);
+            grouped(sink_.pcie_mode == 2 && kptr_ != nullptr ? kptr_ + (size_t) grp * kStagingBlobs : p_ptr2, p_start2, p_counts + 2,
+                    ql_pcie_group_rows(kPcieGroupRows), hit_out, false);
             stamp(l, 22, grp);
             if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {

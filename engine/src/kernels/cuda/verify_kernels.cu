@@ -732,6 +732,60 @@ __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, un
                          (ptr[k] & ~((1ull << 56) - 1));
 }
 
+// QuantLab (11/26, Radeon) STRATA_QL_KMODE_LEAN: the PCIe share's copy and rebase_ptrs in one launch.  MODE 0 is
+// fetch_blobs_kernel's copy, 1 fetch_blobs_mixed_kernel's, 2 fetch_blobs_mixed2_kernel's (the same uint4 to the same place);
+// blob k's staging address (rebase_ptrs_kernel's value, its tag kept) goes to out[k], an array of its own, so no block of
+// the copy reads a pointer another block has rewritten.  The caller's grouped launch reads `out`.
+template <int MODE>
+__global__ void fetch_blobs_rebased_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+                                           uint4* __restrict__ dst, long long slot_per, long long gu_unit, long long d_unit,
+                                           long long sc_bytes, unsigned long long* __restrict__ out, unsigned long long base,
+                                           long long bytes) {
+    constexpr unsigned long long kLow = (1ull << 56) - 1;
+    if constexpr (MODE == 2) {
+        const int k = (int) blockIdx.y;
+        if (k >= *n) return;
+        const unsigned long long p = src[k];
+        if (blockIdx.x == 0 && threadIdx.x == 0) out[k] = (base + (unsigned long long) k * (unsigned long long) bytes) | (p & ~kLow);
+        const unsigned tag = (unsigned) (p >> 56);
+        const long long own = sc_bytes > 0
+            ? (((gu_unit * 4 * (long long) (tag & 15u) + d_unit * 4 * (long long) (tag >> 4)) + 15) / 16 * 16 + sc_bytes + 255) / 256 * 256
+            : gu_unit * (2 + 4 * (long long) (tag & 15u)) + d_unit * (2 + 4 * (long long) (tag >> 4));
+        const long long cnt = min((own + 15) / 16, slot_per);
+        const uint4* __restrict__ s = (const uint4*) (p & kLow);
+        uint4* __restrict__ d = dst + (long long) k * slot_per;
+        const long long step = (long long) gridDim.x * blockDim.x;
+        long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+        for (; i + 3 * step < cnt; i += 4 * step) {
+            const uint4 a = s[i], b = s[i + step], c = s[i + 2 * step], e = s[i + 3 * step];
+            d[i] = a;
+            d[i + step] = b;
+            d[i + 2 * step] = c;
+            d[i + 3 * step] = e;
+        }
+        for (; i < cnt; i += step) d[i] = s[i];
+    } else {
+        const int nn = *n;
+        if (blockIdx.x == 0)
+            for (int k = (int) threadIdx.x; k < nn; k += (int) blockDim.x)
+                out[k] = (base + (unsigned long long) k * (unsigned long long) bytes) | (src[k] & ~kLow);
+        const long long total = (long long) nn * slot_per;
+        for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) {
+            const long long k = i / slot_per, off = i - k * slot_per;
+            if constexpr (MODE == 0) {
+                dst[i] = ((const uint4*) src[k])[off];
+            } else {
+                const unsigned long long p = src[k];
+                const unsigned tag = (unsigned) (p >> 56);
+                const long long own = sc_bytes > 0
+                    ? (((gu_unit * 4 * (long long) (tag & 15u) + d_unit * 4 * (long long) (tag >> 4)) + 15) / 16 * 16 + sc_bytes + 255) / 256 * 256
+                    : gu_unit * (2 + 4 * (long long) (tag & 15u)) + d_unit * (2 + 4 * (long long) (tag >> 4));
+                if (off * 16 < own) dst[i] = ((const uint4*) (p & kLow))[off];
+            }
+        }
+    }
+}
+
 __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
                                              float* __restrict__ R, int64_t n, int hc) {
     const int t = blockIdx.y;
@@ -867,6 +921,30 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 }
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {
     rebase_ptrs(ptr, n, base, blob_bytes, stream, nullptr);
+}
+
+void fetch_blobs_rebased(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t slot_bytes, bool mixed,
+                         int64_t gu_unit, int64_t d_unit, int64_t sc_bytes, int cap, unsigned long long* out, void* stream) {
+    if (cap <= 0) return;
+    if (slot_bytes % 16 != 0 || (mixed && (gu_unit % 8 != 0 || d_unit % 8 != 0))) {
+        std::fprintf(stderr, "fetch_blobs_rebased: sizes must be multiples of 16\n");
+        std::exit(1);
+    }
+    const auto s = (cudaStream_t) stream;
+    const long long per = (long long) (slot_bytes / 16);
+    static const bool env2 = [] { const char* v = std::getenv("STRATA_QL_FETCH2"); return v && v[0] == '1'; }();   // as fetch_blobs_mixed
+    if (!mixed)
+        fetch_blobs_rebased_kernel<0><<<48 * 8, 256, 0, s>>>(src, n, (uint4*) dst, per, 0, 0, 0, out, (unsigned long long) dst,
+                                                             (long long) slot_bytes);
+    else if (env2)
+        fetch_blobs_rebased_kernel<2><<<dim3(96, (unsigned) cap), 256, 0, s>>>(src, n, (uint4*) dst, per, (long long) gu_unit,
+                                                                              (long long) d_unit, (long long) sc_bytes, out,
+                                                                              (unsigned long long) dst, (long long) slot_bytes);
+    else
+        fetch_blobs_rebased_kernel<1><<<48 * 8, 256, 0, s>>>(src, n, (uint4*) dst, per, (long long) gu_unit, (long long) d_unit,
+                                                             (long long) sc_bytes, out, (unsigned long long) dst,
+                                                             (long long) slot_bytes);
+    check("fetch_blobs_rebased");
 }
 
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
