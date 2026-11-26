@@ -1314,12 +1314,17 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
     // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here
-    static const bool per_layer = [] {
-        const char* sp = std::getenv("STRATA_GDN_SPLIT");
+    static const bool split = [] { const char* sp = std::getenv("STRATA_GDN_SPLIT"); return sp && sp[0] == '1'; }();
+    static const bool per_layer_env = [] {
         const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
         const char* dbg = std::getenv("STRATA_DBG_GDN");
-        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+        return (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
     }();
+    // QuantLab (11/26, engine 3): STRATA_GDN_SPLIT keeps the per-layer commit (its split state replay) only for the windows
+    // that replay takes (kVerifyMaxT rows); a longer one (--lookup-max-t: n_max past kVerifyMaxT) is committed here, as
+    // without the split - the per-layer loop refuses it ("windows past 8 tokens need the batched GDN commit", verify.cpp),
+    // which stopped gfx1151 (STRATA_GDN_SPLIT=1 by default) under Sync's --lookup-max-t 12
+    const bool per_layer = per_layer_env || (split && n_max <= kVerifyMaxT);
     // n_max: the window's rows (kVerifyLongT with --lookup-max-t; both kernels loop over the kept rows, no per-row arrays)
     if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyLongT || n_keep == nullptr ||
         h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
@@ -1405,9 +1410,13 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
-    static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
-    if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
-        n_tok > (split ? kVerifyMaxT : kVerifyLongT)) {
+    static const bool split_on = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
+    // QuantLab (11/26, engine 3): a call of more than kVerifyMaxT tokens (a --lookup-max-t window, up to kVerifyLongT) takes
+    // the default kernels even with STRATA_GDN_SPLIT - bitwise the same as the split ones (below) - instead of ending the
+    // engine: gfx1151 sets STRATA_GDN_SPLIT=1 by default and Sync's launcher passes --lookup-max-t 12, so the first 12-token
+    // window stopped it ("invalid arguments"; a Radeon volunteer's Bundle A run of 11/26 with STRATA_GDN_SPLIT=1)
+    const bool split = split_on && n_tok <= kVerifyMaxT;
+    if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 || n_tok > kVerifyLongT) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }

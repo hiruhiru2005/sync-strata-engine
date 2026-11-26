@@ -435,7 +435,11 @@ int main(int argc, char** argv) {
         auto d_sa = (float*) up(ssm_a.data(), ssm_a.size() * 4);
         auto d_gm = (float*) up(gamma.data(), gamma.size() * 4);
         int ab_bad = 0, sn_bad = 0, ab_n = 0, sn_n = 0;
-        for (int T = 1; T <= strata::kernels::kVerifyMaxT; ++T) {
+        // QuantLab (11/26, engine 3): gdn_step_norm_multi also to kVerifyLongT (a --lookup-max-t window), with and without
+        // STRATA_GDN_SPLIT (ctest gdn_parity_split): past kVerifyMaxT the split takes the default kernels instead of
+        // stopping the engine; gdn_ab_multi stays at kVerifyMaxT (its own limit)
+        for (int T = 1; T <= strata::kernels::kVerifyLongT; ++T) {
+            if (T <= strata::kernels::kVerifyMaxT) {
             // --- alpha/beta
             std::vector<float> x((size_t) T * n_embd);
             for (auto& v : x) v = gauss(rng);
@@ -454,6 +458,7 @@ int main(int argc, char** argv) {
                 ++ab_bad;
             }
             cudaFree(d_x); cudaFree(d_g); cudaFree(d_b); cudaFree(d_gr); cudaFree(d_br);
+            }
 
             // --- the recurrence + output norm
             std::vector<float> h((size_t) T * C), gate((size_t) T * h_v), beta((size_t) T * h_v), z((size_t) T * vd);
@@ -521,7 +526,10 @@ int main(int argc, char** argv) {
                                                          c.n_keep >= 0 ? d_nk : nullptr, nullptr, c.tb, d_q);
                     static cudaStream_t qstream = nullptr;   // (native_quantize_q8_1 refuses the null stream; a blocking stream orders with the legacy one)
                     if (qstream == nullptr) check(cudaStreamCreate(&qstream), "qstream");
-                    strata::kernels::native_quantize_q8_1(d_y + (size_t) c.tb * vd, d_qr, vd, (int) rows, qstream);
+                    // (native_quantize_q8_1 takes at most 8 columns: a window past kVerifyMaxT is quantized 8 rows at a time)
+                    for (size_t r0 = 0; r0 < rows; r0 += (size_t) strata::kernels::kVerifyMaxT)
+                        strata::kernels::native_quantize_q8_1(d_y + (size_t) (c.tb + (int) r0) * vd, (uint8_t*) d_qr + r0 * qb, vd,
+                                                              (int) std::min<size_t>((size_t) strata::kernels::kVerifyMaxT, rows - r0), qstream);
                     check(cudaDeviceSynchronize(), "q sync");
                     std::vector<uint8_t> hq((size_t) T * qb), hr((size_t) T * qb);
                     check(cudaMemcpy(hq.data(), d_q, hq.size(), cudaMemcpyDeviceToHost), "q read");
@@ -551,7 +559,8 @@ int main(int argc, char** argv) {
         }
         cudaFree(d_wa); cudaFree(d_wb); cudaFree(d_dt); cudaFree(d_sa); cudaFree(d_gm);
         std::printf("\n  %-42s %s (%d cases)\n", "gdn_ab_multi T=1..8 == fused_gdn_ab", ab_bad ? "*** NO ***" : "bitwise", ab_n);
-        std::printf("  %-42s %s (%d cases)\n", "gdn_step_norm_multi T=1..8 == single-token", sn_bad ? "*** NO ***" : "bitwise", sn_n);
+        std::printf("  %-42s %s (%d cases%s)\n", "gdn_step_norm_multi T=1..16 == single-token", sn_bad ? "*** NO ***" : "bitwise", sn_n,
+                    std::getenv("STRATA_GDN_SPLIT") && std::getenv("STRATA_GDN_SPLIT")[0] == '1' ? ", STRATA_GDN_SPLIT=1" : "");
         bad += ab_bad + sn_bad;
     }
 
@@ -559,8 +568,10 @@ int main(int argc, char** argv) {
     // gdn_commit_layers runs every layer's conv-history commit and state commit in one launch each; the per-layer loop
     // (gdn_conv_commit + gdn_step_norm_multi with n_keep, no outputs) is the reference.  Several layers with their own
     // state, rows and gate/beta; n_keep 1..T; memcmp on the whole state arena (states and conv histories).
-    {
-        const int qk = S * h_k, C = 2 * qk + S * h_v, L = 5, MT = strata::kernels::kVerifyMaxT;
+    // QuantLab (11/26, engine 3): for a window of kVerifyMaxT rows and for a --lookup-max-t one (kVerifyLongT): with
+    // STRATA_GDN_SPLIT the first keeps the per-layer commit (skipped below), the second is batched as without the split
+    for (const int MT : {strata::kernels::kVerifyMaxT, strata::kernels::kVerifyLongT}) {
+        const int qk = S * h_k, C = 2 * qk + S * h_v, L = 5;
         const int64_t conv_off = (int64_t) S * h_v * S, stride = conv_off + (int64_t) C * 3;
         std::vector<float> st0((size_t) (stride * L)), hb((size_t) L * MT * C), qkv((size_t) L * MT * C),
             gt((size_t) L * MT * h_v), bt((size_t) L * MT * h_v), zdummy((size_t) MT * S * h_v), gm(S, 1.0f);
@@ -612,10 +623,10 @@ int main(int argc, char** argv) {
         cudaFree(d_a); cudaFree(d_b); cudaFree(d_h); cudaFree(d_qkv); cudaFree(d_g); cudaFree(d_bt); cudaFree(d_z);
         cudaFree(d_y); cudaFree(d_gm); cudaFree(d_nk);
         if (launched)
-            std::printf("  %-42s %s (%d cases, %d layers)\n", "gdn_commit_layers == per-layer commit", lb_bad ? "*** NO ***" : "bitwise",
-                        lb_n, L);
+            std::printf("  %-42s %s (%d cases, %d layers, n_max %d)\n", "gdn_commit_layers == per-layer commit",
+                        lb_bad ? "*** NO ***" : "bitwise", lb_n, L, MT);
         else
-            std::printf("  %-42s skipped (the per-layer commit is not the state-only kernel here)\n", "gdn_commit_layers");
+            std::printf("  %-42s skipped at n_max %d (the per-layer commit is not the state-only kernel here)\n", "gdn_commit_layers", MT);
         bad += lb_bad;
     }
 
