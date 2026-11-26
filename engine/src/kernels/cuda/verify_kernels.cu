@@ -1011,7 +1011,44 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
 }
 
 #if !defined(STRATA_HIP_GFX906)   // wave32 kernels (CUDA and RDNA HIP; wave64 gfx906 keeps the one-block kernels)
+// QuantLab (11/26, Radeon; 11/30 onto 0.2.23) STRATA_HIP_ARGMAX_ROWS=1 (HIP, opt-in): these kernels on every wave32 Radeon, where 0.2.23
+// takes them on gfx12 only; on a card that is not gfx12 the last block reads the other blocks' results by agent-scope atomic loads
+// (no stale L0 / L1 line on RDNA2 / 3: the kernels' AT instantiation).  Unset: 0.2.23's choice and kernels as they are.
+[[maybe_unused]] static bool hip_argmax_rows_on() {
+#if defined(__HIPCC__)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIP_ARGMAX_ROWS");
+        const bool o = v != nullptr && v[0] == '1';
+        if (o) std::fprintf(stderr, "strata: STRATA_HIP_ARGMAX_ROWS=1: the multi-block argmax and top-probability kernels on this Radeon\n");
+        return o;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+#if defined(__HIPCC__)
+// the switch on, and the current card not gfx12: the kernels' AT instantiation (atomic reads)
+static bool ql_argmax_atomic_reads() {
+    if (!hip_argmax_rows_on()) return false;
+    static int arch[64] = {};   // 0 unknown, 1 gfx12, 2 other
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return true;
+    if (arch[dev] == 0) {
+        cudaDeviceProp p{};
+        arch[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) ? 1 : 2;
+    }
+    return arch[dev] != 1;
+}
+#endif
 namespace {
+// QuantLab (11/26, Radeon): the last block's read of another block's result - AT: an agent-scope atomic load (HIP)
+template <bool AT, typename T> __device__ __forceinline__ T ql_arg_read(const T* p) {
+#if defined(__HIPCC__)
+    if constexpr (AT) return __hip_atomic_load(const_cast<T*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#endif
+    return *(volatile const T*) p;
+}
 
 #if defined(__HIPCC__)
 constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 32;   // RDNA HIP (#3264): single-warp blocks, no block barrier
@@ -1058,6 +1095,7 @@ struct ArgRow {
 };
 
 // grid (blocks, rows): block b scans [b * per_block, +per_block) of its row
+template <bool AT = false>   // (QuantLab 11/26 / 11/30: AT - the atomic reads, STRATA_HIP_ARGMAX_ROWS=1 on a Radeon not gfx12)
 __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int idx_offset,
                                    ArgRow* __restrict__ rows, float* __restrict__ out_val, int32_t* out) {
     const int row = (int) blockIdx.y, b = (int) blockIdx.x, nb = (int) gridDim.x;
@@ -1086,8 +1124,13 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int 
     bv = __int_as_float(0xff800000);
     bi = n;
     if ((int) threadIdx.x < nb) {
+        if constexpr (AT) {
+            bv = ql_arg_read<true>(pv + threadIdx.x);
+            bi = ql_arg_read<true>(pi + threadIdx.x);
+        } else {
         bv = ((volatile const float*) pv)[threadIdx.x];
         bi = ((volatile const int*) pi)[threadIdx.x];
+        }
     }
     arg_block(bv, bi, n);
     if (threadIdx.x == 0) {
@@ -1116,6 +1159,7 @@ struct TopRow {
 };
 
 // grid (kTopBlocks, rows), 1024 / kTopBlocks threads: thread j of block b is row_top_prob's thread b * blockDim + j
+template <bool AT = false>   // (QuantLab 11/26 / 11/30: AT - the atomic reads, as argmax_rows_kernel)
 __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
                                           float* __restrict__ probs, TopRow* __restrict__ rows) {
     const int row = (int) blockIdx.y;
@@ -1136,6 +1180,9 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
     if (atomicAdd(&rows[row].counter, 1u) != (unsigned) (gridDim.x - 1)) return;
     __threadfence();
     float tot = 0.0f;
+    if constexpr (AT)
+        for (int w = 0; w < 32; ++w) tot += ql_arg_read<true>(parts + w);
+    else
     for (int w = 0; w < 32; ++w) tot += ((volatile const float*) parts)[w];
     probs[row] = 1.0f / tot;
     rows[row].counter = 0;
@@ -1149,6 +1196,14 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
     if (n_rows <= 0) return;
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
+#if defined(__HIPCC__)   // QuantLab (11/30): STRATA_HIP_ARGMAX_ROWS=1 on a Radeon not gfx12 - the atomic reads
+    if (ql_argmax_atomic_reads()) {
+        argmax_rows_kernel<true><<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
+            logits, n, per_block, 0, (ArgRow*) scratch, nullptr, out);
+        check("argmax_rows");
+        return;
+    }
+#endif
     argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
         logits, n, per_block, 0, (ArgRow*) scratch, nullptr, out);
     check("argmax_rows");
@@ -1159,6 +1214,14 @@ void argmax_rows_val_idx(const float* logits, int n_rows, int n, int idx_offset,
     if (n_rows <= 0 || n <= 0) return;
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
+#if defined(__HIPCC__)   // QuantLab (11/30): STRATA_HIP_ARGMAX_ROWS=1 on a Radeon not gfx12 - the atomic reads
+    if (ql_argmax_atomic_reads()) {
+        argmax_rows_kernel<true><<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
+            logits, n, per_block, idx_offset, (ArgRow*) scratch, out_val, out_idx);
+        check("argmax_rows_val_idx");
+        return;
+    }
+#endif
     argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
         logits, n, per_block, idx_offset, (ArgRow*) scratch, out_val, out_idx);
     check("argmax_rows_val_idx");
@@ -1178,6 +1241,14 @@ uint64_t row_top_prob_scratch_bytes(int n_rows) { return (uint64_t) n_rows * siz
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,
                         void* stream) {
     if (n_rows <= 0) return;
+#if defined(__HIPCC__)   // QuantLab (11/30): STRATA_HIP_ARGMAX_ROWS=1 on a Radeon not gfx12 - the atomic reads
+    if (ql_argmax_atomic_reads()) {
+        row_top_prob_split_kernel<true><<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, (cudaStream_t) stream>>>(
+            logits, n_vocab, ids, probs, (TopRow*) scratch);
+        check("row_top_prob_split");
+        return;
+    }
+#endif
     row_top_prob_split_kernel<<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, (cudaStream_t) stream>>>(
         logits, n_vocab, ids, probs, (TopRow*) scratch);
     check("row_top_prob_split");
@@ -1257,7 +1328,7 @@ bool multi_block_head_ops() {
         cudaDeviceProp p{};
         arch[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) ? 1 : 2;
     }
-    return arch[dev] == 1;
+    return arch[dev] == 1 || hip_argmax_rows_on();   // (QuantLab 11/30: STRATA_HIP_ARGMAX_ROWS=1 - every wave32 Radeon)
 #else
     return true;
 #endif
@@ -1281,7 +1352,7 @@ bool argmax_rows_wanted() {
         cudaDeviceProp p{};
         arch[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) ? 1 : 2;
     }
-    return arch[dev] == 1 && multi_block_head_ops();
+    return (arch[dev] == 1 || hip_argmax_rows_on()) && multi_block_head_ops();   // (QuantLab 11/30: STRATA_HIP_ARGMAX_ROWS=1)
 #else
     // sm_80 to sm_89, and sm_7x with STRATA_ARGMAX_ROWS_SM70=1: sample_tokens' greedy pick there is the one-block kernel (sm_90+ has the cluster kernel)
     static const bool want = [] {
