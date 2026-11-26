@@ -8,6 +8,12 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_prompt_attn.hpp"
+// QuantLab (11/26, C5): the engine's CUDA build (STRATA_KVC_SPLIT) has the flat pools' kernels only and hands a chunked
+// state's calls to strata_kvc (kvc_lib.hpp: the same source built with them, loaded only when the chunked K/V is on)
+#if defined(STRATA_KVC_SPLIT) && !defined(STRATA_KVC_LIB)
+#define STRATA_KVC_FWD 1
+#include "strata/kernels/kvc_lib.hpp"
+#endif
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -2524,9 +2530,14 @@ static bool decode_attn_split_kc(const float* q, const QsaAttnPools& pools, cons
 bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
                            void* stream) {
+#if defined(STRATA_KVC_FWD)
+    if (pools.ctab != nullptr) return kvc_lib::decode_attn_split(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
+    return decode_attn_split_kc<false>(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
+#else
     return pools.ctab != nullptr
                ? decode_attn_split_kc<true>(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream)
                : decode_attn_split_kc<false>(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
+#endif
 }
 void qsa_prompt_attn_set_imma(int on) { g_pa_imma = on < 0 ? -1 : (on ? 1 : 0); }
 bool qsa_prompt_attn_matrix_cores_requested() {
@@ -2681,8 +2692,13 @@ static bool prompt_attn_batch_kc(const float* q, const QsaAttnPools& pools, cons
 // QuantLab (11/26, C5): the chunked pools' kernels are their own instantiations (KC); flat pools take the ones they always did
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+#if defined(STRATA_KVC_FWD)
+    if (pools.ctab != nullptr) return kvc_lib::prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream);
+    return prompt_attn_batch_kc<false>(q, pools, ids, steps, cap, s, attn, n_q, stream);
+#else
     return pools.ctab != nullptr ? prompt_attn_batch_kc<true>(q, pools, ids, steps, cap, s, attn, n_q, stream)
                                  : prompt_attn_batch_kc<false>(q, pools, ids, steps, cap, s, attn, n_q, stream);
+#endif
 }
 
 }  // namespace strata::kernels

@@ -1,5 +1,11 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
+// QuantLab (11/26, C5): the engine's CUDA build (STRATA_KVC_SPLIT) has the flat pools' kernels only and hands a chunked
+// state's calls to strata_kvc (kvc_lib.hpp: the same source built with them, loaded only when the chunked K/V is on)
+#if defined(STRATA_KVC_SPLIT) && !defined(STRATA_KVC_LIB)
+#define STRATA_KVC_FWD 1
+#include "strata/kernels/kvc_lib.hpp"
+#endif
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/geometry.hpp"
@@ -990,8 +996,13 @@ bool pre75_attn() {
 #endif
 // QuantLab (11/26, C5): runs `f` with CH = whether the pools are in chunks (a compile-time constant inside `f`)
 template <class F> void with_kv_chunks(bool chunked, F&& f) {
+#if defined(STRATA_KVC_FWD)
+    (void) chunked;   // a chunked state's calls went to strata_kvc before this (the public functions below)
+    f(std::false_type{});
+#else
     if (chunked) f(std::true_type{});
     else f(std::false_type{});
+#endif
 }
 
 #if defined(STRATA_ATTN_PRE75_BUILT)
@@ -1154,6 +1165,9 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return;
+#if defined(STRATA_KVC_FWD)
+    if (pools.ctab != nullptr) { kvc_lib::decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream); return; }
+#endif
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
         !pools.page_table || n_q > 65535) {
         std::fprintf(stderr, "qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
@@ -1186,6 +1200,9 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         if (attn_kv_mode(pools.p[z]) != kv_mode) return false;
         if ((pools.p[z].ctab != nullptr) != (pools.p[0].ctab != nullptr)) return false;   // C5: flat and chunked apart
     }
+#if defined(STRATA_KVC_FWD)
+    if (pools.p[0].ctab != nullptr) { return kvc_lib::decode_attn_slots(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream); }
+#endif
     const bool lane_cell = lane_cell_attn();
 #if defined(STRATA_ATTN_PRE75_BUILT)
     bool use_pre75 = false;
@@ -1253,6 +1270,9 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
                                 int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return;
+#if defined(STRATA_KVC_FWD)
+    if (rows.p[0].ctab != nullptr) { kvc_lib::decode_attn_batch_rows(q, rows, ids, steps, cap, s, scratch, attn, n_q, stream); return; }
+#endif
     const QsaAttnPools& pools = rows.p[0];
     if (rows.n != n_q || n_q > kAttnRowsMax || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 ||
         !scratch || !ids || !steps) {
@@ -1339,6 +1359,9 @@ uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
 
 void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream) {
+#if defined(STRATA_KVC_FWD)
+    if (pools.ctab != nullptr) { kvc_lib::decode_attn_step(q, pools, ids, step, cap, s, scratch, attn, stream); return; }
+#endif
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !step ||
         !pools.page_table) {
         std::fprintf(stderr, "qsa_decode_attn: unsupported geometry or missing buffers\n");
@@ -1394,6 +1417,9 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int daily_chunk,
                                  void* stream) {
+#if defined(STRATA_KVC_FWD)
+    if (pools.ctab != nullptr) { kvc_lib::decode_attn_chunks_only(q, pools, ids, steps, cap, s, scratch, n_q, daily_chunk, stream); return; }
+#endif
     if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
         !q || !ids || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1)) {
         std::fprintf(stderr, "qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");

@@ -177,6 +177,31 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
     add_dependencies(strata_kernels strata_mmvqx)
   endif()
+  # QuantLab (11/26, C5) strata_kvc: the chunked K/V's attention kernels (STRATA_QL_KV_CHUNKS=1) as a library of their own on
+  # CUDA (include/strata/kernels/kvc_lib.hpp).  The engine loads every kernel of its own binary at start (EAGER), and these
+  # cost every model 2 expert slots on a 3080; the library loads only when a start turns the chunked K/V on.  It is
+  # qsa_decode_attn.cu and qsa_prompt_attn.cu again with their chunked instantiations (STRATA_KVC_LIB) and strata_kernels'
+  # own compile settings, so a chunked state computes what it did inside the engine.  HIP keeps them in the engine.
+  # (11/30, onto 0.2.23: beside R5's strata_iqx / strata_mmvqx, from the old top-level CMakeLists.txt)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+    target_compile_definitions(strata_kernels PRIVATE STRATA_KVC_SPLIT=1)
+    target_sources(strata_kernels PRIVATE src/kernels/kvc_loader.cpp)
+    if(NOT WIN32)
+      target_link_libraries(strata_kernels PUBLIC ${CMAKE_DL_LIBS})
+    endif()
+    add_library(strata_kvc SHARED src/kernels/cuda/kvc_lib.cu src/kernels/cuda/qsa_decode_attn.cu
+                                  src/kernels/cuda/qsa_prompt_attn.cu)
+    target_compile_definitions(strata_kvc PRIVATE $<TARGET_PROPERTY:strata_kernels,COMPILE_DEFINITIONS> STRATA_KVC_LIB=1)
+    target_compile_options(strata_kvc PRIVATE $<TARGET_PROPERTY:strata_kernels,COMPILE_OPTIONS>)
+    target_include_directories(strata_kvc PRIVATE $<TARGET_PROPERTY:strata_kernels,INCLUDE_DIRECTORIES>
+                               ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(strata_kvc PROPERTIES CUDA_RUNTIME_LIBRARY Static POSITION_INDEPENDENT_CODE ON
+                          CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden)
+    if(TARGET CUDA::cuda_driver)
+      target_link_libraries(strata_kvc PRIVATE CUDA::cuda_driver)
+    endif()
+    add_dependencies(strata_kernels strata_kvc)
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)

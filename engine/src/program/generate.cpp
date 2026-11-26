@@ -292,6 +292,9 @@ static QlPcieAuto& ql_pcie_auto() {
 #endif
 #include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#include "strata/kernels/kvc_lib.hpp"   // QuantLab (11/26, C5): strata_kvc
+#endif
 #include "strata/core/progress.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/core/gpu_pause_time.hpp"
@@ -8703,6 +8706,19 @@ int main(int argc, char** argv) {
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::qsa_set_kv_chunked(chunks, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (chunks) {   // QuantLab (11/26, C5): CUDA keeps the chunked K/V's attention kernels in strata_kvc (kvc_lib.hpp); opened
+                            // now, before the session's K/V, the expert cache and any graph, so its kernels' VRAM is counted first
+                std::string kerr;
+                int kdev = 0;
+                (void) cudaGetDevice(&kdev);
+                if (!strata::kernels::kvc_lib::open(kdev, kerr)) {
+                    std::fprintf(stderr, "strata generate: QuantLab: the chunked K/V (STRATA_QL_KV_CHUNKS=1) needs its attention "
+                                         "kernels: %s\n", kerr.c_str());
+                    return 1;
+                }
+            }
+#endif
             strata::core::ExpertCache::set_vmm(on);
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
