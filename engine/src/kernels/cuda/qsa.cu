@@ -421,8 +421,25 @@ __global__ void kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
     const long long src = row * (long long) per + q;
     const long long dst = (id * kv_heads + h) * (long long) per + q;
+    // QuantLab (11/26, C5): a masked cell (page -1: a block the K/V streaming could not make resident) gathers zeros
+    // and reads nothing - before, the flat pools read before their pool there and a chunked state before chunk 0's
+    // block (undefined bytes; the decode attention masks the cell).  Every cell with a page: as before.
+    if (page < 0) {
+        reinterpret_cast<uint2*>(k_scratch)[dst] = make_uint2(0u, 0u);
+        reinterpret_cast<uint2*>(v_scratch)[dst] = make_uint2(0u, 0u);
+        return;
+    }
     reinterpret_cast<uint2*>(k_scratch)[dst] = reinterpret_cast<const uint2*>(kvc_rt(k_pool, ch, ch.a_k, row))[src];
     reinterpret_cast<uint2*>(v_scratch)[dst] = reinterpret_cast<const uint2*>(kvc_rt(v_pool, ch, ch.a_v, row))[src];
+}
+
+// QuantLab (11/26): native_flash_attn_short_step's additive mask of the selection (qsa_page_mask_step): 0 for a cell with a
+// page, -inf for a masked one (page -1) and past the width.  One block of 256.
+__global__ void qsa_page_mask_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ table,
+                                     const int32_t* __restrict__ step, int page_size, uint16_t* __restrict__ mask) {
+    const int j = threadIdx.x;
+    const long long width = (long long) __ldg(step + kStepWidth);
+    mask[j] = (j < width && table[ids[j] / page_size] >= 0) ? (uint16_t) 0u : (uint16_t) 0xFC00u;
 }
 
 // ================= 6. qsa_attend =================
@@ -441,7 +458,8 @@ __device__ __forceinline__ float warp_sum(float v) {
 __global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k_scratch,
                                   const uint16_t* __restrict__ v_scratch, const int32_t* __restrict__ step,
                                  int n_head, int n_head_kv, int head_dim,
-                                 float* __restrict__ attn, float* __restrict__ weights) {
+                                 float* __restrict__ attn, float* __restrict__ weights,
+                                 const int32_t* __restrict__ ids, const int32_t* __restrict__ table, int page_size) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     extern __shared__ float s_w[];       // CAPACITY floats (scores, then weights) + 32 for the reductions
     float* red = s_w;                    // red[0..31] live past the scores/weights: see the launch
@@ -462,6 +480,8 @@ __global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* _
     const int lane = d & 31, wid = d >> 5, nwarp = (int) ((blockDim.x + 31) >> 5);
 
     for (long long j = d; j < n_ids; j += blockDim.x) {
+        // QuantLab (11/26): a cell of page -1 (masked: its gathered rows are zeros) as the decode attention masks it
+        if (table != nullptr && table[ids[j] / page_size] < 0) { w[j] = -FLT_MAX; continue; }
         const uint16_t* krow = k_scratch + (j * n_head_kv + kv) * head_dim;
         float acc = 0.0f;
         for (int i = 0; i < head_dim; ++i) acc += h2f(krow[i]) * q[(size_t) h * head_dim + i];
@@ -657,9 +677,18 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
     if (stream == nullptr) check_sync("kv_gather");
 }
 
+void qsa_page_mask_step(const int32_t* ids, const int32_t* page_table, const int32_t* step, const QsaShapes& s,
+                        uint16_t* mask, void* stream) {
+    validate(s, "qsa_page_mask");
+    if (ids == nullptr || page_table == nullptr || step == nullptr || mask == nullptr) fail("qsa_page_mask: a buffer is null");
+    qsa_page_mask_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(ids, page_table, step, (int) s.page_size, mask);
+    check_launch("qsa_page_mask");
+    if (stream == nullptr) check_sync("qsa_page_mask");
+}
+
 void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* v_scratch,
                      const int32_t* step, int64_t max_ids, const QsaShapes& s, float* attn, float* weights,
-                     void* stream) {
+                     void* stream, const int32_t* ids, const int32_t* page_table) {
     validate(s, "qsa_attend");
     if (step == nullptr) fail("qsa_attend: step is null");
     if (max_ids <= 0) fail("qsa_attend: max_ids must be positive");
@@ -692,7 +721,8 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
         s_configured = smem;
     }
     qsa_attend_kernel<<<(unsigned) s.n_head, (unsigned) s.head_dim, smem, (cudaStream_t) stream>>>(
-        q, k_scratch, v_scratch, step, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, attn, weights);
+        q, k_scratch, v_scratch, step, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, attn, weights,
+        ids, ids != nullptr ? page_table : nullptr, (int) s.page_size);
     check_launch("qsa_attend");
     if (stream == nullptr) check_sync("qsa_attend");
 }

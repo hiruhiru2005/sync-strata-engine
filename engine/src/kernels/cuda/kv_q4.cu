@@ -168,6 +168,15 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
     const int cell = ids[id];
     const long long page = (long long) table[cell / page_size];
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+    // QuantLab (11/26, C5): a masked cell (page -1: a block the K/V streaming could not make resident) gathers zeros
+    // and reads nothing - before, the flat pools read before their pool there and a chunked state before chunk 0's
+    // block (undefined bytes; the decode attention masks the cell).  Every cell with a page: as before.
+    if (page < 0) {
+        const long long dz = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
+        k_scratch[dz] = 0;
+        v_scratch[dz] = 0;
+        return;
+    }
 
     const block_q4_0* k_blk = reinterpret_cast<const block_q4_0*>(kvc_rt(k_q4, ch, ch.a_k, row) + row * bytes_per_head) + b;
     const block_q4_0* v_blk = reinterpret_cast<const block_q4_0*>(kvc_rt(v_q4, ch, ch.a_v, row) + row * bytes_per_head) + b;

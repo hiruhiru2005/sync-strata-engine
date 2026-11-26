@@ -420,6 +420,7 @@ struct QsaBuffers {
     float* attn32 = nullptr;
     uint8_t* attn_q8k = nullptr;
     float* attn_scratch = nullptr;   ///< plan v0.3 P3: split-K decode attention partials
+    uint16_t* attn_mask = nullptr;   ///< QuantLab (11/26): 256 fp16, native_flash_attn_short_step's mask of the selection
 };
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells);

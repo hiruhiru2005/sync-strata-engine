@@ -93,6 +93,15 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
     const int cell = ids[id];
     const long long page = (long long) table[cell / page_size];
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+    // QuantLab (11/26, C5): a masked cell (page -1: a block the K/V streaming could not make resident) gathers zeros
+    // and reads nothing - before, the flat pools read before their pool there and a chunked state before chunk 0's
+    // block (undefined bytes; the decode attention masks the cell).  Every cell with a page: as before.
+    if (page < 0) {
+        const long long dz = (id * kv_heads + h) * (long long) per + q4;
+        reinterpret_cast<ushort4*>(k_scratch)[dz] = make_ushort4(0, 0, 0, 0);
+        reinterpret_cast<ushort4*>(v_scratch)[dz] = make_ushort4(0, 0, 0, 0);
+        return;
+    }
     const int d = q4 * 4;
     const int groups = head_dim / KV_Q8_GROUP;
     const float ks = f32_from_f16(kvc_rt(k_scale, ch, ch.a_ks, row)[row * groups + d / KV_Q8_GROUP]);
@@ -137,6 +146,15 @@ __global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const i
     const int cell = ids[id];
     const long long page = (long long) table[cell / page_size];
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+    // QuantLab (11/26, C5): a masked cell (page -1: a block the K/V streaming could not make resident) gathers zeros
+    // and reads nothing - before, the flat pools read before their pool there and a chunked state before chunk 0's
+    // block (undefined bytes; the decode attention masks the cell).  Every cell with a page: as before.
+    if (page < 0) {
+        const long long dz = (id * kv_heads + h) * (long long) per + q8;
+        reinterpret_cast<uint4*>(k_scratch)[dz] = make_uint4(0u, 0u, 0u, 0u);
+        reinterpret_cast<uint4*>(v_scratch)[dz] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
     const int d = q8 * 8;                    // 8 divides KV_Q8_GROUP, so all 8 values share the group's scale
     const int groups = head_dim / KV_Q8_GROUP;
     const float ks = f32_from_f16(kvc_rt(k_scale, ch, ch.a_ks, row)[row * groups + d / KV_Q8_GROUP]);

@@ -360,9 +360,17 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
 
 /// `max_ids` must be at least the largest selection the geometry can produce, because it sizes the SHARED
 /// memory the softmax works in.
+/// QuantLab (11/26): with `ids` and `page_table` (the selection and the state's page table), a selected cell whose page is
+/// -1 (a block the K/V streaming could not make resident; its gathered rows are zeros) is masked - score -FLT_MAX,
+/// weight 0 - as the decode attention masks it.  Without them, as before.
 void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* v_scratch,
                      const int32_t* step, int64_t max_ids, const QsaShapes& s, float* attn, float* weights,
-                     void* stream);
+                     void* stream, const int32_t* ids = nullptr, const int32_t* page_table = nullptr);
+/// QuantLab (11/26): native_flash_attn_short_step's additive mask for the selection: mask[j] = 0 for a selected cell with a
+/// page, -inf (fp16 0xFC00) for one of page -1, j < step[kStepWidth] (<= 256); the rest -inf (the adapter does not read
+/// them).  `mask` holds 256 fp16.  One launch, graph-capturable.
+void qsa_page_mask_step(const int32_t* ids, const int32_t* page_table, const int32_t* step, const QsaShapes& s,
+                        uint16_t* mask, void* stream);
 
 struct KvHostPools;   // kv_stream.hpp
 

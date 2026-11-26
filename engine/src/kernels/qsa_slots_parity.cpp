@@ -66,6 +66,9 @@ struct Slot {
 };
 bool g_chunks = false;          // `chunks`: every case also runs on the chunked copies, which must match bit for bit
 int64_t g_chunk_cells = 256;    // STRATA_QL_KV_CHUNK_CELLS (small: many chunks inside one selection)
+int64_t g_masked = 0;           // the selected cells of masked pages the gather check met (their rows must be zeros)
+double g_att_em = 0, g_att_eu = 0;   // qsa_attend on those rows against the decode attention: masked / unmasked (max rel.)
+int64_t g_att_rows = 0;
 
 // the flat array of `a` (K, V, K scales, V scales as kv_chunks.hpp orders them)
 const uint8_t* flat_of(const k::QsaAttnPools& p, int a) {
@@ -343,9 +346,53 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
                 k::kv_gather_q4_step(c.v_q4, c.v_q4, c.page_table, ids, st, cap, s, g[3], g[3], nullptr, &chv);
             }
             ck(cudaDeviceSynchronize());
-            if (std::memcmp(down(g[0], sh).data(), down(g[2], sh).data(), sh * 2) ||
-                std::memcmp(down(g[1], sh).data(), down(g[3], sh).data(), sh * 2))
-                fail("gather differs", t);
+            {   // every gathered row bit for bit; a masked cell's (page -1, as make_slot plants a few) zeros on both copies
+                // (QuantLab 11/26: the gathers read nothing for it; before, the flat pools read before their pool there)
+                const int64_t nid = steps[(size_t) t * k::kStepCount + k::kStepWidth];
+                const std::vector<int32_t> hid = down(ids, (size_t) cap);
+                const std::vector<int32_t> hpt = down(sl.page_table, (size_t) (kMaxCells / s.page_size));
+                const size_t per_id = (size_t) (s.n_head_kv * HD);
+                const std::vector<uint16_t> f0 = down(g[0], sh), f1 = down(g[1], sh), c0 = down(g[2], sh), c1 = down(g[3], sh);
+                bool same = true, zero = true;
+                for (int64_t i = 0; i < nid && i < cap; ++i) {
+                    const size_t o = (size_t) i * per_id;
+                    if (hpt[(size_t) (hid[(size_t) i] / s.page_size)] < 0) {
+                        ++g_masked;
+                        for (size_t j = 0; j < per_id; ++j)
+                            zero = zero && f0[o + j] == 0 && f1[o + j] == 0 && c0[o + j] == 0 && c1[o + j] == 0;
+                    }
+                    same = same && std::memcmp(f0.data() + o, c0.data() + o, per_id * 2) == 0 &&
+                           std::memcmp(f1.data() + o, c1.data() + o, per_id * 2) == 0;
+                }
+                if (!same) fail("gather differs", t);
+                else if (!zero) fail("a masked cell's gathered row is not zero", t);
+                // the gather path's attention (qsa_attend: --no-fast-attn) on a row that met a masked cell, with the
+                // masked cells masked (QuantLab 11/26: ids + page table) and without, against the decode attention
+                int64_t row_masked = 0;
+                for (int64_t i = 0; i < nid && i < cap; ++i) row_masked += hpt[(size_t) (hid[(size_t) i] / s.page_size)] < 0 ? 1 : 0;
+                if (cok && row_masked > 0) {
+                    float *pm = nullptr, *pu = nullptr;
+                    ck(cudaMalloc(&pm, (size_t) (NH * HD) * 4));
+                    ck(cudaMalloc(&pu, (size_t) (NH * HD) * 4));
+                    k::qsa_attend_step(d_qcur + t * NH * HD, g[0], g[1], st, cap, s, pm, nullptr, nullptr, ids, sl.page_table);
+                    k::qsa_attend_step(d_qcur + t * NH * HD, g[0], g[1], st, cap, s, pu, nullptr, nullptr);
+                    ck(cudaDeviceSynchronize());
+                    const std::vector<float> hm = down(pm, (size_t) (NH * HD)), hu = down(pu, (size_t) (NH * HD));
+                    double em = 0, eu = 0, mag = 0;
+                    for (size_t j = 0; j < hm.size(); ++j) {
+                        const double ref = a0[(size_t) (t * NH * HD) + j];
+                        em = std::max(em, std::fabs((double) hm[j] - ref));
+                        eu = std::max(eu, std::fabs((double) hu[j] - ref));
+                        mag = std::max(mag, std::fabs(ref));
+                    }
+                    g_att_em = std::max(g_att_em, em / (mag + 1e-9));
+                    g_att_eu = std::max(g_att_eu, eu / (mag + 1e-9));
+                    ++g_att_rows;
+                    if (!(em < eu)) fail("qsa_attend with the masked cells masked is not closer to the decode attention", t);
+                    ck(cudaFree(pm));
+                    ck(cudaFree(pu));
+                }
+            }
             // the appends: one new cell at the row's last position into both, then every array equal
             std::vector<float> kv((size_t) (s.n_head_kv * HD) * 2);
             for (auto& v : kv) v = nd(r);
@@ -420,5 +467,9 @@ int main(int argc, char** argv) {
                 std::getenv("STRATA_ATTN_LANECELL") ? ", lane-cell" : "", skipped,
                 g_chunks ? "; the chunked copies (decode / slots / prompt attention, gathers, appends) bitwise the flat pools'"
                          : "");
+    if (g_chunks)
+        std::printf("  (the gathers met %lld selected cells of masked pages: zeros on the flat pools and the chunked copies;\n"
+                    "   qsa_attend on the %lld rows that met one, against the decode attention: max rel. error %.2e with them\n"
+                    "   masked, %.2e without)\n", (long long) g_masked, (long long) g_att_rows, g_att_em, g_att_eu);
     return 0;
 }
