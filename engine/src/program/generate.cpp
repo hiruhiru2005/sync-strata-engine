@@ -1311,6 +1311,10 @@ static QlShortRead g_ql_sr;
 // watchdog even on a card that is not full any more - the redo of a window released on a full card can stall the
 // same way after the expert cache gave VRAM back (vq12, 11/18)
 static std::atomic<int64_t> g_ql_redo_armed_ms{0};
+// QuantLab (11/27, engine 2, v3 R1): the verify window in flight reads the prompt (read_windows) - its heartbeat comes at its
+// end only, and a cold expert read from a slow drive keeps it silent: the soft release takes it only on a full card with the
+// file tier quiet (the watchdog).  Here, not in Progress: only this file reads and writes it.
+static std::atomic<bool> g_ql_prompt_window{false};
 
 static int64_t ql_kv_loan_min_chunk() {
     static const int64_t c = [] {
@@ -18174,6 +18178,8 @@ int main(int argc, char** argv) {
                     auto io_since = since;
                     uint64_t io_last = file_tier_activity();
                     auto io_active_at = since;   // the last second the file tier was busy
+                    // (11/27 v3 R1) the last second the file tier was busy within a silent stretch, not reset by a heartbeat
+                    auto io_seen_at = since - std::chrono::hours(1);
                     bool io_noted = false;
                     bool redo_done = false;   // QuantLab (11/18): the soft release ran for this silent stretch
                     // QuantLab (11/27) STRATA_WATCHDOG_FIRST_S: the allowance holds until a busy stretch of limit0 s or more ends
@@ -18201,7 +18207,21 @@ int main(int argc, char** argv) {
                             const bool armed = strata::core::progress_now_ms() < g_ql_redo_armed_ms.load();
                             // QuantLab (11/27, engine 2): not a window that cannot run again (a one-token window that commits
                             // itself): released, its request fails; it waits for its flags instead (verify.cpp verify_wait_s)
-                            if ((full || redo_test || armed) && !p.no_redo.load(std::memory_order_relaxed)) {
+                            // QuantLab (11/27, engine 2, v3 R1 - engine 3's review): a prompt window (read_windows) is let go
+                            // only while the card is full now (not in the 30 s after a release) and the file tier has been
+                            // quiet for 10 s: its heartbeat comes at its end only, so one reading cold experts from a slow
+                            // drive is slow, not stuck - released three times, its request would fail (v2 waited for it)
+                            const bool pw = g_ql_prompt_window.load(std::memory_order_relaxed);
+                            const bool io_quiet = !pw || (now - io_seen_at >= std::chrono::seconds(10) &&
+                                                          file_tier_activity() < io_last + 16);
+                            const bool let_go = pw ? (full || redo_test) && io_quiet : (full || redo_test || armed);
+                            if (pw && (full || redo_test || armed) && !io_quiet && !p.no_redo.load(std::memory_order_relaxed)) {
+                                static int said = 0;
+                                if (said++ < 3)
+                                    std::fprintf(stderr, "strata serve: QuantLab: a prompt window has not moved for %d s, but the "
+                                                         "file tier is being read: not released (it is slow, not stuck)\n", redo_s);
+                            }
+                            if (let_go && !p.no_redo.load(std::memory_order_relaxed)) {
                                 redo_done = true;
                                 g_ql_redo_armed_ms.store(strata::core::progress_now_ms() + 30000);
                                 std::fprintf(stderr, "strata serve: QuantLab: a verify window has not moved for %d s (%s; %s): "
@@ -18217,7 +18237,7 @@ int main(int argc, char** argv) {
                         }
                         {   // sampled every second, also during the first `limit` seconds, so a busy file tier is seen
                             const uint64_t a = file_tier_activity();
-                            if (a >= io_last + 16) io_active_at = now;   // 16 = faults + MiB read in a second: busy
+                            if (a >= io_last + 16) io_active_at = io_seen_at = now;   // 16 = faults + MiB read in a second: busy
                             io_last = a;
                         }
                         int64_t full_mib = -1;   // QuantLab (11/18): the card's free VRAM when the full-card rule fired
@@ -22749,6 +22769,7 @@ int main(int argc, char** argv) {
                     drive.d.failed = false;
                     if (tail_redo && !drive.d.usage.empty()) tail_usage.assign(drive.d.usage.begin(), drive.d.usage.end());
                     ver.set_redo_ok(tail_redo);   // (v3) released at 20 s: run again below
+                    g_ql_prompt_window.store(true, std::memory_order_relaxed);   // (R1) the watchdog's rule
                     bool w_ok = ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) && !drive.d.failed;
                     for (int redo = 1; !w_ok && redo <= 2 && tail_redo && ver.was_released() && ver.redo_safe(T); ++redo) {
                         if (!settle_released(e)) break;
@@ -22763,6 +22784,7 @@ int main(int argc, char** argv) {
                         w_ok = ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) && !drive.d.failed;
                     }
                     ver.set_redo_ok(false);
+                    g_ql_prompt_window.store(false, std::memory_order_relaxed);
                     if (!w_ok) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;

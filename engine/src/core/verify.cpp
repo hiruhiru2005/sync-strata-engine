@@ -5139,7 +5139,22 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
         uint32_t* expect = flag;
         if (g_test_flagb_target.compare_exchange_strong(expect, nullptr)) {
             std::fprintf(stderr, "strata verify: STRATA_TEST_FLAGB_DELAY: flag B waits %lld ms\n", (long long) g_test_flagb.second);
-            std::this_thread::sleep_for(std::chrono::milliseconds(g_test_flagb.second));
+            // (11/27 v3 R1) STRATA_TEST_FLAGB_READ=<file>: the wait reads that file (8 MiB every 200 ms, from its start) -
+            // a window slow on a drive, not stuck: the file tier's activity moves (the watchdog's R1 rule)
+            const char* rd = std::getenv("STRATA_TEST_FLAGB_READ");
+            std::FILE* rf = rd != nullptr ? std::fopen(rd, "rb") : nullptr;
+            const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_test_flagb.second);
+            std::vector<char> rbuf(rf != nullptr ? (size_t) 8 << 20 : 0);
+            long long rmib = 0;
+            while (std::chrono::steady_clock::now() < t_end) {
+                if (rf != nullptr && std::fread(rbuf.data(), 1, rbuf.size(), rf) == rbuf.size()) rmib += 8;
+                std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(
+                    std::chrono::milliseconds(200), t_end - std::chrono::steady_clock::now()));
+            }
+            if (rf != nullptr) {
+                std::fclose(rf);
+                std::fprintf(stderr, "strata verify: STRATA_TEST_FLAGB_READ: %lld MiB read during the wait\n", rmib);
+            }
         }
     }
     strata::core::flag_raise_max(flag, value);
