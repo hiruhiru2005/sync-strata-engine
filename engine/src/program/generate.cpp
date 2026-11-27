@@ -578,6 +578,189 @@ static void df2_tap_dump(const float* dev, int64_t rows, int64_t pos0, int64_t f
     }
 }
 
+// QuantLab (11/27, engine 1): STRATA_QL_THINK_NO_EOS (on by default, =0 turns it off: the person's OK 11/27) - no stop token
+// between </think> and the answer's first non-blank
+// token.  A stop token there ends the reply with no answer, and serve's reasoning_close_retry cannot help: its parser
+// has already left the thinking at </think>.  Such a stop token is replaced by its row's most likely other token
+// (whatever the temperature) and the window is cut after it, as a rejected draft cuts it; at most 4 times a reply.
+// Every other window is untouched, so a reply without that stop token is the same, byte for byte.
+// The tokens come from the model's own vocabulary, read once from the GGUF the engine was given (--native's first shard):
+// </think> by its text, the blank tokens (whitespace only, in the GPT-2 byte alphabet or SentencePiece's), and the stop
+// tokens = --eos-ids plus the file's tokenizer.ggml.eos_token_id / eot_token_id.  No vocabulary, or no </think> in
+// it: the switch does nothing.  (Not in the --batch loop nor the Qwen3.6 GGUF engine (src/qwen35): 0.2.0 starts neither.)
+struct ThinkVocab {
+    bool ok = false;
+    int64_t think_end = -1;
+    std::vector<int32_t> blank;   // sorted
+    std::vector<int64_t> stops;
+};
+// one GGUF's tokenizer marks: a plain reader of its header (the strata reader keeps 64 items of an array)
+static ThinkVocab think_vocab_read(const std::string& path, std::string& why) {
+    ThinkVocab tv;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) { why = "cannot open " + path; return tv; }
+    struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
+    std::setvbuf(f, nullptr, _IOFBF, 1 << 20);
+#if defined(_WIN32)
+    auto seek = [&](int64_t n) { return _fseeki64(f, (long long) n, SEEK_CUR) == 0; };
+#else
+    auto seek = [&](int64_t n) { return fseeko(f, (off_t) n, SEEK_CUR) == 0; };
+#endif
+    auto rd = [&](void* p, size_t n) { return std::fread(p, 1, n, f) == n; };
+    auto u32 = [&](uint32_t& v) { return rd(&v, 4); };
+    auto u64 = [&](uint64_t& v) { return rd(&v, 8); };
+    auto str = [&](std::string& s) {
+        uint64_t n = 0;
+        if (!u64(n) || n > (1u << 26)) return false;
+        s.resize((size_t) n);
+        return n == 0 || rd(&s[0], (size_t) n);
+    };
+    static const size_t kSz[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};   // GGUF value types 0..12 (8 string, 9 array)
+    // skips one value of type t (strings read, arrays walked); reads a number into *num when asked
+    std::function<bool(uint32_t, uint64_t*)> skip = [&](uint32_t t, uint64_t* num) -> bool {
+        if (t == 8) { std::string s; return str(s); }
+        if (t == 9) {
+            uint32_t et = 0; uint64_t n = 0;
+            if (!u32(et) || !u64(n) || et > 12) return false;
+            if (et != 8 && et != 9) return seek((int64_t) (n * kSz[et]));
+            for (uint64_t i = 0; i < n; ++i) if (!skip(et, nullptr)) return false;
+            return true;
+        }
+        if (t > 12) return false;
+        uint64_t v = 0;
+        if (!rd(&v, kSz[t])) return false;
+        if (num) *num = v;
+        return true;
+    };
+    char magic[4];
+    uint32_t ver = 0; uint64_t nt = 0, nkv = 0;
+    if (!rd(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 || !u32(ver) || ver < 2 || !u64(nt) || !u64(nkv)) {
+        why = path + " is no GGUF v2+";
+        return tv;
+    }
+    std::vector<std::string> toks;
+    std::string model;
+    uint64_t eos = UINT64_MAX, eot = UINT64_MAX;
+    for (uint64_t k = 0; k < nkv; ++k) {
+        std::string key; uint32_t t = 0;
+        if (!str(key) || !u32(t)) { why = "a bad metadata key in " + path; return tv; }
+        if (key == "tokenizer.ggml.tokens" && t == 9) {
+            uint32_t et = 0; uint64_t n = 0;
+            if (!u32(et) || !u64(n) || et != 8 || n > (1u << 24)) { why = "a bad tokenizer.ggml.tokens in " + path; return tv; }
+            toks.resize((size_t) n);
+            for (auto& s : toks) if (!str(s)) { why = "a short tokenizer.ggml.tokens in " + path; return tv; }
+        } else if (key == "tokenizer.ggml.model" && t == 8) {
+            if (!str(model)) { why = "a bad tokenizer.ggml.model"; return tv; }
+        } else if (!skip(t, key == "tokenizer.ggml.eos_token_id" ? &eos : key == "tokenizer.ggml.eot_token_id" ? &eot : nullptr)) {
+            why = "a bad metadata value (" + key + ") in " + path;
+            return tv;
+        }
+    }
+    if (toks.empty()) { why = "no tokenizer.ggml.tokens in " + path; return tv; }
+    // a token's text is blank: every code point a space / newline / tab / CR, as text, in the GPT-2 byte alphabet
+    // (U+0120 U+010A U+0109 U+010D) or SentencePiece's (U+2581, <0x0A> <0x09> <0x0D> <0x20>)
+    auto blank = [&](const std::string& s) {
+        if (s.empty()) return false;
+        if (model == "llama" && (s == "<0x0A>" || s == "<0x09>" || s == "<0x0D>" || s == "<0x20>")) return true;
+        for (size_t i = 0; i < s.size();) {
+            const unsigned char c = (unsigned char) s[i];
+            uint32_t cp = 0; int len = 1;
+            if (c < 0x80) cp = c;
+            else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) { cp = ((c & 0x1Fu) << 6) | ((unsigned char) s[i + 1] & 0x3Fu); len = 2; }
+            else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+                cp = ((c & 0x0Fu) << 12) | (((unsigned char) s[i + 1] & 0x3Fu) << 6) | ((unsigned char) s[i + 2] & 0x3Fu);
+                len = 3;
+            } else return false;
+            const bool ws = cp == 0x20 || cp == 0x0A || cp == 0x09 || cp == 0x0D ||
+                            (model == "gpt2" && (cp == 0x120 || cp == 0x10A || cp == 0x109 || cp == 0x10D)) ||
+                            (model == "llama" && cp == 0x2581);
+            if (!ws) return false;
+            i += (size_t) len;
+        }
+        return true;
+    };
+    for (size_t i = 0; i < toks.size(); ++i) {
+        if (toks[i] == "</think>" && tv.think_end < 0) tv.think_end = (int64_t) i;
+        if (blank(toks[i])) tv.blank.push_back((int32_t) i);
+    }
+    if (tv.think_end < 0) { why = "no </think> in the vocabulary of " + path; return tv; }
+    if (eos < toks.size()) tv.stops.push_back((int64_t) eos);
+    if (eot < toks.size()) tv.stops.push_back((int64_t) eot);
+    tv.ok = true;
+    return tv;
+}
+struct ThinkGap {
+    const ThinkVocab* v = nullptr;   // the switch and a vocabulary with </think>
+    bool gap = false;                // the last token is </think> or a blank one after it
+    int fixes = 0;
+    bool blank(int64_t t) const { return std::binary_search(v->blank.begin(), v->blank.end(), (int32_t) t); }
+    bool stop(int64_t t) const { return std::find(v->stops.begin(), v->stops.end(), t) != v->stops.end(); }
+};
+// the state at the start of a reply: from the prompt's tail (a prompt that ends "</think>\n\n" - thinking off, or
+// serve's reasoning_close_retry - has its answer next).  The vocabulary is read at the first request with the switch.
+static ThinkGap think_gap_start(const std::vector<int64_t>& ids, const std::string& gguf, const std::vector<int64_t>& eos_ids,
+                                int64_t vocab) {
+    static const bool sw = [] {
+        const char* e = std::getenv("STRATA_QL_THINK_NO_EOS");
+        return e == nullptr || e[0] != '0';   // on unless =0
+    }();
+    ThinkGap g;
+    if (!sw) return g;
+    static const ThinkVocab tv = [&] {
+        std::string why;
+        ThinkVocab r = gguf.empty() ? ThinkVocab{} : think_vocab_read(gguf, why);
+        if (gguf.empty()) why = "no GGUF (--native) to read the vocabulary from";
+        if (r.ok && r.think_end >= vocab) { r.ok = false; why = "</think> lies past the model's vocabulary"; }
+        if (r.ok) {
+            for (const int64_t e : eos_ids)
+                if (std::find(r.stops.begin(), r.stops.end(), e) == r.stops.end()) r.stops.push_back(e);
+            std::string s;
+            for (const int64_t e : r.stops) s += " " + std::to_string((long long) e);
+            std::fprintf(stderr, "strata serve: QuantLab: STRATA_QL_THINK_NO_EOS: </think> is token %lld, %zu blank tokens, the stop "
+                                 "tokens%s (the vocabulary of %s)\n", (long long) r.think_end, r.blank.size(), s.c_str(), gguf.c_str());
+        } else {
+            std::fprintf(stderr, "strata serve: QuantLab: STRATA_QL_THINK_NO_EOS does nothing: %s\n", why.c_str());
+        }
+        return r;
+    }();
+    if (!tv.ok) return g;
+    g.v = &tv;
+    size_t k = ids.size();
+    while (k > 0 && g.blank(ids[k - 1])) --k;
+    g.gap = k > 0 && ids[k - 1] == tv.think_end;
+    return g;
+}
+// a window's outputs out[from..a] (out[from] follows the last token emitted): the new a - the row of a stop token in
+// the gap, its token replaced - or a unchanged; g is the state after out[a] either way
+static int think_gap_fix(ThinkGap& g, const strata::core::Verifier& v, int32_t* out, int from, int a) {
+    if (g.v == nullptr) return a;
+    for (int i = from; i <= a; ++i) {
+        const int64_t t = out[(size_t) i];
+        if (g.gap && g.fixes < 4 && g.stop(t)) {
+            static std::vector<float> row;
+            row.resize((size_t) v.vocab());
+            if (!v.copy_logits(i, row.data())) {
+                std::fprintf(stderr, "strata serve: QuantLab: STRATA_QL_THINK_NO_EOS: the row's logits could not be read: "
+                                     "the stop token stays\n");
+                g.v = nullptr;
+                return a;
+            }
+            for (const int64_t e : g.v->stops)
+                if (e >= 0 && e < (int64_t) row.size()) row[(size_t) e] = -INFINITY;
+            const int32_t r = (int32_t) (std::max_element(row.begin(), row.end()) - row.begin());
+            ++g.fixes;
+            std::fprintf(stderr, "strata serve: QuantLab: a stop token (%lld) right after </think> - the reply would have "
+                                 "had no answer: token %d instead (STRATA_QL_THINK_NO_EOS, %d of at most 4 in this reply)\n",
+                         (long long) t, (int) r, g.fixes);
+            out[(size_t) i] = r;
+            g.gap = r == g.v->think_end || g.blank(r);   // (still in the gap: a blank r leaves it open)
+            return i;
+        }
+        g.gap = t == g.v->think_end || (g.gap && g.blank(t));
+    }
+    return a;
+}
+
 // logprobs=K / allowed=...: one `LP` line for the token just emitted, from `ver`'s head
 // logits for the window row it came from (before sampling, penalties and temperature).
 // Format matches the SYCL port's LP line so one server-side reader serves both.
@@ -23671,6 +23854,8 @@ int main(int argc, char** argv) {
             size_t pen_gen0 = strata::kernels::penalty_window_from(consumed.size(), pen_prompt);
             if (req_pen_from >= 0 && !pen_prompt) pen_gen0 = std::min<size_t>(pen_gen0, (size_t) req_pen_from);   // a continued request: its reply began earlier
             const char* finish = "length";
+            ThinkGap think_gap = think_gap_start(ids, o.native_shards.empty() ? std::string() : o.native_shards.front(), o.eos_ids,
+                                                 ver.vocab());   // STRATA_QL_THINK_NO_EOS (on by default)
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
@@ -24306,6 +24491,9 @@ int main(int argc, char** argv) {
                     chain_kind = 0;
                     int a = 0;
                     while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
+                    // STRATA_QL_THINK_NO_EOS: a stop token right after </think> is replaced, the window cut after it
+                    // (as a rejected draft cuts it: B is off the path then, and undone below)
+                    a = think_gap_fix(think_gap, V1(A), outp.data(), 0, a);
                     if (stop_bound || hold_on)   // (a hold always bounds the commit: the server's next pass continues from it)
                         a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
                                                                hold_on ? req_hold_n : -1, req_hold_id, outp.data()),
@@ -25301,6 +25489,8 @@ int main(int argc, char** argv) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
+                // STRATA_QL_THINK_NO_EOS: a stop token right after </think> is replaced, the window cut after it
+                a = think_gap_fix(think_gap, ver, outv.data(), merged ? a : 0, a);
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
