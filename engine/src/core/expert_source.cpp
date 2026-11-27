@@ -7579,20 +7579,24 @@ void ql_pcie_layer_beta_add(double d) {
 // (gdi32's D3DKMTSetProcessSchedulingPriorityClass: 3 above normal, 4 high), each read back and printed.  Elsewhere: nothing.
 void ql_apply_priority() {
 #if defined(_WIN32)
-    auto pick = [](const char* name) -> int {   // 0 off, 1 above, 2 high
+    // QuantLab (11/27, Sync-Strata 0.2.0, m1127-use-coexist-prio) "below": the launcher's "use with other apps" setting lowers both
+    // (BELOW_NORMAL_PRIORITY_CLASS, and the GPU scheduling class 1 = below normal)
+    auto pick = [](const char* name) -> int {   // 0 off, 1 above, 2 high, -1 below
         const char* v = std::getenv(name);
         if (v == nullptr) return 0;
         const std::string s(v);
-        return s == "high" ? 2 : s == "above" ? 1 : 0;
+        return s == "high" ? 2 : s == "above" ? 1 : s == "below" ? -1 : 0;
     };
     const int cpu = pick("STRATA_QL_PRIO_CPU"), gpu = pick("STRATA_QL_PRIO_GPU");
-    if (cpu > 0) {
-        const BOOL ok = SetPriorityClass(GetCurrentProcess(), cpu == 2 ? HIGH_PRIORITY_CLASS : ABOVE_NORMAL_PRIORITY_CLASS);
+    auto word = [](int p) { return p == 2 ? "high" : p == 1 ? "above" : "below"; };
+    if (cpu != 0) {
+        const BOOL ok = SetPriorityClass(GetCurrentProcess(), cpu == 2 ? HIGH_PRIORITY_CLASS : cpu == 1 ? ABOVE_NORMAL_PRIORITY_CLASS
+                                                                                                     : BELOW_NORMAL_PRIORITY_CLASS);
         const DWORD now = GetPriorityClass(GetCurrentProcess());
         std::fprintf(stderr, "strata: QuantLab STRATA_QL_PRIO_CPU=%s: SetPriorityClass %s (error %lu), the class now 0x%lx\n",
-                     cpu == 2 ? "high" : "above", ok ? "ok" : "failed", ok ? 0ul : (unsigned long) GetLastError(), (unsigned long) now);
+                     word(cpu), ok ? "ok" : "failed", ok ? 0ul : (unsigned long) GetLastError(), (unsigned long) now);
     }
-    if (gpu > 0) {
+    if (gpu != 0) {
         typedef long (WINAPI* SetFn)(HANDLE, int);
         typedef long (WINAPI* GetFn)(HANDLE, int*);
         HMODULE g = LoadLibraryW(L"gdi32.dll");
@@ -7601,11 +7605,11 @@ void ql_apply_priority() {
         if (set == nullptr) {
             std::fprintf(stderr, "strata: QuantLab STRATA_QL_PRIO_GPU: gdi32 has no D3DKMTSetProcessSchedulingPriorityClass\n");
         } else {
-            const long st = set(GetCurrentProcess(), gpu == 2 ? 4 : 3);
+            const long st = set(GetCurrentProcess(), gpu == 2 ? 4 : gpu == 1 ? 3 : 1);   // 1 = D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL
             int back = -1;
             const long gst = get ? get(GetCurrentProcess(), &back) : -1;
             std::fprintf(stderr, "strata: QuantLab STRATA_QL_PRIO_GPU=%s: D3DKMTSetProcessSchedulingPriorityClass NTSTATUS 0x%08lx, "
-                                 "read back %d (NTSTATUS 0x%08lx)\n", gpu == 2 ? "high" : "above", (unsigned long) st, back,
+                                 "read back %d (NTSTATUS 0x%08lx)\n", word(gpu), (unsigned long) st, back,
                          (unsigned long) gst);
         }
     }
@@ -7617,15 +7621,30 @@ void ql_apply_priority() {
     // An ordinary user may lower nice only down to 20 - RLIMIT_NICE (0 on a stock Ubuntu: nothing allowed); the soft
     // limit is raised to the hard one first, the best value allowed is used, and a refusal is printed (output unchanged).
     // STRATA_QL_PRIO_GPU has no Linux counterpart.
-    auto pick = [](const char* name) -> int {   // 0 off, 1 above, 2 high
+    auto pick = [](const char* name) -> int {   // 0 off, 1 above, 2 high, -1 below (QuantLab 11/27)
         const char* v = std::getenv(name);
         if (v == nullptr) return 0;
         const std::string s(v);
-        return s == "high" ? 2 : s == "above" ? 1 : 0;
+        return s == "high" ? 2 : s == "above" ? 1 : s == "below" ? -1 : 0;
     };
     const int cpu = pick("STRATA_QL_PRIO_CPU");
-    if (pick("STRATA_QL_PRIO_GPU") > 0)
+    if (pick("STRATA_QL_PRIO_GPU") != 0)
         std::fprintf(stderr, "strata: QuantLab STRATA_QL_PRIO_GPU: no Linux counterpart (nothing changed)\n");
+    if (cpu < 0) {   // QuantLab (11/27, m1127-use-coexist-prio) "below": nice 5 on every thread and the session group (raising nice needs no limit)
+        int set = 0;
+        if (DIR* d = opendir("/proc/self/task")) {
+            while (dirent* e = readdir(d)) {
+                const int tid = std::atoi(e->d_name);
+                if (tid > 0 && setpriority(PRIO_PROCESS, (id_t) tid, 5) == 0) ++set;
+            }
+            closedir(d);
+        }
+        if (std::FILE* w = std::fopen("/proc/self/autogroup", "w")) {
+            std::fprintf(w, "%d", 5);
+            std::fclose(w);
+        }
+        std::fprintf(stderr, "strata: QuantLab STRATA_QL_PRIO_CPU=below: nice 5 on %d threads\n", set);
+    }
     if (cpu > 0) {
         const int want = cpu == 2 ? -10 : -5;
         int floor_nice = 0;   // the lowest nice this process may set

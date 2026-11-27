@@ -18153,8 +18153,18 @@ int main(int argc, char** argv) {
             const char* wredo = std::getenv("STRATA_QL_REDO_S");
             const int redo_s = strata::core::ql_window_redo_on() ? (wredo ? std::atoi(wredo) : 3) : 0;
             static const bool redo_test = [] { const char* v = std::getenv("STRATA_QL_REDO_TEST"); return v != nullptr && v[0] == '1'; }();
+            // QuantLab (11/27, Sync-Strata 0.2.0, m1127-stab-hddwatch) STRATA_WATCHDOG_FIRST_S=N (unset or 0: off): until the first
+            // LONG request has finished - one whose busy stretch lasted `limit` s or more - a silent step may take max(limit, N) s, and
+            // the file tier's allowance is max(io_limit, 10 N).  The first long request on a model kept on an HDD or a USB drive reads
+            // its experts from that drive and was ended by the 60 s rule; later requests find them in RAM and keep `limit`.  Short
+            // requests before it (the launcher's head warm-up) do not use the allowance up.  The launcher sets it for such drives.
+            const char* wfirst = std::getenv("STRATA_WATCHDOG_FIRST_S");
+            const int first_s = wfirst ? std::max(0, std::atoi(wfirst)) : 0;
+            if (limit > 0 && first_s > limit)
+                std::fprintf(stderr, "strata serve: QuantLab: STRATA_WATCHDOG_FIRST_S=%d: the watchdog waits up to %d s for a step "
+                                     "until the first long request has finished (then %d s)\n", first_s, first_s, limit);
             if (limit > 0)
-                std::thread([limit, io_limit, full_limit, redo_s] {
+                std::thread([limit0 = limit, io_limit0 = io_limit, full_limit, redo_s, first_s] {
                     strata::platform::name_this_thread("strata-watchdog");
                     strata::aux_cpus::pin_current_thread();
                     strata::core::Progress& p = strata::core::progress();
@@ -18165,11 +18175,23 @@ int main(int argc, char** argv) {
                     auto io_active_at = since;   // the last second the file tier was busy
                     bool io_noted = false;
                     bool redo_done = false;   // QuantLab (11/18): the soft release ran for this silent stretch
+                    // QuantLab (11/27) STRATA_WATCHDOG_FIRST_S: the allowance holds until a busy stretch of limit0 s or more ends
+                    bool first_done = first_s <= limit0, was_busy = false;
+                    auto busy_since = since;
                     for (;;) {
                         std::this_thread::sleep_for(std::chrono::seconds(1));
                         const auto now = std::chrono::steady_clock::now();
                         const uint64_t b = p.beats.load();
-                        if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; io_since = now; io_active_at = now; io_noted = false; io_last = file_tier_activity(); redo_done = false; continue; }
+                        const bool busy_now = p.busy.load();
+                        if (busy_now && !was_busy) busy_since = now;
+                        if (!busy_now && was_busy && !first_done && now - busy_since >= std::chrono::seconds(limit0)) {
+                            first_done = true;
+                            std::fprintf(stderr, "strata serve: QuantLab: the first long request has finished: the watchdog is back to %d s\n", limit0);
+                        }
+                        was_busy = busy_now;
+                        const int limit = first_done ? limit0 : std::max(limit0, first_s);
+                        const int io_limit = first_done ? io_limit0 : std::max(io_limit0, first_s * 10);
+                        if (!busy_now || b != last) { last = b; ticks_at = p.ticks.load(); since = now; io_since = now; io_active_at = now; io_noted = false; io_last = file_tier_activity(); redo_done = false; continue; }
                         if (redo_s > 0 && !redo_done && now - since >= std::chrono::seconds(redo_s) &&
                             stage_text().rfind("verify window", 0) == 0) {
                             size_t cb = 0;

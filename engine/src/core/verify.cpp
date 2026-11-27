@@ -944,6 +944,17 @@ void Verifier::diag(std::FILE* f) const {
     trace_dump(f);   // #649: STRATA_VERIFY_TRACE=1 only
 }
 
+// QuantLab (11/27, Sync-Strata 0.2.0, p-decode-fail-log D2): a failed window (never rang / timed out) leaves the handshake words in
+// strata-auto.log without STRATA_VERIFY_TRACE too - which flag the GPU waited for, from one user's log.  Called before the waits are
+// released (a timeout's err releases them).  With the trace on, that branch already writes diag and the trace dump.
+void Verifier::fail_note(const char* what, int64_t layer) const {
+    static std::atomic<int> n{0};
+    if (g_trace || n.fetch_add(1) >= 5) return;
+    std::fprintf(stderr, "strata verify: %s at layer %lld; the handshake words then:\n", what, (long long) layer);
+    diag(stderr);
+    std::fflush(stderr);
+}
+
 
 Verifier::~Verifier() {
 #if defined(STRATA_GPU_METAL)
@@ -4646,6 +4657,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 if (q != cudaErrorNotReady && *seq < want) {
                     trace_ev("NEVER-RANG", k, l, (int64_t) q);
                     trace_dump(stderr);
+                    fail_note("never rang", l);   // QuantLab (11/27) D2
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                     return false;
@@ -4680,6 +4692,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     err = "verify: timed out at layer " + std::to_string(l) + released_note(drained);
                     return false;
                 }
+                fail_note("timed out", l);   // QuantLab (11/27) D2: before the waits are released
                 err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
                 return false;
             }
@@ -6548,12 +6561,14 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
                 last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
+                    fail_note("never rang (batch)", l);   // QuantLab (11/27) D2
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                     return false;
                 }
             }
             if (now - a > std::chrono::seconds(20)) {
+                fail_note("timed out (batch)", l);   // QuantLab (11/27) D2
                 err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
                 return false;
             }
@@ -6828,12 +6843,14 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
             const OnDevice on_device(device_);
             const cudaError_t q = cudaStreamQuery(cs_);
             if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < (uint32_t) (k + 1)) {
+                fail_note("never rang (batch stage)", lb_ + k);   // QuantLab (11/27) D2
                 err = "verify batch: layer " + std::to_string(lb_ + k) + " never rang (" +
                       (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                 b_running_ = false;
                 return -1;
             }
             if (now - last_ring() > std::chrono::seconds(20)) {
+                fail_note("timed out (batch stage)", lb_ + k);   // QuantLab (11/27) D2
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + k) +
                       released_note(release_gpu_waits(5000));
                 b_running_ = false;
@@ -6851,12 +6868,14 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         if (now - last_ring() > std::chrono::milliseconds(2)) {
             const cudaError_t q = cudaStreamQuery(cs_);
             if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < (uint32_t) (b_k_ + 1)) {
+                fail_note("never rang (batch serve)", lb_ + b_k_);   // QuantLab (11/27) D2
                 err = "verify batch: layer " + std::to_string(lb_ + b_k_) + " never rang (" +
                       (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                 b_running_ = false;
                 return -1;
             }
             if (now - last_ring() > std::chrono::seconds(20)) {
+                fail_note("timed out (batch serve)", lb_ + b_k_);   // QuantLab (11/27) D2
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) +
                       released_note(release_gpu_waits(5000));
                 b_running_ = false;
@@ -7143,6 +7162,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
                 const cudaError_t q = cudaEventQuery(ev_done_);
                 if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < want) {
                     trace_ev("NEVER-RANG", fl_k_, l, (int64_t) q);
+                    fail_note("never rang", l);   // QuantLab (11/27) D2
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                     return -1;
@@ -7151,6 +7171,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             }
             if (now - fl_since_ms_ > 20000.0) {   // #267: no spin kernel may outlive the engine
                 trace_ev("TIMEOUT", fl_k_, l, 0);
+                fail_note("timed out", l);   // QuantLab (11/27) D2: before the waits are released
                 err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
                 return -1;
             }

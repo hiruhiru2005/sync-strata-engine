@@ -121,6 +121,9 @@ public:
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
+    /// QuantLab (11/27, Sync-Strata 0.2.0, p-decode-fail-log D2): a failed window's handshake words (diag) in the log without
+    /// STRATA_VERIFY_TRACE; host-mapped words only, no GPU work, at most 5 per process; nothing when the trace is on.
+    void fail_note(const char* what, int64_t layer) const;
     /// #649 (STRATA_VERIFY_TRACE=1, opt-in): the last windows' host-side handshake events and the GPU's breadcrumbs
     /// (in mapped memory, so they read while the GPU hangs).  Nothing when the trace is off.
     void trace_dump(std::FILE* f) const;
