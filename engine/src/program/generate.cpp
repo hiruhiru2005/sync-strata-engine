@@ -1315,6 +1315,9 @@ static std::atomic<int64_t> g_ql_redo_armed_ms{0};
 // end only, and a cold expert read from a slow drive keeps it silent: the soft release takes it only on a full card with the
 // file tier quiet (the watchdog).  Here, not in Progress: only this file reads and writes it.
 static std::atomic<bool> g_ql_prompt_window{false};
+// (11/27 v3 R1b) test hook STRATA_TEST_WATCHDOG_FULL=1: the stall watchdog takes the card as full (below 128 MiB free) - its
+// full-card rules (the soft release, STRATA_QL_STALL_FULL_S) on a card that has room.  A test only.
+static const bool g_ql_test_full = [] { const char* v = std::getenv("STRATA_TEST_WATCHDOG_FULL"); return v != nullptr && v[0] == '1'; }();
 
 static int64_t ql_kv_loan_min_chunk() {
     static const int64_t c = [] {
@@ -5103,10 +5106,14 @@ int main(int argc, char** argv) {
             const double gib = std::atof(next(a.c_str()));
             if (!(gib >= 0.0)) { std::fprintf(stderr, "strata generate: %s needs N >= 0\n", a.c_str()); return 2; }
             if (gib == 0.0) {
-                o.ssd_experts = true;
+                // QuantLab (11/27, engine 2; Issue #11): 0 = no RAM copy of the experts - those the VRAM cache does not hold are
+                // read from the mapped model files (--mmap-experts, #773's form).  (complete build, 11/30, the person: Sync's form
+                // as before the rebase - upstream's 0 also turns --ssd-experts on)
                 o.mmap_experts = true;
-                o.resident_cpu_experts = o.resident_pin = o.resident_soft = false;
                 o.resident_budget = 0;
+                o.resident_cpu_experts = o.resident_pin = o.resident_soft = false;
+                std::fprintf(stderr, "strata generate: --resident-budget-gib 0: no RAM copy of the experts (the ones not in "
+                                     "VRAM are read from the model files, as --mmap-experts; Sync's form, not --ssd-experts)\n");
             } else {
                 o.resident_budget = (uint64_t) (gib * 1073741824.0);
                 o.mmap_experts = o.resident_cpu_experts = true;
@@ -18203,7 +18210,7 @@ int main(int argc, char** argv) {
                         if (redo_s > 0 && !redo_done && now - since >= std::chrono::seconds(redo_s) &&
                             stage_text().rfind("verify window", 0) == 0) {
                             size_t cb = 0;
-                            const bool full = strata::core::card_free_bytes(cb) && (cb >> 20) < 128;
+                            const bool full = g_ql_test_full || (strata::core::card_free_bytes(cb) && (cb >> 20) < 128);
                             const bool armed = strata::core::progress_now_ms() < g_ql_redo_armed_ms.load();
                             // QuantLab (11/27, engine 2): not a window that cannot run again (a one-token window that commits
                             // itself): released, its request fails; it waits for its flags instead (verify.cpp verify_wait_s)
@@ -18244,8 +18251,18 @@ int main(int argc, char** argv) {
                         if (now - since < std::chrono::seconds(limit)) {
                             if (full_limit <= 0 || full_limit >= limit || now - since < std::chrono::seconds(full_limit)) continue;
                             size_t cb = 0;
-                            if (!strata::core::card_free_bytes(cb) || (cb >> 20) >= 128) continue;
-                            full_mib = (int64_t) (cb >> 20);
+                            if (!g_ql_test_full && (!strata::core::card_free_bytes(cb) || (cb >> 20) >= 128)) continue;
+                            // QuantLab (11/27, engine 2, v3 R1b - strata-desktop): the file tier read within the last 10 s of
+                            // this silent stretch - a step slow on a drive (a prompt window's cold experts), not the WDDM
+                            // stall: the full-card rule waits; the `limit` rule and the I/O allowance below still hold
+                            if (now - io_seen_at < std::chrono::seconds(10)) {
+                                static int said = 0;
+                                if (said++ < 3)
+                                    std::fprintf(stderr, "strata serve: QuantLab: no step finished for %d s on a full card, but the file "
+                                                         "tier is being read: not ended (STRATA_QL_STALL_FULL_S waits)\n", full_limit);
+                                continue;
+                            }
+                            full_mib = g_ql_test_full ? 0 : (int64_t) (cb >> 20);
                         }
                         if (full_mib < 0 && io_limit > limit && now - io_since < std::chrono::seconds(io_limit)) {
                             // a thrashing host has seconds with almost no reads (one thread waiting on one page while
