@@ -18192,13 +18192,16 @@ int main(int argc, char** argv) {
                         was_busy = busy_now;
                         const int limit = first_done ? limit0 : std::max(limit0, first_s);
                         const int io_limit = first_done ? io_limit0 : std::max(io_limit0, first_s * 10);
+                        p.watch_limit_s.store(limit, std::memory_order_relaxed);   // QuantLab (11/27, engine 2): verify_wait_s
                         if (!busy_now || b != last) { last = b; ticks_at = p.ticks.load(); since = now; io_since = now; io_active_at = now; io_noted = false; io_last = file_tier_activity(); redo_done = false; continue; }
                         if (redo_s > 0 && !redo_done && now - since >= std::chrono::seconds(redo_s) &&
                             stage_text().rfind("verify window", 0) == 0) {
                             size_t cb = 0;
                             const bool full = strata::core::card_free_bytes(cb) && (cb >> 20) < 128;
                             const bool armed = strata::core::progress_now_ms() < g_ql_redo_armed_ms.load();
-                            if (full || redo_test || armed) {
+                            // QuantLab (11/27, engine 2): not a window that cannot run again (a one-token window that commits
+                            // itself): released, its request fails; it waits for its flags instead (verify.cpp verify_wait_s)
+                            if ((full || redo_test || armed) && !p.no_redo.load(std::memory_order_relaxed)) {
                                 redo_done = true;
                                 g_ql_redo_armed_ms.store(strata::core::progress_now_ms() + 30000);
                                 std::fprintf(stderr, "strata serve: QuantLab: a verify window has not moved for %d s (%s; %s): "

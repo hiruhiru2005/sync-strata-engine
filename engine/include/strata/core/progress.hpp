@@ -25,6 +25,12 @@ struct Progress {
     /// a step that blocks in one call (a file flush, a host->device transfer of a whole session) is given until this
     /// time (steady ms; 0 = none) instead of the watchdog's limit - an explicit, bounded allowance, not a beat
     std::atomic<int64_t> allow_until_ms{0};
+    /// QuantLab (11/27, engine 2): the watchdog's limit now, in s (0: no watchdog) - its STRATA_WATCHDOG_S, or the longer
+    /// STRATA_WATCHDOG_FIRST_S until the first long request - so a step can wait almost that long before it gives up
+    std::atomic<int> watch_limit_s{0};
+    /// QuantLab (11/27, engine 2): the verify window in flight cannot run again (Verifier::redo_safe false: a one-token
+    /// window that commits itself): the watchdog's soft release (STRATA_QL_WINDOW_REDO) leaves it alone
+    std::atomic<bool> no_redo{false};
 };
 
 inline int64_t progress_now_ms() {

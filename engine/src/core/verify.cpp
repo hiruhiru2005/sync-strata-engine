@@ -830,6 +830,29 @@ const int64_t g_test_stall = [] {
     const char* e = std::getenv("STRATA_TEST_VERIFY_STALL");
     return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
 }();
+// QuantLab (11/27, engine 2) test hook STRATA_TEST_FLAGB_DELAY=N:MS: in the N-th window (1-based, as above) the first host raise
+// of flag B (raise_flag on h_flagB_: Windows' dma, GPUFLAG=0, and the paths that raise it from the host) waits MS ms first -
+// a host thread that stalls (11/27: a USB HDD's mass deletes beside the engine).  Unset: never.
+const std::pair<int64_t, int64_t> g_test_flagb = [] {
+    const char* e = std::getenv("STRATA_TEST_FLAGB_DELAY");
+    long long n = 0, ms = 0;
+    if (e == nullptr || std::sscanf(e, "%lld:%lld", &n, &ms) != 2 || n <= 0 || ms <= 0) return std::pair<int64_t, int64_t>{0, 0};
+    std::fprintf(stderr, "strata verify: STRATA_TEST_FLAGB_DELAY: window %lld's first host raise of flag B waits %lld ms (a test)\n", n, ms);
+    return std::pair<int64_t, int64_t>{(int64_t) n, (int64_t) ms};
+}();
+std::atomic<uint32_t*> g_test_flagb_target{nullptr};
+// QuantLab (11/27, engine 2; strata-desktop 13:5x): how long one layer's wait lasts before the window's GPU waits are released.
+// 20 s (#267) for a window that can run again (the decode loop redoes it); a window that cannot (redo_safe false: a one-token
+// window that commits itself, the CUDA default) would end its request with an error (503) once released, so it waits up to the
+// watchdog's limit now less 15 s (at least 20 s; STRATA_VERIFY_WAIT1_S=S overrides): a host that stalls for tens of seconds
+// then finishes it as usual, with the same bits.  No watchdog (STRATA_WATCHDOG_S=0): 20 s, as before.
+int verify_wait_s(bool can_redo) {
+    if (can_redo) return 20;
+    static const int over = [] { const char* e = std::getenv("STRATA_VERIFY_WAIT1_S"); return e != nullptr ? std::atoi(e) : 0; }();
+    if (over > 0) return over;
+    const int w = progress().watch_limit_s.load(std::memory_order_relaxed);
+    return w > 0 ? std::max(20, w - 15) : 20;
+}
 // The overlapped split's hand-off wait on the GPU is bounded: STRATA_SPLIT_WAIT_MS (default 30000, 0 = no bound).
 // The host's own per-layer wait (20 s, #267) normally ends a stalled window first; this bound is the backstop for
 // a host that is gone (a killed process must not leave a kernel spinning on its card).
@@ -4348,6 +4371,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
+    // QuantLab (11/27, engine 2): whether this window can run again (a released one that cannot waits longer, verify_wait_s;
+    // the watchdog's soft release leaves it alone), and the STRATA_TEST_FLAGB_DELAY hook's window
+    const bool can_redo = redo_safe(T);
+    bool said_wait1 = false;
+    progress().no_redo.store(!can_redo, std::memory_order_relaxed);
+    if (g_test_flagb.first > 0 && windows + 1 == g_test_flagb.first) g_test_flagb_target.store(h_flagB_);
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
     bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
@@ -4665,6 +4694,22 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             }
             if (now - a > verify_timeout) {
+                // QuantLab (11/27, engine 2): a window that cannot run again waits longer before its waits are released (complete build: past upstream's verify_timeout)
+                // (verify_wait_s); the GPU and the host do nothing else meanwhile, so a late flag finishes it with the same bits
+                if (!can_redo) {
+                    const int wait_s = verify_wait_s(false);
+                    if (now - a <= std::chrono::seconds(wait_s)) {
+                        if (!said_wait1) {
+                            said_wait1 = true;
+                            std::fprintf(stderr, "strata verify: a %d-token window that commits itself has waited %lld s at layer "
+                                                 "%lld (it cannot run again; released, its request would fail): waiting up to "
+                                                 "%d s (STRATA_VERIFY_WAIT1_S)\n", T,
+                                                 (long long) std::chrono::duration_cast<std::chrono::seconds>(verify_timeout).count(), (long long) l, wait_s);
+                            diag(stderr);   // the handshake words at the timeout
+                        }
+                        continue;
+                    }
+                }
                 // #5718: before declaring an unrecoverable timeout on an alive GPU delayed by memory reclaim or
                 // WC/PCIe visibility, re-publish the already-served flags with a full fence and grant a 5 s grace.
                 if (!republished && want > 1) {
@@ -5076,7 +5121,17 @@ void ql_set_copy_hook(QlCopyHook fn, void* ctx) {   // QuantLab (11/24)
 }
 
 // Flag B only rises: a host function of an earlier layer may run after a later layer already raised it directly.
-void Verifier::raise_flag(uint32_t* flag, uint32_t value) { strata::core::flag_raise_max(flag, value); }
+void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
+    // QuantLab (11/27, engine 2) STRATA_TEST_FLAGB_DELAY: this window's first host raise of flag B waits (a test only)
+    if (flag != nullptr && g_test_flagb_target.load(std::memory_order_relaxed) == flag) {
+        uint32_t* expect = flag;
+        if (g_test_flagb_target.compare_exchange_strong(expect, nullptr)) {
+            std::fprintf(stderr, "strata verify: STRATA_TEST_FLAGB_DELAY: flag B waits %lld ms\n", (long long) g_test_flagb.second);
+            std::this_thread::sleep_for(std::chrono::milliseconds(g_test_flagb.second));
+        }
+    }
+    strata::core::flag_raise_max(flag, value);
+}
 
 // Flag B for layer `want - 1`, behind every copy queued on the copy stream (PR #5096, @AlanJager).  The counter only
 // rises and the graph waits for "flag B >= layer + 1", so raising it on the spot for a layer with nothing to copy
