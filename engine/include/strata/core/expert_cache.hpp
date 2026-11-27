@@ -81,8 +81,9 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 size_t device_free_bytes();
 
 /// QuantLab (11/18): the whole card's free VRAM - NVML on Windows with an NVIDIA card (what every process holds counted;
-/// under WDDM cudaMemGetInfo answers for this process alone), for the VRAM pressure's reading.  False where NVML cannot
-/// answer, and on every other platform (the caller keeps cudaMemGetInfo's figure).
+/// under WDDM cudaMemGetInfo answers for this process alone), for the VRAM pressure's reading.  (11/27, P3) On Windows with
+/// a Radeon (HIP): Windows' budget for this process minus its usage (DXGI, strata::hip_compat::card_free).  False where
+/// neither can answer, and on every other platform (the caller keeps cudaMemGetInfo's figure).
 bool card_free_bytes(size_t& out);
 
 /// One piece of an expert blob that lives contiguously in a source's own memory: `n` bytes at `p`, to land `at` bytes into the blob.

@@ -95,6 +95,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include "strata/core/stop_reason.hpp"   // QuantLab (11/27, P5)
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -5326,12 +5327,46 @@ bool Verifier::redo_safe(int T) const {
     return !(T == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit());   // run()'s self_commit
 }
 
+// QuantLab (11/27, engine 2, P4 of m1127-radeon-pin): recover_after_release's waits, bounded.  A released window's
+// GPU work should drain at once (its spin kernels were let go); a stream that has not drained within
+// STRATA_RECOVER_SYNC_S seconds (default 30; 0 = wait without a limit, as before) means the card itself is stuck (a
+// Windows Radeon's hang, #2) - the redo is given up with a reason instead of the engine waiting forever in the sync.
+static double recover_sync_limit_s() {
+    static const double v = [] {
+        const char* e = std::getenv("STRATA_RECOVER_SYNC_S");
+        return e != nullptr ? std::max(0.0, std::atof(e)) : 30.0;
+    }();
+    return v;
+}
+static cudaError_t sync_within(cudaStream_t st, double limit_s, bool& timed_out) {
+    timed_out = false;
+    if (limit_s <= 0) return cudaStreamSynchronize(st);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const cudaError_t e = cudaStreamQuery(st);
+        if (e != cudaErrorNotReady) return e;
+        (void) cudaGetLastError();   // a "not ready" is no error; keep it out of the next check
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() >= limit_s) {
+            timed_out = true;
+            return cudaErrorNotReady;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 bool Verifier::recover_after_release(std::string& err) {
     if (!released_.load()) return next_ == nullptr || next_->recover_after_release(err);
     const OnDevice on_device(device_);
     ql_dma_drain();   // the DMA thread's queued uploads (and their flag-B raises on copy_) land first
-    cudaError_t e = cudaStreamSynchronize(cs_);
-    if (e == cudaSuccess && copy_ != nullptr) e = cudaStreamSynchronize(copy_);
+    const double lim = recover_sync_limit_s();
+    bool late = false;
+    cudaError_t e = sync_within(cs_, lim, late);
+    if (e == cudaSuccess && copy_ != nullptr) e = sync_within(copy_, lim, late);
+    if (late) {
+        err = "verify: after the release the GPU did not finish the window's work within " + std::to_string((int) lim) +
+              " s (STRATA_RECOVER_SYNC_S): the card is stuck";
+        return false;
+    }
     if (e == cudaSuccess) e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("verify: after the release the device holds an error: ") + cudaGetErrorString(e);
@@ -5350,7 +5385,12 @@ bool Verifier::recover_after_release(std::string& err) {
         strata::kernels::copy_from_mapped(ss.qsa_states[qi].idx_tail, tail_snap_ + (size_t) qi * TS, TS, cs_);
     if (ss.ple.ready() && ple_stage() && ql_window_redo_on())
         strata::kernels::copy_from_mapped(ss.ple.hist, redo_hist_, (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM, cs_);
-    e = cudaStreamSynchronize(cs_);
+    e = sync_within(cs_, lim, late);   // QuantLab (11/27, P4): bounded too
+    if (late) {
+        err = "verify: putting the window's state back did not finish within " + std::to_string((int) lim) +
+              " s (STRATA_RECOVER_SYNC_S): the card is stuck";
+        return false;
+    }
     if (e != cudaSuccess) {
         err = std::string("verify: putting the window's state back failed: ") + cudaGetErrorString(e);
         return false;
@@ -5463,6 +5503,7 @@ void Verifier::ql_dma_submit(const QlDmaJob& j) {
             std::fprintf(stderr, "strata DMA (QuantLab thread): expert upload failed: %s\n", cudaGetErrorString(copied));
             std::fflush(stderr);
             release_gpu_waits(5000);
+            strata::core::stop_reason("gpu-copy-failed", "a host-to-device copy could not be issued (the line above)");   // QuantLab (11/27, P5)
             std::abort();
         }
     }

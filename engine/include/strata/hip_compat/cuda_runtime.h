@@ -93,6 +93,11 @@
 // (src/core/device.cu; STRATA_WDDM_BUDGET=0: hipMemGetInfo as it is).
 namespace strata::hip_compat {
 hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
+// QuantLab (11/27, engine 2, P3): the card's room as Windows budgets it for this process right now (DXGI
+// QueryVideoMemoryInfo: Budget - CurrentUsage), read anew at each call - the Radeon's answer to strata::core::
+// card_free_bytes, which reads NVML on an NVIDIA card (the VRAM pressure, the full card after a stall).  False when
+// dxgi.dll or the card's adapter cannot answer, or with STRATA_WDDM_BUDGET=0 (the caller keeps its own figure).
+bool card_free(size_t& out);
 }
 #define cudaMemGetInfo ::strata::hip_compat::mem_get_info
 #else

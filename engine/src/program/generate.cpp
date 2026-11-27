@@ -48,6 +48,7 @@
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/stop_reason.hpp"   // QuantLab (11/27, P5)
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/lookup_default.hpp"
@@ -18249,6 +18250,12 @@ int main(int argc, char** argv) {
                                                          "finish with it (#1341)" : "");
                         stall_report(stderr, p.ticks.load() - ticks_at);
                         strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
+                        // QuantLab (11/27, P5): the reason for the launcher (strata-auto.log, the screen), the last line
+                        strata::core::stop_reason(full_mib >= 0 ? "vram-full-stall" : "no-progress",
+                                                  "no step finished for " + std::to_string(full_mib >= 0 ? full_limit : limit) +
+                                                      " s during a request (" + stage_text() + ")" +
+                                                      (full_mib >= 0 ? "; the card's VRAM was full (" + std::to_string(full_mib) +
+                                                                           " MiB free)" : std::string()));
                         std::fflush(stderr);
                         std::abort();
                     }

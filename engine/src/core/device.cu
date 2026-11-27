@@ -216,6 +216,34 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     *free_bytes = *free_bytes > withheld ? *free_bytes - withheld : 0;
     return e;
 }
+
+// QuantLab (11/27, engine 2, P3; see include/strata/hip_compat/cuda_runtime.h).  NVML's whole-card free figure has no
+// AMD counterpart here; Windows' budget for this process already shrinks as the desktop and other programs take the
+// card, so what is left of it is the room this process can still fill without WDDM moving memory out.
+bool card_free(size_t& out) {
+    static const bool off = [] {
+        const char* v = std::getenv("STRATA_WDDM_BUDGET");
+        return v != nullptr && std::atoi(v) == 0;
+    }();
+    if (off) return false;
+    int device = 0;
+    if (hipGetDevice(&device) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    IDXGIAdapter3* adapter = budget_adapter(device);
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (adapter == nullptr || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
+        local.Budget == 0)
+        return false;
+    out = local.Budget > local.CurrentUsage ? (size_t) (local.Budget - local.CurrentUsage) : 0;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "strata: the card's free VRAM for the VRAM pressure is Windows' budget for this process minus "
+                             "its usage (DXGI: %llu MiB now; STRATA_WDDM_BUDGET=0: off)\n",
+                     (unsigned long long) (out >> 20));
+    return true;
+}
 }  // namespace strata::hip_compat
 #endif
 

@@ -191,6 +191,8 @@ size_t device_free_bytes() {
 bool card_free_bytes(size_t& out) {
 #if defined(STRATA_EC_NVML_FREE)
     return nvml_device_free(out);
+#elif defined(STRATA_USE_HIP) && defined(_WIN32)
+    return ::strata::hip_compat::card_free(out);   // QuantLab (11/27, P3): a Radeon's answer, Windows' budget (device.cu)
 #else
     (void) out;
     return false;
