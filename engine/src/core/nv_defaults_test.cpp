@@ -41,6 +41,9 @@ int main() {
     unset("STRATA_SM70_PERF");
     unset("STRATA_SM60_PERF");
     unset("STRATA_EMULATE_CC");
+    // QuantLab (complete build, 11/30): Sync's common list for every card from Ampere on comes after the card's own table
+    // (444a6d156); the upstream expectations below are of the tables alone, and the list is checked at the end
+    put("STRATA_QL_COMMON_DEFAULTS", "0");
     // GB10 (12.1): the five measured own-stack switches + 0.2.19 bit-exact pipeline/PLE/quant + native sm_121a mxf4nvf4
     {
         const auto t = nv_default_env(12, 1, false);
@@ -219,8 +222,9 @@ int main() {
         const auto p = nv_default_env(6, 0, false), q = nv_default_env(6, 0, true);
         CHECK(!p.empty() && p == q);
         CHECK(!find(a, "STRATA_PF_FUSED") && !find(p, "STRATA_PF_FUSED"));
-        // repeatable output: sm_86 keeps ADAPT_LAG=2 but no longer turns ADAPT_NOWAIT on (option 2); sm_60 keeps both
-        CHECK(!find(a, "STRATA_ADAPT_NOWAIT"));
+        // QuantLab (complete build, 11/30, the person: decode first): sm_86 turns ADAPT_NOWAIT on again (upstream 0.2.15 had
+        // taken it out for a repeatable output, option 2); sm_60 keeps both
+        CHECK(find(a, "STRATA_ADAPT_NOWAIT") && *find(a, "STRATA_ADAPT_NOWAIT") == "1");
         CHECK(find(a, "STRATA_ADAPT_LAG") && *find(a, "STRATA_ADAPT_LAG") == "2");
         CHECK(find(a, "STRATA_GR_UP75") && *find(a, "STRATA_GR_UP75") == "1");
         CHECK(!find(a, "STRATA_QFUSE"));   // #6583: opt-in on sm_86 (conflicts with GR_UP75 + 1-token self_commit)
@@ -325,6 +329,16 @@ int main() {
     put("STRATA_DEFAULTS", "026");
     CHECK(nv_default_env(12, 1).empty());
     unset("STRATA_DEFAULTS");
+    // QuantLab (complete build, 11/30): the common list (444a6d156) - on every card from Ampere on, after its own table (which
+    // keeps what it sets), with STRATA_DEFAULTS=026 too; not below Ampere
+    unset("STRATA_QL_COMMON_DEFAULTS");
+    {
+        const auto c80 = nv_default_env(8, 0, false), c86 = nv_default_env(8, 6, false), c121 = nv_default_env(12, 1, true);
+        CHECK(find(c80, "STRATA_HC_UPMIX") && find(c80, "STRATA_HC_UPMIX_CHECK") && find(c80, "STRATA_EXP_MODE") && *find(c80, "STRATA_EXP_MODE") == "8");
+        CHECK(find(c86, "STRATA_SIDE_MIXER") && *find(c86, "STRATA_SIDE_MIXER") == "2" && find(c86, "STRATA_ADAPT_NOWAIT"));
+        CHECK(find(c121, "STRATA_LFUSE"));
+        CHECK(nv_default_env(7, 5, false).empty() && nv_default_env(6, 1, false).empty());
+    }
     if (fails == 0) std::printf("nv_defaults_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

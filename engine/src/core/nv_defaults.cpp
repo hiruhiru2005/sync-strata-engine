@@ -34,7 +34,39 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
     return nv_default_env(major, minor, defaults026, 0);
 }
 
+// QuantLab (11/27, engine 2; the owner via strata-desktop: no table per GPU - what differs is decided on the spot) the switches
+// upstream v0.2.21 sets on every card class it tunes (sm_86, sm_89, sm_120, sm_121) and calls exact: the same bits, so one
+// list for every NVIDIA card from Ampere on, after the card's own table (which keeps what it sets).  Upstream's notes:
+// SIDE_MIXER "changes no arithmetic"; DEQUANT_SIDE / LFUSE / PLE_COMPACT / PLE_COPY_STREAM "bit-exact pipeline/PLE fusions"
+// (a727ce5d1; 4090 +6%, KL 0.00000 with the sm_86 set, #6462); HC_UPMIX max |diff| 0 on a 5090 (501738c68) - its summation
+// follows cuBLAS's K order, so STRATA_HC_UPMIX_CHECK=1 compares it with the default pair on its first read here and turns
+// it off for the run when they differ (prefill.cpp); ATTN_DAILY / GR_UP75 / GU_SWIGLU / QSA_ROWS bitwise (the 148-nv identity
+// gate); EXP_MODE=8 27/27; CPU_IQ_ALL_EXACT1 the identity gate.  Some take no part with Sync's packs (the PLE pair needs an
+// IQ4_NL PLE, EXP_MODE=8 a grouped IQ type): set anyway, they change nothing there.  STRATA_QL_COMMON_DEFAULTS=0 leaves the
+// list out; STRATA_DEFAULTS=026 does not.  (complete build, 11/30: from 444a6d156 onto upstream 0.2.23's tables - the card's
+// own table is upstream's nv_default_env of before, now nv_card_env)
+static const std::pair<const char*, const char*> kQlCommonDefaults[] = {
+    {"STRATA_SIDE_MIXER", "2"},     {"STRATA_DEQUANT_SIDE", "1"},   {"STRATA_LFUSE", "1"},
+    {"STRATA_PLE_COMPACT", "1"},    {"STRATA_PLE_COPY_STREAM", "1"},
+    {"STRATA_HC_UPMIX", "1"},       {"STRATA_HC_UPMIX_CHECK", "1"},
+    {"STRATA_ATTN_DAILY", "1"},     {"STRATA_GR_UP75", "1"},        {"STRATA_GU_SWIGLU", "1"},
+    {"STRATA_QSA_ROWS", "1"},       {"STRATA_EXP_MODE", "8"},       {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
+};
+
+static std::vector<std::pair<std::string, std::string>> nv_card_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes);
+
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes) {
+    std::vector<std::pair<std::string, std::string>> t = nv_card_env(major, minor, defaults026, main_vram_bytes);
+    if (strata::cc_of(major, minor) / 10 >= 8 && !off("STRATA_QL_COMMON_DEFAULTS"))
+        for (const auto& kv : kQlCommonDefaults) {
+            bool have = false;
+            for (const auto& e : t) have = have || e.first == kv.first;
+            if (!have) t.push_back({kv.first, kv.second});
+        }
+    return t;
+}
+
+static std::vector<std::pair<std::string, std::string>> nv_card_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes) {
     std::vector<std::pair<std::string, std::string>> t;
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
@@ -48,6 +80,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             // differed (RTX A6000, fixed draft table: 7 of 24 requests identical; without it 24 of 24 in 3 of 3 starts).  Its cost there:
             // decode 0.988 [0.969, 1.002] over 3 pairs.  It was in the stack for "A4000 -6.3 points when removed (with ADAPT_LAG), 3060 -0.8";
             // ADAPT_LAG=2 stays, so the copies still get two windows to land.  STRATA_ADAPT_NOWAIT=1 brings it back.
+            // QuantLab (complete build, 11/30, the person: decode before a repeatable output): back in, as before 0.2.15 (upstream
+            // eb92671d6 took it out); STRATA_ADAPT_NOWAIT=0 is the repeatable form (the determinism runs pass it)
+            {"STRATA_ADAPT_NOWAIT", "1"},
             {"STRATA_ADAPT_LAG", "2"},
             {"STRATA_CPU_IQ_ALL_EXACT1", "1"},   // A4000 -3.3, 3060 -0.6
             {"STRATA_SIDE_MIXER", "2"},          // A4000 -1.2, 3060 -2.3
@@ -223,7 +258,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
     std::vector<std::string> set;
-    bool fetch_set = false, split_set = false;
+    bool fetch_set = false, split_set = false, nowait_set = false, common_set = false;
     for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
@@ -233,6 +268,8 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
 #endif
         set.push_back(kv.first);
         if (kv.first == "STRATA_ADAPT_FETCH") fetch_set = true;
+        if (kv.first == "STRATA_ADAPT_NOWAIT") nowait_set = true;   // QuantLab (11/30): not bit-exact across starts
+        for (const auto& c : kQlCommonDefaults) common_set = common_set || kv.first == c.first;
         if (kv.first == "STRATA_GDN_SPLIT") split_set = true;
     }
     adapt_fetch_default_flag() = fetch_set;
@@ -246,11 +283,16 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
         const bool sm120 = mj == 12 && mn == 0;
         const bool sm70 = mj == 7 && mn == 0;
         // ADAPT_FETCH (a card of 16 GiB or less) is not bit-exact either: the line then says so and names its own way back
-        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
-                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : "sm_60 (Pascal)", set.size(), sm121 || fetch_set ? "" : "exact ",
+        // QuantLab (complete build, 11/30): a card without its own table names itself; Sync's common list and ADAPT_NOWAIT say so
+        char card[32];
+        std::snprintf(card, sizeof card, "sm_%d%d", mj, mn);
+        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s%s; a switch you set is kept%s%s): ",
+                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : mj == 6 && mn == 0 ? "sm_60 (Pascal)" : card, set.size(), sm121 || fetch_set || nowait_set ? "" : "exact ",
                      sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : "STRATA_SM60_PERF",
                      sm89 || sm121 || sm120 || sm70 ? ", as does STRATA_DEFAULTS=026" : "",
-                     fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
+                     common_set ? "; Sync's common list for every card from Ampere on: STRATA_QL_COMMON_DEFAULTS=0" : "",
+                     fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "",
+                     nowait_set ? "; ADAPT_NOWAIT is on (decode first): two starts may not give the same text, STRATA_ADAPT_NOWAIT=0 turns it off" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
     }
