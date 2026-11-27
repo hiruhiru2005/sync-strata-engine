@@ -830,7 +830,8 @@ const int64_t g_test_stall = [] {
     const char* e = std::getenv("STRATA_TEST_VERIFY_STALL");
     return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
 }();
-// QuantLab (11/27, engine 2) test hook STRATA_TEST_FLAGB_DELAY=N:MS: in the N-th window (1-based, as above) the first host raise
+// QuantLab (11/27, engine 2) test hook STRATA_TEST_FLAGB_DELAY=N:MS: in the N-th window that cannot run again (1-based; a
+// one-token window that commits itself) the first host raise
 // of flag B (raise_flag on h_flagB_: Windows' dma, GPUFLAG=0, and the paths that raise it from the host) waits MS ms first -
 // a host thread that stalls (11/27: a USB HDD's mass deletes beside the engine).  Unset: never.
 const std::pair<int64_t, int64_t> g_test_flagb = [] {
@@ -4373,10 +4374,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     // QuantLab (11/27, engine 2): whether this window can run again (a released one that cannot waits longer, verify_wait_s;
     // the watchdog's soft release leaves it alone), and the STRATA_TEST_FLAGB_DELAY hook's window
-    const bool can_redo = redo_safe(T);
+    const bool can_redo = redo_ok_ && redo_safe(T);   // (14:5x v2: only where the caller runs a released window again)
     bool said_wait1 = false;
     progress().no_redo.store(!can_redo, std::memory_order_relaxed);
-    if (g_test_flagb.first > 0 && windows + 1 == g_test_flagb.first) g_test_flagb_target.store(h_flagB_);
+    // (14:5x: N counts the windows that cannot run again only - the hook is for them; the first window of a run was a 4-token one)
+    static std::atomic<int64_t> g_test_flagb_seen{0};
+    if (g_test_flagb.first > 0 && !can_redo && g_test_flagb_seen.fetch_add(1) + 1 == g_test_flagb.first) {
+        g_test_flagb_target.store(h_flagB_);
+        std::fprintf(stderr, "strata verify: STRATA_TEST_FLAGB_DELAY: armed on a %d-token window at position %lld (%s)\n", T,
+                     (long long) pos0, redo_safe(T) ? "its caller does not redo windows" : "it commits itself");
+    }
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
     bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
@@ -4701,10 +4708,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     if (now - a <= std::chrono::seconds(wait_s)) {
                         if (!said_wait1) {
                             said_wait1 = true;
-                            std::fprintf(stderr, "strata verify: a %d-token window that commits itself has waited %lld s at layer "
-                                                 "%lld (it cannot run again; released, its request would fail): waiting up to "
-                                                 "%d s (STRATA_VERIFY_WAIT1_S)\n", T,
-                                                 (long long) std::chrono::duration_cast<std::chrono::seconds>(verify_timeout).count(), (long long) l, wait_s);
+                            std::fprintf(stderr, "strata verify: a %d-token window that is not run again (%s) has waited %lld s at "
+                                                 "layer %lld (released, its request would fail): waiting up to %d s "
+                                                 "(STRATA_VERIFY_WAIT1_S)\n", T,
+                                         redo_safe(T) ? "its caller does not redo windows" : "it commits itself",
+                                         (long long) std::chrono::duration_cast<std::chrono::seconds>(verify_timeout).count(), (long long) l, wait_s);
                             diag(stderr);   // the handshake words at the timeout
                         }
                         continue;
@@ -5384,14 +5392,18 @@ bool Verifier::redo_safe(int T) const {
 
 // QuantLab (11/27, engine 2, P4 of m1127-radeon-pin): recover_after_release's waits, bounded.  A released window's
 // GPU work should drain at once (its spin kernels were let go); a stream that has not drained within
-// STRATA_RECOVER_SYNC_S seconds (default 30; 0 = wait without a limit, as before) means the card itself is stuck (a
-// Windows Radeon's hang, #2) - the redo is given up with a reason instead of the engine waiting forever in the sync.
+// STRATA_RECOVER_SYNC_S seconds (0 = wait without a limit, as before) means the card itself is stuck (a Windows Radeon's
+// hang, #2) - the redo is given up with a reason instead of the engine waiting forever in the sync.  (14:5x v2) The default:
+// the watchdog's limit now less 15 s (at least 20 s), as a window that is not run again waits (verify_wait_s) - a host that
+// stalls with the copy stream behind it (a host function waiting) drains then, and the redo goes on; no watchdog: 30 s.
 static double recover_sync_limit_s() {
     static const double v = [] {
         const char* e = std::getenv("STRATA_RECOVER_SYNC_S");
-        return e != nullptr ? std::max(0.0, std::atof(e)) : 30.0;
+        return e != nullptr ? std::max(0.0, std::atof(e)) : -1.0;
     }();
-    return v;
+    if (v >= 0.0) return v;
+    const int w = progress().watch_limit_s.load(std::memory_order_relaxed);
+    return w > 0 ? (double) std::max(20, w - 15) : 30.0;
 }
 static cudaError_t sync_within(cudaStream_t st, double limit_s, bool& timed_out) {
     timed_out = false;

@@ -157,6 +157,13 @@ public:
     /// QuantLab (11/18): a released T-token window can be run again - not a one-token window that commits itself (it
     /// advances the recurrent state in place)
     bool redo_safe(int T) const;
+    /// QuantLab (11/27, engine 2): the caller runs a released window again (the serve decode loop's STRATA_QL_WINDOW_REDO).
+    /// Off (the default: the prompt's tail, the pipelined loop, the CLI) or redo_safe false, a window waits for its flags
+    /// up to the watchdog's limit less 15 s before its GPU waits are released (verify.cpp verify_wait_s); on, 20 s (#267).
+    void set_redo_ok(bool on) {
+        redo_ok_ = on;
+        if (next_ != nullptr) next_->set_redo_ok(on);
+    }
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
@@ -592,6 +599,7 @@ private:
     // pipelined windows (pl_launch ...)
     cudaStream_t ext_stream_ = nullptr;   ///< set_stream: the stage's shared stream (not destroyed here)
     bool always_publish_ = false;
+    bool redo_ok_ = false;   ///< QuantLab (11/27): set_redo_ok
     bool adapt_gate_wait(int32_t layer, std::string& err);
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);

@@ -25732,6 +25732,9 @@ int main(int argc, char** argv) {
                 // later windows read on the CPU and which over PCIe), kept so a redo does not count the released window twice
                 static std::vector<float> usage_redo;
                 if (strata::core::ql_window_redo_on() && !drive.d.usage.empty()) usage_redo.assign(drive.d.usage.begin(), drive.d.usage.end());
+                // QuantLab (11/27, engine 2) v2: this loop runs a released window again (below), so its windows that can be run
+                // again are released at 20 s (#267); every other window waits for its flags longer first (verify_wait_s)
+                ver.set_redo_ok(strata::core::ql_window_redo_on());
                 bool win_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) && !drive.d.failed;
                 // QuantLab (11/18) STRATA_QL_WINDOW_REDO: a window the stall watchdog released (the WDDM stall: another
                 // program took more VRAM than the card has) runs again, after its state is put back and the expert cache
@@ -25771,6 +25774,7 @@ int main(int argc, char** argv) {
                     err.clear();
                     win_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) && !drive.d.failed;
                 }
+                ver.set_redo_ok(false);   // QuantLab (11/27) v2: the prompt's tail and the other loops run nothing again
                 if (!win_ok) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
