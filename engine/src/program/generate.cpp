@@ -12472,6 +12472,28 @@ int main(int argc, char** argv) {
         strata::prefill::Prefill::set_ring_budget((int) pick.best.opt.ring, 0);
         return pick.best.opt.chunk;
     };
+    // QuantLab (11/27, engine 2; the settings page's 12): where the experts are now, one line for serve/server.py
+    // (ConvCacheLog reads the log): the GPU's cache bytes (`gpu_bytes` over `slots` slots), the RAM copy outside the slots it
+    // lent, and the rest read from the files.  The per-prompt "prefill plan inputs" line says the same only with
+    // --prefill auto and while the GPU does not hold every expert; this one is said at the start whatever the plan does,
+    // and after the VRAM pressure gave slots back or took them again.  Only a log line: nothing else changes.
+    auto print_placement = [&](uint64_t gpu_bytes, int64_t slots, int64_t holding, const char* why) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        uint64_t total = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) total += lay.layer_bytes(l);
+        if (total == 0) return;
+        const uint64_t slot_avg = slots > 0 ? gpu_bytes / (uint64_t) slots : 0;
+        const uint64_t gpu = std::min<uint64_t>(total, holding >= 0 ? (uint64_t) holding * slot_avg : gpu_bytes);
+        const bool own = srcp == &src && src.complement_ready();
+        const uint64_t ram_copy = own ? src.resident_bytes() : 0;
+        const uint64_t kept = own ? (uint64_t) std::max<int64_t>(0, src.resident_lent_slots()) * slot_avg : 0;
+        const uint64_t ram = std::min<uint64_t>(ram_copy > kept ? ram_copy - kept : 0, total - gpu);
+        const uint64_t file = total - gpu - ram;
+        const double gib = 1024.0 * 1024.0 * 1024.0;
+        std::fprintf(stderr, "strata: expert placement: %.2f GiB experts, %.2f GiB in the GPU caches, %.2f GiB in RAM, %.2f GiB "
+                             "from the files (%s)\n",
+                     (double) total / gib, (double) gpu / gib, (double) ram / gib, (double) file / gib, why);
+    };
     // ---- THE ELASTIC K/V (--kv-grow; vmm.hpp).  Allocated for the whole --max-context up front, the K/V of a 262K
     // context (3.35 GiB with the drafter's at int8) takes VRAM the expert cache could hold more experts in.  Now the K/V pools hold physical memory only for the cells
     // the requests reach.  When a request needs more, slots just below the prompt path's loan give up their experts
@@ -17874,6 +17896,9 @@ int main(int argc, char** argv) {
                        strata::core::dma_batch_mode() != 0 ? "STRATA_DMA_BATCH" : "mode 0: one copy per expert (the default loop)",
                        std::string("mode ") + std::to_string(strata::core::dma_batch_mode()));
             }
+            // QuantLab (11/27, engine 2; the settings page's 12): where the experts are at the start (the GPU tiers as the
+            // INFO line counts them), whatever the prompt path's plan does
+            print_placement((uint64_t) mib_all << 20, slots_all, -1, "start");
         }
         // issue #29: a request whose heartbeat (tokens, prompt chunks, verify windows) stops for this long is stuck on
         // a flag nobody will raise - end the engine with where it was, so the server starts it again instead of the
