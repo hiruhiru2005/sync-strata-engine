@@ -1249,6 +1249,56 @@ static bool ql_kv_loan() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_KV_LOAN"); return v == nullptr || std::atoi(v) != 0; }();
     return on;
 }
+// QuantLab (11/27, engine 2; strata-desktop 20:0x) STRATA_QL_SHORT_READ_AUTO (default on; 0: --short-read's fixed N): a prompt
+// part of at most N tokens is read through the verify windows, a longer one batched.  A batched part costs a fixed time -
+// every expert the GPU does not hold streamed again, and the lent slots refilled after it - plus a little per token; the
+// windows cost more per token and nothing fixed (11/27 20:01, Sync-S, 3080, an 8 GiB RAM frame: batched about 4.3 s + 1.4
+// ms/token and a 0.4-0.9 s refill, the windows 38-47 ms/token: they win below about 120 tokens, --short-read was 64).  The
+// fixed time follows the placement (the RAM frame, the drive), so N is the crossover of what this engine has measured:
+// (fixed + refill) / (windows ms/token - batched ms/token), from the first request that read both ways on (until then
+// --short-read's N), at least that N, rounded down to 32, at most STRATA_QL_SHORT_READ_MAX (2048); it moves only when the
+// crossover moves by a quarter.  A part's path changes its bits (MMVQ against MMQ), so a prompt near N may read either way
+// in two runs.  Only parts without picture rows are measured.
+struct QlShortRead {
+    bool on = [] { const char* v = std::getenv("STRATA_QL_SHORT_READ_AUTO"); return v == nullptr || v[0] != '0'; }();
+    int64_t cap = [] { const char* v = std::getenv("STRATA_QL_SHORT_READ_MAX"); return v != nullptr && std::atoll(v) > 0 ? (int64_t) std::atoll(v) : (int64_t) 2048; }();
+    double w = -1.0, f = -1.0, k = 1.0, r = 0.0;   // windows ms/token, batched fixed ms, batched ms/token, refill ms
+    int64_t n_s = 0, n_l = 0;                      // the shortest and the longest batched part seen, and their ms
+    double ms_s = 0.0, ms_l = 0.0;
+    int64_t thr = 0, said = -1;
+    void windows(int64_t n, double ms) {
+        if (!on || n < 1 || !(ms > 0.0)) return;
+        const double v = ms / (double) n;
+        w = w < 0.0 ? v : 0.7 * w + 0.3 * v;
+    }
+    void batched(int64_t n, double ms) {
+        if (!on || n < 1 || !(ms > 0.0)) return;
+        if (n_s == 0 || n < n_s) { n_s = n; ms_s = ms; } else if (n == n_s) ms_s = 0.7 * ms_s + 0.3 * ms;
+        if (n_l == 0 || n > n_l) { n_l = n; ms_l = ms; } else if (n == n_l) ms_l = 0.7 * ms_l + 0.3 * ms;
+        if (n_l - n_s >= 256) k = std::min(10.0, std::max(0.2, (ms_l - ms_s) / (double) (n_l - n_s)));
+        f = std::max(0.0, ms_s - k * (double) n_s);
+    }
+    void refilled(double ms) {
+        if (on && ms > 0.0) r = r > 0.0 ? 0.7 * r + 0.3 * ms : ms;
+    }
+    int64_t pick(int64_t floor_n) {
+        if (!on || floor_n <= 0 || w < 0.0 || f < 0.0 || !(w > 1.2 * k)) return floor_n;
+        int64_t n = (int64_t) ((f + r) / (w - k));
+        n = std::min<int64_t>(cap, std::max<int64_t>(floor_n, n / 32 * 32));
+        if (thr > 0 && std::llabs(n - thr) * 4 < thr) n = thr;   // moves only by a quarter
+        thr = n;
+        if (n != said) {
+            said = n;
+            std::fprintf(stderr, "strata serve: QuantLab: short reads: a prompt part of up to %lld tokens goes through the windows "
+                                 "(measured: batched %.0f ms + %.2f ms/token, refill %.0f ms, the windows %.1f ms/token; "
+                                 "STRATA_QL_SHORT_READ_AUTO=0: --short-read %lld)\n",
+                         (long long) n, f, k, r, w, (long long) floor_n);
+        }
+        return n;
+    }
+};
+static QlShortRead g_ql_sr;
+
 static int64_t ql_kv_loan_min_chunk() {
     static const int64_t c = [] {
         const char* v = std::getenv("STRATA_QL_KV_LOAN_MIN_CHUNK");
@@ -22188,6 +22238,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: after non-finite logits in a prompt window (#3465): this request reads its "
                                      "whole prompt through the batched path, none of it through the verify windows\n");
             }
+            if (req_short_read > 0) req_short_read = g_ql_sr.pick(req_short_read);   // (11/27) STRATA_QL_SHORT_READ_AUTO
             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
                 if (no_short || b - a > req_short_read) return false;
                 if (sp.embd_rows != nullptr)
@@ -22633,6 +22684,8 @@ int main(int argc, char** argv) {
                         if (!p.lent.empty() && !refill_one(p, e)) return false;
                 }
                 if (n_parts > 0) res_upload();
+                if (n_parts > 0)   // (11/27) STRATA_QL_SHORT_READ_AUTO: a batched part's refill counts in its fixed cost
+                    g_ql_sr.refilled(std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
                 if (trace && n_parts > 0) {
                     std::fprintf(stderr, "strata trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
                                  (long long) n_lent, (long long) n_parts,
@@ -23678,6 +23731,11 @@ int main(int argc, char** argv) {
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
                 if (sp_ok) pp_exact = true;
+                if (sp_ok && read_to > at && req_imgs.empty()) {   // (11/27) STRATA_QL_SHORT_READ_AUTO's measures
+                    const double ms_p = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
+                    if (win) g_ql_sr.windows(read_to - at, ms_p);
+                    else g_ql_sr.batched(to - at, ms_p);
+                }
                 if (trace) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
                     (win ? req_times.windows_ms : req_times.read_ms) += ms;
