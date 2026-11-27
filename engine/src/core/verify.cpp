@@ -842,6 +842,9 @@ const std::pair<int64_t, int64_t> g_test_flagb = [] {
     return std::pair<int64_t, int64_t>{(int64_t) n, (int64_t) ms};
 }();
 std::atomic<uint32_t*> g_test_flagb_target{nullptr};
+// (11/27 v3) STRATA_TEST_FLAGB_ALL=1: N counts every window instead (window 1: the first request's prompt tail, which v3 runs
+// again when released)
+const bool g_test_flagb_all = [] { const char* e = std::getenv("STRATA_TEST_FLAGB_ALL"); return e != nullptr && e[0] == '1'; }();
 // QuantLab (11/27, engine 2; strata-desktop 13:5x): how long one layer's wait lasts before the window's GPU waits are released.
 // 20 s (#267) for a window that can run again (the decode loop redoes it); a window that cannot (redo_safe false: a one-token
 // window that commits itself, the CUDA default) would end its request with an error (503) once released, so it waits up to the
@@ -4379,10 +4382,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     progress().no_redo.store(!can_redo, std::memory_order_relaxed);
     // (14:5x: N counts the windows that cannot run again only - the hook is for them; the first window of a run was a 4-token one)
     static std::atomic<int64_t> g_test_flagb_seen{0};
-    if (g_test_flagb.first > 0 && !can_redo && g_test_flagb_seen.fetch_add(1) + 1 == g_test_flagb.first) {
+    if (g_test_flagb.first > 0 && (!can_redo || g_test_flagb_all) && g_test_flagb_seen.fetch_add(1) + 1 == g_test_flagb.first) {
         g_test_flagb_target.store(h_flagB_);
         std::fprintf(stderr, "strata verify: STRATA_TEST_FLAGB_DELAY: armed on a %d-token window at position %lld (%s)\n", T,
-                     (long long) pos0, redo_safe(T) ? "its caller does not redo windows" : "it commits itself");
+                     (long long) pos0, can_redo ? "run again when released" : redo_safe(T) ? "its caller does not redo windows"
+                                                                                          : "it commits itself");
     }
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
     bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];

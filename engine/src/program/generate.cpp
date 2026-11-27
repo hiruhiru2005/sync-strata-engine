@@ -22672,6 +22672,46 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 return true;
             };
+            // QuantLab (11/18; 11/27 engine 2 v3: shared by the decode loop's redo and the prompt's windows) a window whose GPU
+            // waits were released (verify's 20 s, #267, or the stall watchdog's soft release on a full card) before it runs
+            // again: its state put back (recover_after_release: the streams drained, up to the watchdog's limit less 15 s),
+            // the expert cache's VRAM given back when the card is full (else the cache stays: the redo is the window's own
+            // arithmetic), the driver's paging let settle, the watchdog's count started afresh.  False: `e` says why not.
+            auto settle_released = [&](std::string& e) -> bool {
+                std::string rerr;
+                if (!ver.recover_after_release(rerr)) {
+                    e = rerr;
+                    return false;
+                }
+                adapt_quiesce();
+                if (vpr.on) {   // VRAM back first - only when the card is full (else the cache stays: the redo is the window's own arithmetic)
+                    size_t cb = 0;
+                    const bool got = strata::core::card_free_bytes(cb);
+                    const int64_t before_mib = got ? (int64_t) (cb >> 20) : -1;
+                    int steps = 0;
+                    // until a step's room is free again above the low line (another program took more than the card has:
+                    // what WDDM paged out of the engine has to come back), at most 4 steps
+                    while (got && steps < 4 && strata::core::card_free_bytes(cb) &&
+                           (int64_t) (cb >> 20) < vpr.low_mib + vpr.step_mib && kvg_ensure(0, adapt_quiesce, vpr.step_chunks))
+                        ++steps;
+                    if (steps > 0 || (got && before_mib < vpr.low_mib + vpr.step_mib))
+                        std::fprintf(stderr, "strata serve: QuantLab: before the redo the card had %lld MiB free; the expert cache gave %d step(s) back, "
+                                             "%lld MiB free now\n", (long long) before_mib, steps,
+                                     (long long) (strata::core::card_free_bytes(cb) ? (int64_t) (cb >> 20) : -1));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));   // the driver's paging settles first
+                strata::core::progress_beat();   // the watchdog counts this redo's silence afresh (and may release it too)
+                return true;
+            };
+            // QuantLab (11/27, engine 2) v3 STRATA_QL_TAIL_REDO (default on; 0: v2's form): the prompt's serial windows (the
+            // tail after a batched read, a short prompt) run a released window again as the decode loop does - a two-or-more
+            // token window commits after its run (below), so it can.  They are released at 20 s then (17:30's 503: the GPU did
+            // not move for 50 s on a full card, a long prompt's tail - v2's longer wait does not help a GPU that does not move)
+            static const bool tail_redo = [] {
+                const char* v = std::getenv("STRATA_QL_TAIL_REDO");
+                return strata::core::ql_window_redo_on() && (v == nullptr || v[0] != '0');
+            }();
+            std::vector<float> tail_usage;   // the routing counts before a window, put back for its redo (as usage_redo)
             // tokens [a, b) through the windows: commit all of them, then give the draft layer their residuals
             auto read_windows = [&](int64_t a, int64_t b, std::string& e) -> bool {
                 // (STRATA_LOGPOS reads every window's logits: the serial loop)
@@ -22707,7 +22747,23 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
+                    if (tail_redo && !drive.d.usage.empty()) tail_usage.assign(drive.d.usage.begin(), drive.d.usage.end());
+                    ver.set_redo_ok(tail_redo);   // (v3) released at 20 s: run again below
+                    bool w_ok = ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) && !drive.d.failed;
+                    for (int redo = 1; !w_ok && redo <= 2 && tail_redo && ver.was_released() && ver.redo_safe(T); ++redo) {
+                        if (!settle_released(e)) break;
+                        drive.d.layers = 0;
+                        drive.d.experts = 0;
+                        drive.d.failed = false;
+                        if (tail_usage.size() == drive.d.usage.size() && !tail_usage.empty())
+                            std::copy(tail_usage.begin(), tail_usage.end(), drive.d.usage.begin());
+                        std::fprintf(stderr, "strata serve: QuantLab: the released %d-token window of the prompt at position %lld runs "
+                                             "again (%d of 2; it failed with: %s)\n", T, (long long) q, redo, e.c_str());
+                        e.clear();
+                        w_ok = ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) && !drive.d.failed;
+                    }
+                    ver.set_redo_ok(false);
+                    if (!w_ok) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
                     }
@@ -25741,29 +25797,7 @@ int main(int argc, char** argv) {
                 // gave a step of VRAM back - not a one-token window that committed itself, and at most twice
                 for (int redo = 1; !win_ok && redo <= 2 && strata::core::ql_window_redo_on() && ver.was_released() &&
                                    ver.redo_safe(T); ++redo) {
-                    std::string rerr;
-                    if (!ver.recover_after_release(rerr)) {
-                        err = rerr;
-                        break;
-                    }
-                    adapt_quiesce();
-                    if (vpr.on) {   // VRAM back first - only when the card is full (else the cache stays: the redo is the window's own arithmetic)
-                        size_t cb = 0;
-                        const bool got = strata::core::card_free_bytes(cb);
-                        const int64_t before_mib = got ? (int64_t) (cb >> 20) : -1;
-                        int steps = 0;
-                        // until a step's room is free again above the low line (another program took more than the card has:
-                        // what WDDM paged out of the engine has to come back), at most 4 steps
-                        while (got && steps < 4 && strata::core::card_free_bytes(cb) &&
-                               (int64_t) (cb >> 20) < vpr.low_mib + vpr.step_mib && kvg_ensure(0, adapt_quiesce, vpr.step_chunks))
-                            ++steps;
-                        if (steps > 0 || (got && before_mib < vpr.low_mib + vpr.step_mib))
-                            std::fprintf(stderr, "strata serve: QuantLab: before the redo the card had %lld MiB free; the expert cache gave %d step(s) back, "
-                                                 "%lld MiB free now\n", (long long) before_mib, steps,
-                                         (long long) (strata::core::card_free_bytes(cb) ? (int64_t) (cb >> 20) : -1));
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(200));   // the driver's paging settles first
-                    strata::core::progress_beat();   // the watchdog counts this redo's silence afresh (and may release it too)
+                    if (!settle_released(err)) break;   // (11/27 v3: the steps shared with the prompt's windows)
                     drive.d.failed = false;
                     if (usage_redo.size() == drive.d.usage.size() && !usage_redo.empty())
                         std::copy(usage_redo.begin(), usage_redo.end(), drive.d.usage.begin());
