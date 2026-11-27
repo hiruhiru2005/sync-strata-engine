@@ -4688,6 +4688,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (qe_flag != nullptr && qe_state == 0 && *qe_flag >= want) { qe_state = 1; qe_t = Clock::now(); }
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
+            // QuantLab (11/27, engine 3) the stall watchdog's soft release (release_gpu_waits from its thread) ends the window
+            // here, as the 20 s timeout below does: the host serves no layer of a released window.  Before, the host went on
+            // through every layer left, on the activations and routes the GPU wrote after its waits were let go (the CPU
+            // experts, the PCIe copies, the prefetch, the step hook, flag A / the layer flag written back down), and a redo
+            // after it met non-finite logits (lk_wait7 S4: the 4-token prompt window at 76, then row 3 at 79; #3465 then
+            // read the prompt again through the batched path and the reply changed).  The 20 s path never did that and
+            // its redos matched (5 of 5).
+            if (released_.load()) {
+                trace_ev("RELEASED-WAIT", k, l, 0);
+                ++windows;   // (as the release check after the window's sync below)
+                err = "verify: the window's GPU waits were released (#267)";
+                return false;
+            }
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
 #if defined(STRATA_VERIFY_HGL)
@@ -4756,6 +4769,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
         }
         strata_load_fence();   // the layer rang: the GPU's activations are read after it (a no-op on x86)
+        // QuantLab (11/27, engine 3) a release that came while this wait was ending (or let the GPU run on to this layer's
+        // doorbell): nothing of this layer is served (see the wait's check above)
+        if (released_.load()) {
+            trace_ev("RELEASED-RANG", k, l, 0);
+            ++windows;
+            err = "verify: the window's GPU waits were released (#267)";
+            return false;
+        }
         const Clock::time_point b = Clock::now();
         if (qe_flag != nullptr && qe_state == 0 && *qe_flag >= want) { qe_state = 1; qe_t = b; }
         if (pf_flag != nullptr && !pf_seen) ql_prefetch_late();   // E0 after the doorbell: nothing copied ahead

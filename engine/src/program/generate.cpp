@@ -22788,8 +22788,10 @@ int main(int argc, char** argv) {
                     ver.set_redo_ok(tail_redo);   // (v3) released at 20 s: run again below
                     g_ql_prompt_window.store(true, std::memory_order_relaxed);   // (R1) the watchdog's rule
                     bool w_ok = ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) && !drive.d.failed;
+                    int redone = 0;   // (11/27 engine 3) how many times this window ran again (the non-finite note below)
                     for (int redo = 1; !w_ok && redo <= 2 && tail_redo && ver.was_released() && ver.redo_safe(T); ++redo) {
                         if (!settle_released(e)) break;
+                        redone = redo;
                         drive.d.layers = 0;
                         drive.d.experts = 0;
                         drive.d.failed = false;
@@ -22807,6 +22809,13 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     if (nonfinite_hit(ver, "prompt")) {   // (its commit is not needed: the next request reads from 0)
+                        // QuantLab (11/27, engine 3) a redo that ends in non-finite logits is said: #3465 then reads the prompt
+                        // again through the batched path, and the reply changes without any other trace (lk_wait7 S4)
+                        if (redone > 0)
+                            std::fprintf(stderr, "strata serve: WARNING: the released %d-token window of the prompt at position %lld ran "
+                                                 "again (%d of 2) but its logits are non-finite: the redo did not put everything back "
+                                                 "(the request reads its prompt again through the batched path, #3465)\n",
+                                         T, (long long) q, redone);
                         e = "non-finite logits (#879)";
                         return false;
                     }
@@ -25834,9 +25843,11 @@ int main(int argc, char** argv) {
                 // QuantLab (11/18) STRATA_QL_WINDOW_REDO: a window the stall watchdog released (the WDDM stall: another
                 // program took more VRAM than the card has) runs again, after its state is put back and the expert cache
                 // gave a step of VRAM back - not a one-token window that committed itself, and at most twice
+                int redone_d = 0;   // (11/27 engine 3) how many times this window ran again (the non-finite note below)
                 for (int redo = 1; !win_ok && redo <= 2 && strata::core::ql_window_redo_on() && ver.was_released() &&
                                    ver.redo_safe(T); ++redo) {
                     if (!settle_released(err)) break;   // (11/27 v3: the steps shared with the prompt's windows)
+                    redone_d = redo;
                     drive.d.failed = false;
                     if (usage_redo.size() == drive.d.usage.size() && !usage_redo.empty())
                         std::copy(usage_redo.begin(), usage_redo.end(), drive.d.usage.begin());
@@ -25933,6 +25944,10 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
+                    if (redone_d > 0)   // QuantLab (11/27, engine 3) as the prompt's windows: a redo that ends non-finite is said
+                        std::fprintf(stderr, "strata serve: WARNING: the released %d-token window at position %lld ran again (%d of 2) "
+                                             "but its logits are non-finite: the redo did not put everything back (#879)\n",
+                                     T, (long long) p, redone_d);
                     if (adapt_thr.joinable()) adapt_thr.join();
                     if (!adapt_ok) {
                         std::printf("ERR an adaptive refill failed\n");
