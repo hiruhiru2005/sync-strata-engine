@@ -9588,36 +9588,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     if (L.gu_type == kTqMixedType) {   // QuantLab: a layer of per-expert trellis K (tq_mix.hpp), its own three passes
         const int64_t gyq = (grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
-        // QuantLab (11/9): STRATA_QL_TQMIX_SMEM=1 - the codebook staged in shared memory (bitwise the same sums)
-        static const bool tq_smem = [] { const char* v = std::getenv("STRATA_QL_TQMIX_SMEM"); return v && v[0] == '1'; }();
-        // QuantLab (11/11): STRATA_QL_TQMIX_ROWCH=n (staged kernels only, default 1) - n chunks of rows per block, so the
-        // staged codebook is copied once per n chunks (each row computed the same way: bitwise the same)
-        static const int tq_rch = [] { const char* v = std::getenv("STRATA_QL_TQMIX_ROWCH"); const int n = v ? std::atoi(v) : 1; return n < 1 ? 1 : n > 32 ? 32 : n; }();
-        const int rch = tq_smem ? tq_rch : 1;
-        const dim3 gq((unsigned) ((2 * L.n_ff + GU_ROWS * rch - 1) / (GU_ROWS * rch)), (unsigned) gyq);
-        // QuantLab (11/12) STRATA_QL_TQMIX_PROBE=1..3: task 4's cut-outs (SPEED ONLY: wrong sums), R1Q2 layers, unstaged
-        static const int tq_probe = [] { const char* v = std::getenv("STRATA_QL_TQMIX_PROBE"); return v ? std::atoi(v) : 0; }();
+        const dim3 gq((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gyq);
         // QuantLab (11/12) STRATA_QL_TQMIX_GUT=1: gate/up and the SwiGLU by native_gut_tqmix_kernel (one thread a block)
         static const bool tq_gut = [] { const char* v = std::getenv("STRATA_QL_TQMIX_GUT"); return v && v[0] == '1'; }();
-        const bool gut = tq_gut && L.r1q2 && !tq_smem && L.n_embd % 128 == 0 && L.n_embd / 128 <= 256;
+        const bool gut = tq_gut && L.r1q2 && L.n_embd % 128 == 0 && L.n_embd / 128 <= 256;
         if (gut) {
             const int rpb = 256 / (int) (L.n_embd / 128);
             const dim3 gg((unsigned) ((L.n_ff + rpb - 1) / rpb), (unsigned) gyq);
             if (L.tq_bih3) {
-                if (tq_probe == 3) native_gut_tqmix_kernel<true, 3><<<gg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, h);
-                else native_gut_tqmix_kernel<true, 0><<<gg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, h);
+                native_gut_tqmix_kernel<true, 0><<<gg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, h);
             } else {
                 static const bool gut_sl = [] { const char* v = std::getenv("STRATA_QL_GUT_SMEM"); return !(v && v[0] == '0'); }();
-                if (tq_probe == 3) native_gut_tqmix_kernel<false, 3><<<gg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, h);
-                else if (gut_sl) native_gut_tqmix_kernel<false, 0, true><<<gg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, h);
+                if (gut_sl) native_gut_tqmix_kernel<false, 0, true><<<gg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, h);
                 else native_gut_tqmix_kernel<false, 0><<<gg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, h);
             }
         } else
-        if (tq_probe == 1 && !tq_smem) native_gu_tqmix_kernel<false, 1><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, 1);
-        else if (tq_probe == 2 && !tq_smem) native_gu_tqmix_kernel<false, 2><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, 1);
-        else if (tq_probe == 3 && !tq_smem) native_gu_tqmix_kernel<false, 3><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, 1);
-        else if (tq_smem) native_gu_tqmix_kernel<true><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, rch);
-        else native_gu_tqmix_kernel<false><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, 1);
+        native_gu_tqmix_kernel<false><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, 1);
         check("native_expert_grouped/gu (per-expert K)");
         const long long nhq = (long long) cap_entries * L.n_ff;
         if (!gut) swiglu_entries_kernel<<<(unsigned) ((nhq + 255) / 256), 256, 0, s>>>(gate, up, h, nhq);
@@ -9629,7 +9615,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             quantize_q8_1_kernel<<<(unsigned) ((nhq + 255) / 256), 256, 0, s>>>(h, hq, nhq);
         }
         check("native_expert_grouped/swiglu (per-expert K)");
-        const dim3 gdq((unsigned) ((L.n_embd + 8 * rch - 1) / (8 * rch)), (unsigned) gyq);
+        const dim3 gdq((unsigned) ((L.n_embd + 8 - 1) / 8), (unsigned) gyq);
         // QuantLab (11/12): the yardstick's sensitivity - STRATA_QL_PERTURB_DOWN=n / STRATA_QL_PERTURB_GATE=n (n a small
         // non-zero integer, the seed): the old down rows' / gate rows' rowbase times 1 + n 2^-23 (n ulp; the old kernels only)
         static const bool ql_perturb = [] {
@@ -9650,24 +9636,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         (void) ql_perturb;
         // QuantLab (11/12) STRATA_QL_TQMIX_GDN=1: the down rows by native_gdn_tqmix_kernel (one thread a block)
         static const bool tq_gdn = [] { const char* v = std::getenv("STRATA_QL_TQMIX_GDN"); return v && v[0] == '1'; }();
-        if (tq_gdn && L.r1q2 && !tq_smem && L.n_ff % 128 == 0 && L.n_ff / 128 <= 256) {
+        if (tq_gdn && L.r1q2 && L.n_ff % 128 == 0 && L.n_ff / 128 <= 256) {
             const int rpd = 256 / (int) (L.n_ff / 128);
             const dim3 gd2((unsigned) ((L.n_embd + rpd - 1) / rpd), (unsigned) gdq.y);
             static const bool gdn_sl = [] { const char* v = std::getenv("STRATA_QL_GUT_SMEM"); return !(v && v[0] == '0'); }();
             if (L.tq_bih3) {
-                if (tq_probe == 3) native_gdn_tqmix_kernel<true, 3><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-                else native_gdn_tqmix_kernel<true, 0><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                native_gdn_tqmix_kernel<true, 0><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             } else {
-                if (tq_probe == 3) native_gdn_tqmix_kernel<false, 3><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-                else if (gdn_sl) native_gdn_tqmix_kernel<false, 0, true><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                if (gdn_sl) native_gdn_tqmix_kernel<false, 0, true><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else native_gdn_tqmix_kernel<false, 0><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             }
         } else
-        if (tq_probe == 1 && !tq_smem) native_down_tqmix_kernel<false, 1><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, 1);
-        else if (tq_probe == 2 && !tq_smem) native_down_tqmix_kernel<false, 2><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, 1);
-        else if (tq_probe == 3 && !tq_smem) native_down_tqmix_kernel<false, 3><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, 1);
-        else if (tq_smem) native_down_tqmix_kernel<true><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, rch);
-        else native_down_tqmix_kernel<false><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, 1);
+        native_down_tqmix_kernel<false><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, 1);
         check("native_expert_grouped/down (per-expert K)");
         return;
     }
