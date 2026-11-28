@@ -1621,23 +1621,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         (void) cudaGetLastError();
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    // QuantLab (11/27, engine 1) STRATA_QL_COPY_PRIO=1 (off by default; the A/B of the person's 11/27 decision): the copy
-    // stream at the device's highest priority on CUDA too, as STRATA_COPY_HIP_PRIO on AMD - --pcie-mode dma's copies and
-    // the kernel raising flag B (STRATA_QL_DMA_GPUFLAG) are then dispatched ahead of the window's queued blocks instead of
-    // behind them.  The 0.1.2 workaround stays as it is; this only adds the priority.
-    {
-        static const bool cp = [] { const char* v = std::getenv("STRATA_QL_COPY_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
-        int lo = 0, hi = 0;
-        if (cp && cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess && lo != hi)
-            copy_made = cudaStreamCreateWithPriority(&copy_, cudaStreamNonBlocking, hi) == cudaSuccess;
-        if (cp && !copy_made) (void) cudaGetLastError();   // (only the failed priority call's error)
-        static std::atomic<bool> said{false};
-        if (cp && !said.exchange(true))
-            std::fprintf(stderr, "strata verify: QuantLab: STRATA_QL_COPY_PRIO: %s\n",
-                         copy_made ? "the copy stream at the device's highest priority" : "no stream priorities here: the default priority");
-    }
-#endif
     if (!copy_made && make_stream(&copy_) != cudaSuccess) {
         err = "verify: copy stream create failed";
         return false;
