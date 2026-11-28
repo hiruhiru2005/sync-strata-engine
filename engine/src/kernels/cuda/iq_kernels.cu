@@ -4953,10 +4953,6 @@ void launch_tq_lanelut_nc(const uint8_t* W, size_t rb, const block_q8_1* X, floa
 // each (the state is (prev & 0x7F) << 8 | cur, 15 bits).  The codebook lookup's byte offset is built with an OR on the
 // lane's own column, ((x >> 14) & 0x7F80) | lane * 4, into the 32 KB copy (one point a word).  Not bitwise the same as
 // the 16-weight kernels (one float product per 32 weights instead of two).  STRATA_QL_TQ_V3=1 (opt-in until measured).
-static bool ql_tq_v3() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_QL_TQ_V3"); return v && v[0] == '1'; }();
-    return on;
-}
 // PROBE (speed only, the output is wrong, STRATA_QL_TQ_V3_PROBE=n, T=1): 1 = A no activation loads (constants), 2 = B no
 // weight loads (made from the block index), 3 = C half the codebook lookups (the first word stands for both), 4 = D no
 // lookups (the hash bits stand for the points), 5 = A + D.  strata-desktop's split of v3's LSU time (11/11).
@@ -5070,10 +5066,6 @@ void launch_tq_v3_k8_nc(const uint8_t* W, size_t rb, float* y, int n_in, int n_o
     const dim3 grid((unsigned) std::min((n_out + kTqLaneLutWarps - 1) / kTqLaneLutWarps, blocks)), block(32 * kTqLaneLutWarps);
     tq_v3_k8_kernel<NC, EXACT_N, PROBE><<<grid, block, 0, s>>>(W, rb, y, n_in, n_out, ncols);
 }
-static int ql_tq_v3_probe() {
-    static const int p = [] { const char* v = std::getenv("STRATA_QL_TQ_V3_PROBE"); return v ? std::atoi(v) : 0; }();
-    return p;
-}
 
 // ---- QuantLab (11/11, strata-desktop's v4): v3 with (1) R rows a warp sharing one read of the activations per block
 // (the lane's q8_1 block of each column is the same for every row), and (2) the lane's bytes of a block in three 64-bit
@@ -5083,10 +5075,6 @@ static int ql_tq_v3_probe() {
 // block's d (B, B + 1).  Q = the 16 bytes from (B + 1 + 8m) & ~7 hold the byte before (m >= 1) and the 8 codes; X = the
 // 8 bytes from (B + 33) & ~7 (m = 0: its byte before) or B & ~7 (m >= 1: the d).  Every offset is fixed per lane.
 // STRATA_QL_TQ_V4=1 (opt-in until measured); output as v3's (not bitwise the 16-weight kernels').
-static bool ql_tq_v4() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_QL_TQ_V4"); return v && v[0] == '1'; }();
-    return on;
-}
 template<int R, int NC, bool EXACT_N>
 __global__ void __launch_bounds__(32 * kTqLaneLutWarps) tq_v4_k8_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                                      float* __restrict__ y, int n_in, int n_out, int ncols) {
@@ -6117,109 +6105,7 @@ bool launch_tq_lanelut(const uint8_t* W, size_t rb, const block_q8_1* X, float* 
                        cudaStream_t s) {
     if (ncols < 1 || ncols > kTqxMaxCols || n_in > kTqxMaxIn || n_in % 128 != 0) return false;
     const int xb = n_in / 32;
-    if constexpr (TY == 144) {   // v10 (speed probe, above): its own planar step (128-value scales, zeroes y)
-        static const int v10 = [] { const char* v = std::getenv("STRATA_QL_TQ_V10"); return v ? std::atoi(v) : 0; }();
-        if (v10 && n_in % 1024 == 0 && rb == (size_t) (n_in / 128) * 34u) {
-            if (v10 == 2) launch_tq_v10_k8<true>(W, rb, X, y, n_in, n_out, ncols, s);
-            else launch_tq_v10_k8<false>(W, rb, X, y, n_in, n_out, ncols, s);
-            return true;
-        }
-    }
     tq_x_planar_kernel<<<(unsigned) ((xb * ncols + 127) / 128), 128, 0, s>>>(X, xb, ncols);
-    if constexpr (TY == 144) {   // QuantLab (11/11): strata-desktop's v3 (above), opt-in
-        static const int v9 = [] { const char* v = std::getenv("STRATA_QL_TQ_V9"); return v ? std::atoi(v) : 0; }();
-        if (v9 && tq_mma_cc_ok() && n_in % 1024 == 0 && rb == (size_t) (n_in / 128) * 34u) {   // v9 (speed probe, above)
-            if (v9 == 2) launch_tq_v9_k8<true>(W, rb, y, n_in, n_out, ncols, s);
-            else launch_tq_v9_k8<false>(W, rb, y, n_in, n_out, ncols, s);
-            return true;
-        }
-        static const int v8 = [] { const char* v = std::getenv("STRATA_QL_TQ_V8"); return v ? std::atoi(v) : 0; }();
-        if (v8 && tq_mma_cc_ok() && n_in % 1024 == 0 && rb == (size_t) (n_in / 128) * 34u) {   // v8 (speed probe, above)
-            static const int minb = [] { const char* v = std::getenv("STRATA_QL_TQ_V8_MINB"); return v && v[0] == '6' ? 6 : 4; }();
-            if (v8 == 2) {
-                if (minb == 6) launch_tq_v8_k8<true, 6>(W, rb, y, n_in, n_out, ncols, s);
-                else launch_tq_v8_k8<true, 4>(W, rb, y, n_in, n_out, ncols, s);
-            } else {
-                if (minb == 6) launch_tq_v8_k8<false, 6>(W, rb, y, n_in, n_out, ncols, s);
-                else launch_tq_v8_k8<false, 4>(W, rb, y, n_in, n_out, ncols, s);
-            }
-            return true;
-        }
-        static const int v7 = [] { const char* v = std::getenv("STRATA_QL_TQ_V7"); return v ? std::atoi(v) : 0; }();
-        if (v7 && tq_mma_cc_ok() && n_in % 1024 == 0 && rb == (size_t) (n_in / 128) * 34u) {   // v7 (speed probe, above)
-            if (v7 == 2) launch_tq_v7_k8<true>(W, rb, y, n_in, n_out, ncols, s);
-            else launch_tq_v7_k8<false>(W, rb, y, n_in, n_out, ncols, s);
-            return true;
-        }
-        static const int v6 = [] { const char* v = std::getenv("STRATA_QL_TQ_V6"); return v ? std::atoi(v) : 0; }();
-        if (v6 && tq_mma_cc_ok() && rb == (size_t) (n_in / 128) * 34u) {   // v6 (speed probe, above): 1 signed, 2 unsigned - 128
-            if (v6 == 2) launch_tq_v6_k8<true>(W, rb, y, n_in, n_out, ncols, s);
-            else launch_tq_v6_k8<false>(W, rb, y, n_in, n_out, ncols, s);
-            return true;
-        }
-        static const int v5 = [] {   // STRATA_QL_TQ_V5=1: bit 0 on, bit 1 CB (default bih3), bit 2 PF
-            const char* on = std::getenv("STRATA_QL_TQ_V5");
-            if (!(on && on[0] == '1')) return 0;
-            const char* cb = std::getenv("STRATA_QL_TQ_V5_CB");
-            const char* pf = std::getenv("STRATA_QL_TQ_V5_PF");
-            return 1 | ((cb && cb[0] == '0') ? 0 : 2) | ((pf && pf[0] == '1') ? 4 : 0);
-        }();
-        if (v5 && ncols <= 5 && n_in % 1024 == 0 && rb == (size_t) (n_in / 128) * 34u) {   // v5 (speed probe, above)
-            static const int r_env = [] { const char* v = std::getenv("STRATA_QL_TQ_V4_R"); return v ? std::atoi(v) : 0; }();
-            const int R = r_env == 1 || r_env == 2 || r_env == 4 ? r_env
-                        : n_out >= 16384 ? 4 : n_in >= 16384 ? (ncols == 1 ? 1 : 2) : 2;
-            const bool cb = (v5 & 2) != 0, pf = (v5 & 4) != 0;
-            if (cb && pf) launch_tq_v5_k8<1, true>(W, rb, y, n_in, n_out, ncols, R, s);
-            else if (cb) launch_tq_v5_k8<1, false>(W, rb, y, n_in, n_out, ncols, R, s);
-            else if (pf) launch_tq_v5_k8<0, true>(W, rb, y, n_in, n_out, ncols, R, s);
-            else launch_tq_v5_k8<0, false>(W, rb, y, n_in, n_out, ncols, R, s);
-            return true;
-        }
-        if (ql_tq_v4() && n_in % 1024 == 0 && rb == (size_t) (n_in / 128) * 34u) {   // v4 (above): chunks of 8 blocks
-            // rows a warp: 4 shares the activations most, but leaves too few warps on a short output, where a long row
-            // also makes the uneven tail long (RTX 3080, K8, T 1 / 3 us: 5120x17408 R4 48.0 / 56.5; 17408x5120 R1 52.3 /
-            // 86.6, R2 62.0 / 77.8, R4 72.6 / 85.5; 5120x10240, 5120x6144 and 6144x5120 best at R2).  So 4 from 16384 rows;
-            // a row of 16384 or more inputs: 1 for one column, else 2; otherwise 2.  STRATA_QL_TQ_V4_R=1|2|4 forces it.
-            static const int r_env = [] { const char* v = std::getenv("STRATA_QL_TQ_V4_R"); return v ? std::atoi(v) : 0; }();
-            const int R = r_env == 1 || r_env == 2 || r_env == 4 ? r_env
-                        : n_out >= 16384 ? 4 : n_in >= 16384 ? (ncols == 1 ? 1 : 2) : 2;
-#define QL_V4_CASES(RR)                                                                                       \
-            switch (ncols) {                                                                                  \
-                case 1: launch_tq_v4_k8_nc<RR, 1, true>(W, rb, y, n_in, n_out, 1, s); break;                  \
-                case 2: launch_tq_v4_k8_nc<RR, 2, true>(W, rb, y, n_in, n_out, 2, s); break;                  \
-                case 3: launch_tq_v4_k8_nc<RR, 3, true>(W, rb, y, n_in, n_out, 3, s); break;                  \
-                case 4: launch_tq_v4_k8_nc<RR, 4, true>(W, rb, y, n_in, n_out, 4, s); break;                  \
-                case 5: launch_tq_v4_k8_nc<RR, 5, true>(W, rb, y, n_in, n_out, 5, s); break;                  \
-                default: launch_tq_v4_k8_nc<(RR > 2 ? 2 : RR), 8, false>(W, rb, y, n_in, n_out, ncols, s); break; \
-            }
-            if (R == 4) { QL_V4_CASES(4) }
-            else if (R == 2) { QL_V4_CASES(2) }
-            else { QL_V4_CASES(1) }
-#undef QL_V4_CASES
-            return true;
-        }
-        if (ql_tq_v3() && ncols == 1 && ql_tq_v3_probe() > 0) {   // speed-only probes (wrong output)
-            switch (ql_tq_v3_probe()) {
-                case 1: launch_tq_v3_k8_nc<1, true, 1>(W, rb, y, n_in, n_out, 1, s); break;
-                case 2: launch_tq_v3_k8_nc<1, true, 2>(W, rb, y, n_in, n_out, 1, s); break;
-                case 3: launch_tq_v3_k8_nc<1, true, 3>(W, rb, y, n_in, n_out, 1, s); break;
-                case 4: launch_tq_v3_k8_nc<1, true, 4>(W, rb, y, n_in, n_out, 1, s); break;
-                default: launch_tq_v3_k8_nc<1, true, 5>(W, rb, y, n_in, n_out, 1, s); break;
-            }
-            return true;
-        }
-        if (ql_tq_v3()) {
-            switch (ncols) {
-                case 1: launch_tq_v3_k8_nc<1, true>(W, rb, y, n_in, n_out, 1, s); break;
-                case 2: launch_tq_v3_k8_nc<2, true>(W, rb, y, n_in, n_out, 2, s); break;
-                case 3: launch_tq_v3_k8_nc<3, true>(W, rb, y, n_in, n_out, 3, s); break;
-                case 4: launch_tq_v3_k8_nc<4, true>(W, rb, y, n_in, n_out, 4, s); break;
-                case 5: launch_tq_v3_k8_nc<5, true>(W, rb, y, n_in, n_out, 5, s); break;
-                default: launch_tq_v3_k8_nc<8, false>(W, rb, y, n_in, n_out, ncols, s); break;
-            }
-            return true;
-        }
-    }
     static const bool mma_ok = tq_mma_cc_ok();   // sm_80+: the int8 m16n8k32 mma (false under HIP)
     if (mma_ok && ql_tq_mma_min() > 0 && ncols >= ql_tq_mma_min()) {
         static const int mblocks = [] {
