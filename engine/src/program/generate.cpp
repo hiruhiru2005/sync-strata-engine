@@ -15859,6 +15859,7 @@ int main(int argc, char** argv) {
                 }
                 return;
             }
+            const auto qa0 = std::chrono::steady_clock::now();   // QuantLab 11/8 STRATA_QL_ADAPT_STATS
             if (wait) cudaEventSynchronize(adapt_ev);
             else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
             for (auto& st : stages)
@@ -15876,6 +15877,7 @@ int main(int argc, char** argv) {
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
             }
+            const auto qa3 = std::chrono::steady_clock::now();
             if (drive.d.evict_sync || drive.d.fetch_admit > 0) {   // a failed upload leaves them to the pre-launch hook
                 for (const auto& pr : pending) drive.d.res_dirty_idx.push_back(pr.first);
                 drive.d.res_dirty = true;
@@ -16012,6 +16014,8 @@ int main(int argc, char** argv) {
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
+            const auto qd0 = std::chrono::steady_clock::now();   // QuantLab 11/8 STRATA_QL_ADAPT_STATS
+            src.ql_commit_wait();   // STRATA_QL_ASYNC_COMMIT: the last round's RAM moves before its buffers are reused
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
