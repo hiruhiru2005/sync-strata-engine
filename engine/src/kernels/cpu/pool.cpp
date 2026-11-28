@@ -1369,14 +1369,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             // Task j of T over R rows of `h` per expert from matrix row `row0`: the whole phase (R = mrows_, h = per,
             // row0 = 0) or, under the NUMA split, this thread's slice (slice-local row g -> expert g / h, matrix row
             // row0 + g % h)
-            // QuantLab (11/13) mode 7 (STRATA_QL_POOL_ONEPHASE): both phases in one batch, `m` the task's own phase
-            int m = mode_;
+            const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
             int64_t R = mrows_, T = mtasks_, j = i;
-            if (mode_ == 7) {
-                if ((int) i < t5_) { m = 5; R = mrows5_; T = t5_; }
-                else { m = 6; R = mrows6_; T = t6_; j = (int64_t) i - t5_; }
-            }
-            const int per = m == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
             int h = per, row0 = 0;
             if (sliced) {
                 const NodeSync& ns = nsync_[(size_t) s];
@@ -1416,7 +1410,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             w.tasks.fetch_add(1, std::memory_order_relaxed);
         }
         if (ql_busy_on && mode_ >= 5)
-            (mode_ == 5 || (mode_ == 7 && (int) i < t5_) ? ql_busy_gu_ns : ql_busy_down_ns).fetch_add((long long) (now_ns() - ql_t0), std::memory_order_relaxed);
+            (mode_ == 5 || (mode_ == 7 && (int) i < dep_nb_ * dep_k_gu_) ? ql_busy_gu_ns : ql_busy_down_ns).fetch_add((long long) (now_ns() - ql_t0), std::memory_order_relaxed);
         if (sliced) {
             NodeSync& ns = nsync_[(size_t) s];
             const uint32_t t = (uint32_t) ns.tasks;
@@ -1455,7 +1449,8 @@ void ExpertPool::dep_task(int i) {
     int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
     if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+        const NativeFmt& fq = mjobs_[e].fmt != nullptr ? *mjobs_[e].fmt : f;   // (QuantLab: a per-expert K layer's expert - its own; else the layer's, as before)
+        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(fq, sb.ff[t], sb.hq[t]);
         d.quant.store(2, std::memory_order_release);
     } else {
         while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
@@ -1578,11 +1573,6 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
-    // QuantLab (11/13) STRATA_QL_POOL_ONEPHASE=1: gate/up and down in one batch (mode 7) - no barrier and no serial
-    // quantization between them: each expert's intermediate is quantized by the task that completes its gate/up rows (the
-    // same native_quant_h call as the host's, STRATA_QL_FUSED_QUANT), and its down tasks start as soon as that is done.
-    // The same rows from the same inputs: the same bits.  Not under the NUMA split (its slices keep their phases).
-    static const bool one_phase = [] { const char* v = std::getenv("STRATA_QL_POOL_ONEPHASE"); return v != nullptr && std::atoi(v) != 0; }();
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
@@ -1610,14 +1600,12 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_, static_slices_);
         const auto b = std::chrono::steady_clock::now();
-        if (!fq_on_)
-            for (int e = 0; e < nb; ++e) {
-                const NativeFmt& fe = mjobs_[e].fmt != nullptr ? *mjobs_[e].fmt : f;   // (11/26, review bug 4: the expert's own)
-                for (int t = 0; t < mjobs_[e].nt; ++t)
-                    if (q2_native_kernels(fe.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
-                    else native_quant_h(fe, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
-            }
-        fq_on_ = false;
+        for (int e = 0; e < nb; ++e) {
+            const NativeFmt& fe = mjobs_[e].fmt != nullptr ? *mjobs_[e].fmt : f;   // (QuantLab 11/26, review bug 4: a per-expert K layer's expert - its own)
+            for (int t = 0; t < mjobs_[e].nt; ++t)
+                if (q2_native_kernels(fe.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+                else native_quant_h(fe, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+        }
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);
