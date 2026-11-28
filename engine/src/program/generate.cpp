@@ -12685,6 +12685,8 @@ int main(int argc, char** argv) {
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
         // K/V grows from new VRAM alone (grow_take below), as it does when the cache is at its floor
         int64_t took = 0;   // QuantLab (10/31), STRATA_QL_KV_LOAN: the loan's slots the K/V took (counted in the cache's block below)
+        int64_t q_demoted = 0, q_in_ram = 0, q_on_file = 0;   // QuantLab (10/29): where the experts the cache gives up are read (reported below)
+        double q_ms = 0;
         if (kvg.from_cache) {
             strata::core::VmmRange& r = *xcache.vmm_range();
             const uint64_t G = strata::core::vmm_granularity();
@@ -12715,8 +12717,6 @@ int main(int argc, char** argv) {
             // drive, as the file tier's experts are).  The copy does not grow; the PCIe share and pinned() follow the place.
             std::vector<std::vector<std::pair<float, int32_t>>> ql_victims;   // per layer: (heat, expert) only RAM holds, hottest first
             std::vector<uint8_t> ql_buf;
-            int64_t q_demoted = 0, q_in_ram = 0, q_on_file = 0;
-            double q_ms = 0;
             auto ql_stage = [&](int32_t i, int32_t slot) -> int32_t {   // the victim (its bytes in ql_buf), or -1 (counted)
                 const int64_t l = i / g.n_expert, e = i % g.n_expert;
                 if (srcp == &src && src.has_resident(l, e)) { ++q_in_ram; return -1; }   // in the copy already (a lend slot's, ...)

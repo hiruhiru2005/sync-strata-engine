@@ -445,9 +445,11 @@ std::optional<HostMemoryReading> sample_host_memory_reclaim(uint64_t reclaim_phy
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof status;
     if (!GlobalMemoryStatusEx(&status)) return {};
-    // QuantLab 11/18: the RAM side plus what the process gives back; the commit side as it is (#1607)
-    return combine(std::min<uint64_t>(status.ullAvailPhys + reclaim_phys, status.ullAvailPageFile), status.ullTotalPhys,
-                   CgroupScan{}, memory_limit_bytes());
+    // QuantLab 11/18: the RAM side plus what the process gives back; the commit side as sample_host_memory reads it (#1607, #5742)
+    const uint64_t commit = strata::platform::commit_available((uint64_t) status.ullAvailPageFile,
+                                                               strata::platform::commit_growth((uint64_t) status.ullTotalPhys));
+    return combine(std::min<uint64_t>(status.ullAvailPhys + reclaim_phys, commit), status.ullTotalPhys, CgroupScan{}, memory_limit_bytes(), true,
+                   std::nullopt);
 #else
     (void) reclaim_phys;
     return sample_host_memory();

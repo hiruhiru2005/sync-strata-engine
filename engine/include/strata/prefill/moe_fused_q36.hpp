@@ -21,6 +21,8 @@ struct NativeGeom {
     int gu_type = -1, d_type = -1;
     size_t gu_row = 0, d_row = 0;
     size_t up_off = 0, down_off = 0;
+    size_t sc_off = 0;       ///< (QuantLab) moe_fused_iq.hpp's R1Q2 / bih3 fields: unused by the Qwen3.6 formats, here so the two structs agree
+    float p2[3][4] = {};
 };
 /// The kernels cover this gate/up and down pair on the current device (the rules of moe_fused_iq.cu's native_supported).
 bool native_supported(int gu_type, int d_type);
