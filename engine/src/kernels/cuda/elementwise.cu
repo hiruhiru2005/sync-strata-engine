@@ -444,14 +444,9 @@ __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const vol
          i += (int64_t) gridDim.x * blockDim.x)
         dst[i] = src[i];
 }
-// QuantLab (11/13) STRATA_QL_MAPPED_WIDE=1: a read of mapped host memory is a round trip over PCIe, and a thread's reads
-// go one after another (the plan's ~500 words on 128 threads: 4-5 rounds, 7-13 us a layer in the nsys trace against
-// 1.6-1.8 us for a copy of one round).  One element a thread, so every read is in flight at once.  The same words to the
-// same places: nothing computed changes.
-__global__ void copy_i32_from_mapped_wide_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n) {
-    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
-    if (i < n) dst[i] = src[i];
-}
+// QuantLab (11/13) STRATA_QL_MAPPED_WIDE=1: the CPU rows' copy at one float4 a thread (rows_threads) and the doorbell's
+// ring stored, not read and incremented.  (Its one-element-a-thread copy_i32_from_mapped went at the rebase: upstream's
+// copy_i32_from_mapped is already up to 64 blocks of 128, so ~500 words are one round, and nothing called it.)
 bool mapped_wide() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_MAPPED_WIDE"); return v != nullptr && v[0] == '1'; }();
     return on;
