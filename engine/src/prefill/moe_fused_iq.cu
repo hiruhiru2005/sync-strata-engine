@@ -2826,7 +2826,8 @@ struct DevInfo {
     bool tq = false;    // the trellis kernels (TQK6 / TQ2_T gate/up, TQK7 / TQ2_T down) are set up: by default on sm_86 with 80+ SMs, STRATA_PF_FUSED_TQ=1 on any sm_80+ (fused_tq_default.hpp)
     int occ_tq_gu = 1, occ_tq_d = 1;   // their blocks per multiprocessor (their own)
     bool b3 = false;                   // (QuantLab) Sync's R1Q2 / bih3 classes (K 2..14) set up, on the trellis pairs' rule
-    int occ_b3_gu = 1, occ_b3_d = 1;
+    int occ_b3_gu = 1, occ_b3_d = 1;   // the smallest over the K classes
+    int occ_b3_gu_k[15] = {}, occ_b3_d_k[15] = {};   // (QuantLab, F3) each K class's own (a launch is one class)
     bool nvfp4 = false; // the NVFP4 kernels (gate/up and down) are set up on this sm_80+ card (whether a layer takes them: native_supported)
     int occ_nvfp4_gu = 1, occ_nvfp4_d = 1;   // their blocks per multiprocessor (their own)
 #endif
@@ -2907,7 +2908,15 @@ template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup
     return true;
 }
 template <int T, bool GU> bool setup_one(int& occ) { return setup_ww<T, GU, 4>(occ) && setup_ww<T, GU, 2>(occ); }
-template <bool GU, int... K> bool setup_b3(int& occ) { return (setup_one<180 + K, GU>(occ) && ...); }   // (QuantLab) every K class
+// (QuantLab) every K class; (F3) each class's own occupancy into per[K], occ the smallest of them (what one occupancy for all was)
+template <bool GU, int K> bool setup_b3_one(int& occ, int (&per)[15]) {
+    int o = 1 << 20;
+    if (!setup_one<180 + K, GU>(o)) return false;
+    per[K] = o;
+    occ = std::min(occ, o);
+    return true;
+}
+template <bool GU, int... K> bool setup_b3(int& occ, int (&per)[15]) { return (setup_b3_one<GU, K>(occ, per) && ...); }
 // Turing: one i-quant instance pair.  The 128-row (WW 2) instance must fit and be set up; the 64-row one (WW 4: 256 weight rows, about 6 KB more shared memory) only if it fits 64 KB too.
 // A format not in kT75Formats is left out.  A failed WW 2 set-up leaves occ as it was.
 template <int T, bool GU> void t75_setup(DevInfo& d, int& occ) {
@@ -3145,8 +3154,8 @@ const DevInfo& dev_info() {
     // (QuantLab, Sync R1 / R2) the R1Q2 / bih3 classes: all K 2..14 set up or none.  On every card where they set up, unless STRATA_PF_FUSED_TQ is 0
     // (the trellis pairs' switch): Sync's packs have no other int8 prompt path in a build without MMQ, and its cards are the 12 GB class (an RTX 3080 has
     // 68 SMs: the trellis pairs' default of 80 SMs or more, measured on the A6000 for Gyro-S, would leave them on the FP16 path)
-    if (int og = 1 << 20, od = 1 << 20; d.ok && tq_env() != 0 && setup_b3<true, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14>(og) &&
-                                       setup_b3<false, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14>(od)) {
+    if (int og = 1 << 20, od = 1 << 20; d.ok && tq_env() != 0 && setup_b3<true, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14>(og, d.occ_b3_gu_k) &&
+                                       setup_b3<false, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14>(od, d.occ_b3_d_k)) {
         d.b3 = true;
         d.occ_b3_gu = og;
         d.occ_b3_d = od;
@@ -4111,7 +4120,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             launch<T_TQ2_T, true>(ww, (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_tq_gu), b, g, tb,
                                   xa, src, ha, g_rot_on ? dm : nullptr, s);
             break;
-#define STRATA_B3_GU(K) case 180 + K: launch<180 + K, true>(ww, (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_b3_gu), \
+#define STRATA_B3_GU(K) case 180 + K: launch<180 + K, true>(ww, (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_b3_gu_k[K]), \
                                                      b, g, tb, xa, src, ha, g_rot_on ? dm : nullptr, s); break;
         // (QuantLab) Sync's R1Q2 / bih3 gate/up of one K class (the other classes' blobs nullptr in b): as the trellis pairs
         STRATA_B3_GU(2) STRATA_B3_GU(3) STRATA_B3_GU(4) STRATA_B3_GU(5) STRATA_B3_GU(6) STRATA_B3_GU(7) STRATA_B3_GU(8) STRATA_B3_GU(9) STRATA_B3_GU(10)
@@ -4144,9 +4153,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 if (b.blob[e - b.e0] == nullptr) mk[(e - b.e0) >> 6] &= ~(1ull << ((e - b.e0) & 63));
             rot_quant_h_kernel<<<blocks(nw, 8), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, (uint8_t*) ha, mk[0], mk[1]);
         }
-        const unsigned gt = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_b3_d);
-        switch (g.d_type) {
-#define STRATA_B3_D(K) case 180 + K: launch<180 + K, false>(ww, gt, b, g, tb, ha, src, nullptr, dm, s); break;
+        switch (g.d_type) {   // (F3) the class's own occupancy
+#define STRATA_B3_D(K) case 180 + K: launch<180 + K, false>(ww, (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_b3_d_k[K]), \
+                                                     b, g, tb, ha, src, nullptr, dm, s); break;
             STRATA_B3_D(2) STRATA_B3_D(3) STRATA_B3_D(4) STRATA_B3_D(5) STRATA_B3_D(6) STRATA_B3_D(7) STRATA_B3_D(8) STRATA_B3_D(9) STRATA_B3_D(10)
             STRATA_B3_D(11) STRATA_B3_D(12) STRATA_B3_D(13) STRATA_B3_D(14)
 #undef STRATA_B3_D
