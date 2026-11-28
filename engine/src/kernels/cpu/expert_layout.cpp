@@ -794,6 +794,16 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                   "R1Q2 blocks are read by the mixed-layer kernels only";
             return false;
         }
+    // (rebase onto 0.2.23) the decode's per-expert K kernels are GUT / GDN, which read R1Q2 blocks only: a mixed layer without
+    // them (a v6 pack before r1q2.txt) is refused here by name, never computed some other way
+    for (int64_t l = 0; l < (int64_t) L.mixed_layer.size(); ++l)
+        if (L.layer_mixed(l))
+            for (const NativeFmt& c : L.cls_fmt[(size_t) l])
+                if (!c.r1q2) {
+                    err = "this pack's format (per-expert K, layer " + std::to_string(l) +
+                          ", without R1Q2 blocks) cannot be read by this engine: please update the model";
+                    return false;
+                }
     g_layout = L;
     return true;
 #endif

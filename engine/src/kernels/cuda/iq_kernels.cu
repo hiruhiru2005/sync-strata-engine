@@ -2963,134 +2963,6 @@ __device__ __forceinline__ const uint8_t* r1q2_scales_at(const uint8_t* blob, in
     return blob + (codes + 15) / 16 * 16;
 }
 
-// QuantLab (11/9): STAGED (STRATA_QL_TQMIX_SMEM=1) - the R1Q2 rows read the int8 codebook from shared memory, staged
-// once per block before any warp leaves (a warp's 32 lookups land in ~27 different 32-byte sectors of the 4 KB global
-// table; in shared memory they cost the bank conflicts only).  The same entries, so bitwise the same sums.
-template<bool STAGED, int PROBE = 0>
-__global__ void __launch_bounds__(256) native_gu_tqmix_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                              const int32_t* __restrict__ grp_start,
-                                                              const int32_t* __restrict__ n_groups,
-                                                              const int32_t* __restrict__ ent_tok,
-                                                              const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                              float* __restrict__ gate, float* __restrict__ up, int rch) {
-    const int ng = *n_groups;
-    if (blockIdx.y >= ng) return;
-    __shared__ __align__(16) uint16_t s_lut[STAGED ? 2048 : 8];
-    if constexpr (STAGED) {
-        for (int i = threadIdx.x; i < 1024; i += blockDim.x) ((uint32_t*) s_lut)[i] = ((const uint32_t*) tq_lut_i8)[i];
-        __syncthreads();
-    }
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    for (int ch = 0; ch < rch; ++ch) {   // QuantLab (11/11): rch chunks of GU_ROWS rows per block (1: the old launch)
-    const int row = (blockIdx.x * rch + ch) * GU_ROWS + warp;             // 0 .. 2*n_ff
-    if (row >= 2 * L.n_ff) return;
-    const bool is_up = row >= L.n_ff;
-    const int r = is_up ? row - (int) L.n_ff : row;
-    const int nb = (int) (L.n_embd / 128), xb = (int) (L.n_embd / 32);
-    float* dst = is_up ? up : gate;
-    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        const unsigned long long p = grp_ptr[g];
-        const int kg = (int) (p >> kTqTagShift) & 15;
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        if (L.r1q2) {   // QuantLab (10/31): R1Q2 blocks - the scales after the codes, matrix gate (0) or up (1)
-            const int kd = (int) (p >> (kTqTagShift + 4)) & 15;
-            const uint8_t* blob = (const uint8_t*) (p & kTqAddrMask);
-            const size_t row_c = (size_t) nb * (size_t) (4 * kg), qge = (size_t) (nb + 3) / 4;
-            const uint8_t* wr = blob + (is_up ? row_c * (size_t) L.n_ff : 0) + (size_t) r * row_c;
-            const uint8_t* sc = r1q2_scales_at(blob, kg, kd, L.n_embd, L.n_ff) +
-                                (is_up ? (size_t) L.n_ff * 2 + (size_t) nb * 2 + (size_t) L.n_ff * qge : 0);
-            const uint16_t* rb = (const uint16_t*) sc;
-            const uint16_t* cs = (const uint16_t*) (sc + (size_t) L.n_ff * 2);
-            const uint8_t* qrow = sc + (size_t) L.n_ff * 2 + (size_t) nb * 2 + (size_t) r * qge;
-            const float* p2 = L.p2[is_up ? 1 : 0];
-            const float rbase = tq_h2f(rb[r]);
-#define STRATA_TQ_MIX_GU_R1(K, T) case K: tqmix_gu_rows_r1<T, STAGED, PROBE>(wr, cs, qrow, p2, rbase, xq, ent_tok, e0, e1, xb, nb, lane, dst, L.n_ff, r, s_lut); break;
-            if (L.tq_bih3) {   // QuantLab (11/12): a bih3 layer (types 180 + K)
-                switch (kg) {
-                    STRATA_TQ_MIX_KS_B(STRATA_TQ_MIX_GU_R1)
-                    default: break;
-                }
-            } else {
-                switch (kg) {
-                    STRATA_TQ_MIX_KS(STRATA_TQ_MIX_GU_R1)
-                    default: break;
-                }
-            }
-#undef STRATA_TQ_MIX_GU_R1
-            continue;
-        }
-        const size_t gu_row = (size_t) nb * (size_t) (2 + 4 * kg);
-        const uint8_t* wr = (const uint8_t*) (p & kTqAddrMask) + (is_up ? gu_row * (size_t) L.n_ff : 0) + (size_t) r * gu_row;
-        switch (kg) {   // block-uniform: one group per block row
-#define STRATA_TQ_MIX_GU(K, T) case K: tqmix_gu_rows<T>(wr, xq, ent_tok, e0, e1, xb, nb, lane, dst, L.n_ff, r); break;
-            STRATA_TQ_MIX_KS(STRATA_TQ_MIX_GU)
-#undef STRATA_TQ_MIX_GU
-            default: break;   // (refused at startup: tq_mix_supported)
-        }
-    }
-    }   // the row chunks
-}
-
-template<bool STAGED, int PROBE = 0>
-__global__ void __launch_bounds__(256) native_down_tqmix_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                                const int32_t* __restrict__ grp_start,
-                                                                const int32_t* __restrict__ n_groups,
-                                                                const int32_t* __restrict__ ent_dst,
-                                                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                                float* __restrict__ out, int rch) {
-    const int ng = *n_groups;
-    if (blockIdx.y >= ng) return;
-    __shared__ __align__(16) uint16_t s_lut[STAGED ? 2048 : 8];
-    if constexpr (STAGED) {
-        for (int i = threadIdx.x; i < 1024; i += blockDim.x) ((uint32_t*) s_lut)[i] = ((const uint32_t*) tq_lut_i8)[i];
-        __syncthreads();
-    }
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    for (int ch = 0; ch < rch; ++ch) {   // QuantLab (11/11): rch chunks of 8 rows per block (1: the old launch)
-    const int r = (blockIdx.x * rch + ch) * 8 + warp;
-    if (r >= L.n_embd) return;
-    const int nb = (int) (L.n_ff / 128), hb = (int) (L.n_ff / 32), nbg = (int) (L.n_embd / 128);
-    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        const unsigned long long p = grp_ptr[g];
-        const int kg = (int) (p >> kTqTagShift) & 15, kd = (int) (p >> (kTqTagShift + 4)) & 15;
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        if (L.r1q2) {   // QuantLab (10/31): R1Q2 blocks - the down matrix's scales after gate's and up's
-            const uint8_t* blob = (const uint8_t*) (p & kTqAddrMask);
-            const size_t gu_c = (size_t) nbg * (size_t) (4 * kg), d_c = (size_t) nb * (size_t) (4 * kd);
-            const size_t qge = (size_t) (nbg + 3) / 4, qdf = (size_t) (nb + 3) / 4;
-            const uint8_t* wr = blob + 2 * gu_c * (size_t) L.n_ff + (size_t) r * d_c;
-            const uint8_t* sc = r1q2_scales_at(blob, kg, kd, L.n_embd, L.n_ff) +
-                                2 * ((size_t) L.n_ff * 2 + (size_t) nbg * 2 + (size_t) L.n_ff * qge);
-            const uint16_t* rb = (const uint16_t*) sc;
-            const uint16_t* cs = (const uint16_t*) (sc + (size_t) L.n_embd * 2);
-            const uint8_t* qrow = sc + (size_t) L.n_embd * 2 + (size_t) nb * 2 + (size_t) r * qdf;
-            const float rbase = tq_h2f(rb[r]);
-#define STRATA_TQ_MIX_DOWN_R1(K, T) case K: tqmix_down_rows_r1<T, STAGED, PROBE>(wr, cs, qrow, L.p2[2], rbase, hq, ent_dst, e0, e1, hb, nb, lane, out, L.n_embd, r, s_lut); break;
-            if (L.tq_bih3) {   // QuantLab (11/12): a bih3 layer (types 180 + K)
-                switch (kd) {
-                    STRATA_TQ_MIX_KS_B(STRATA_TQ_MIX_DOWN_R1)
-                    default: break;
-                }
-            } else {
-                switch (kd) {
-                    STRATA_TQ_MIX_KS(STRATA_TQ_MIX_DOWN_R1)
-                    default: break;
-                }
-            }
-#undef STRATA_TQ_MIX_DOWN_R1
-            continue;
-        }
-        const size_t gu_row = (size_t) nbg * (size_t) (2 + 4 * kg), d_row = (size_t) nb * (size_t) (2 + 4 * kd);
-        const uint8_t* wr = (const uint8_t*) (p & kTqAddrMask) + 2 * gu_row * (size_t) L.n_ff + (size_t) r * d_row;
-        switch (kd) {
-#define STRATA_TQ_MIX_DOWN(K, T) case K: tqmix_down_rows<T>(wr, hq, ent_dst, e0, e1, hb, nb, lane, out, L.n_embd, r); break;
-            STRATA_TQ_MIX_KS(STRATA_TQ_MIX_DOWN)
-#undef STRATA_TQ_MIX_DOWN
-            default: break;
-        }
-    }
-    }   // the row chunks
-}
 
 // ---------------------------------------------------------------- QuantLab (11/12): GUT, task 4 reopened
 // STRATA_QL_TQMIX_GUT=1 (R1Q2 mixed layers): gate/up with one thread per 128-weight block.  The task-4 cut-outs showed
@@ -9586,11 +9458,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     if (L.gu_type == kTqMixedType) {   // QuantLab: a layer of per-expert trellis K (tq_mix.hpp), its own three passes
         const int64_t gyq = (grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
-        const dim3 gq((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gyq);
-        // QuantLab (11/12) STRATA_QL_TQMIX_GUT=1: gate/up and the SwiGLU by native_gut_tqmix_kernel (one thread a block)
-        static const bool tq_gut = [] { const char* v = std::getenv("STRATA_QL_TQMIX_GUT"); return v && v[0] == '1'; }();
-        const bool gut = tq_gut && L.r1q2 && L.n_embd % 128 == 0 && L.n_embd / 128 <= 256;
-        if (gut) {
+        // QuantLab (11/12) GUT: gate/up and the SwiGLU by native_gut_tqmix_kernel (one thread a block) - since the rebase onto
+        // 0.2.23 the only gate/up of a per-expert K layer (the load refuses a mixed layer without R1Q2 blocks: expert_layout.cpp)
+        if (!L.r1q2 || L.n_embd % 128 != 0 || L.n_embd / 128 > 256 || L.n_ff % 128 != 0 || L.n_ff / 128 > 256) {
+            std::fprintf(stderr, "native_expert_grouped: a per-expert K layer needs R1Q2 blocks and n_embd, n_ff multiples of 128 "
+                                 "up to 32768 (got r1q2 %d, %lld, %lld)\n", (int) L.r1q2, (long long) L.n_embd, (long long) L.n_ff);
+            std::exit(1);
+        }
+        {
             const int rpb = 256 / (int) (L.n_embd / 128);
             const dim3 gg((unsigned) ((L.n_ff + rpb - 1) / rpb), (unsigned) gyq);
             if (L.tq_bih3) {
@@ -9600,11 +9475,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 if (gut_sl) native_gut_tqmix_kernel<false, 0, true><<<gg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, h);
                 else native_gut_tqmix_kernel<false, 0><<<gg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, h);
             }
-        } else
-        native_gu_tqmix_kernel<false><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, 1);
+        }
         check("native_expert_grouped/gu (per-expert K)");
         const long long nhq = (long long) cap_entries * L.n_ff;
-        if (!gut) swiglu_entries_kernel<<<(unsigned) ((nhq + 255) / 256), 256, 0, s>>>(gate, up, h, nhq);
         // QuantLab (11/13) STRATA_QL_FUSE_HADQ=1: the rotation and the q8_1 blocks in one launch (the same h, the same hq)
         if (L.had_block > 0 && ql_fuse_hadq_on())
             hadamard_q8_1_rows(h, h, hq, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
@@ -9613,12 +9486,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             quantize_q8_1_kernel<<<(unsigned) ((nhq + 255) / 256), 256, 0, s>>>(h, hq, nhq);
         }
         check("native_expert_grouped/swiglu (per-expert K)");
-        const dim3 gdq((unsigned) ((L.n_embd + 8 - 1) / 8), (unsigned) gyq);
-        // QuantLab (11/12) STRATA_QL_TQMIX_GDN=1: the down rows by native_gdn_tqmix_kernel (one thread a block)
-        static const bool tq_gdn = [] { const char* v = std::getenv("STRATA_QL_TQMIX_GDN"); return v && v[0] == '1'; }();
-        if (tq_gdn && L.r1q2 && L.n_ff % 128 == 0 && L.n_ff / 128 <= 256) {
+        // QuantLab (11/12) GDN: the down rows by native_gdn_tqmix_kernel (one thread a block) - the only down of a per-expert
+        // K layer since the rebase onto 0.2.23 (its shape checked above)
+        {
             const int rpd = 256 / (int) (L.n_ff / 128);
-            const dim3 gd2((unsigned) ((L.n_embd + rpd - 1) / rpd), (unsigned) gdq.y);
+            const dim3 gd2((unsigned) ((L.n_embd + rpd - 1) / rpd), (unsigned) gyq);
             static const bool gdn_sl = [] { const char* v = std::getenv("STRATA_QL_GUT_SMEM"); return !(v && v[0] == '0'); }();
             if (L.tq_bih3) {
                 native_gdn_tqmix_kernel<true, 0><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -9626,8 +9498,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 if (gdn_sl) native_gdn_tqmix_kernel<false, 0, true><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else native_gdn_tqmix_kernel<false, 0><<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             }
-        } else
-        native_down_tqmix_kernel<false><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, 1);
+        }
         check("native_expert_grouped/down (per-expert K)");
         return;
     }
