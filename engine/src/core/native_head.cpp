@@ -117,27 +117,18 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = "native head: expected a natively supported output.weight with the canonical head dimensions";
             return false;
         }
-        // QuantLab (10/31): STRATA_QL_DENSE_TQ may name output.weight: its trellis bytes replace the GGUF's
-        int tq_type = -1;
-        std::vector<uint8_t> tq_host;
-        const bool tq = ql_dense_tq_read("output.weight", n_in, n_out, tq_type, tq_host, err);
-        if (!err.empty()) return false;
-        if (tq && ql_dense_tq_signs((int) n_in) == nullptr) { err = "native head: no trellis signs for its width"; return false; }
-        // (the rebase onto upstream 0.2.23, 11/28: the decode window and the drafter do not rotate the head's input here - upstream
-        // rewrote those spots (q8_head) and no shipped pack names output.weight in STRATA_QL_DENSE_TQ - so a trellis head is refused)
-        if (tq) { err = "native head: a trellis output head (STRATA_QL_DENSE_TQ names output.weight) is not wired in this build"; return false; }
-        // QuantLab (11/4): or dense_nq names it in another ordinary type (no rotation)
+        // QuantLab (11/4): dense_nq may name output.weight in another ordinary type (no rotation)
         int nq_type = -1;
         std::vector<uint8_t> nq_host;
-        const bool nq = !tq && ql_dense_nq_read("output.weight", n_in, n_out, nq_type, nq_host, err);
+        const bool nq = ql_dense_nq_read("output.weight", n_in, n_out, nq_type, nq_host, err);
         if (!err.empty()) return false;
-        const int up_type = tq ? tq_type : nq ? nq_type : (int) tensor->type;
+        const int up_type = nq ? nq_type : (int) tensor->type;
         // (the rebase onto upstream 0.2.23: upstream's paths below - the two-card split, the host head, the upload - read the
         // head's bytes through this one pointer and its type through up_type, so dense_nq's replacement reaches all of them)
         const void* const head_src = nq ? (const void*) nq_host.data() : gguf.tensor_data(*tensor);
         const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes(up_type, (int) n_in, (int) n_out);
         const uint64_t payload = gguf.file_size() - gguf.data_start();
-        if (!tq && !nq && (tensor->offset > payload || bytes > payload - tensor->offset)) {
+        if (!nq && (tensor->offset > payload || bytes > payload - tensor->offset)) {
             err = "native head: truncated output.weight payload";
             return false;
         }
@@ -278,9 +269,6 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = up_type;
-        if (tq)
-            std::fprintf(stderr, "strata: QuantLab: STRATA_QL_DENSE_TQ: the output head as trellis type %d (%.1f MiB)\n",
-                         type_, bytes / 1048576.0);
         if (nq)
             std::fprintf(stderr, "strata: QuantLab: dense_nq: the output head as type %d (%.1f MiB)\n", type_, bytes / 1048576.0);
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1

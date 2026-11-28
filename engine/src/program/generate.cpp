@@ -6326,21 +6326,6 @@ int main(int argc, char** argv) {
             return 1;
         }
         const std::string pack_sha = tl::tq_lut_sha256();
-        if (const char* dtq = std::getenv("STRATA_QL_DENSE_TQ"); dtq != nullptr && *dtq) {
-            const std::string dpath = std::string(dtq) + "/" + tl::kTqLutFile;
-            std::string dsha = tl::tq_lut_builtin_sha256();
-            if (std::filesystem::exists(dpath, lut_ec) && !tl::tq_lut_file_sha256(dpath, dsha, err)) {
-                std::fprintf(stderr, "strata generate: QuantLab: STRATA_QL_DENSE_TQ's trellis codebook: %s\n", err.c_str());
-                return 1;
-            }
-            if (dsha != pack_sha) {
-                std::fprintf(stderr, "strata generate: QuantLab: the trellis dense matrices (STRATA_QL_DENSE_TQ=%s) were quantized "
-                                     "with codebook %.12s, the pack's experts with %.12s: they must use the same one (the "
-                                     "codebook a set was quantized with goes beside it as %s)\n",
-                             dtq, dsha.c_str(), pack_sha.c_str(), tl::kTqLutFile);
-                return 1;
-            }
-        }
         if (pack_lut && !tl::tq_lut_builtin()) {
             bool other_gpus = !o.layer_split.empty();
             for (int r = 0; r < 3; ++r)
@@ -15382,12 +15367,6 @@ int main(int argc, char** argv) {
                         for (const char* n : {"dense_nq.txt", "dense_nq.bin"}) stamp(strata::core::ql_dense_nq_dir() + "/" + n);
                     if (srcp != nullptr)
                         for (const auto& input : srcp->model_inputs()) stamp(input.second);
-                    // QuantLab (10/31): the trellis dense matrices change every K/V a conversation holds
-                    if (const char* tqd = std::getenv("STRATA_QL_DENSE_TQ"); tqd != nullptr && *tqd)
-                        for (const char* n : {"dense_tq.txt", "dense_tq.bin", "dense_signs.txt"}) stamp(std::string(tqd) + "/" + n);
-                    if (const char* tqd = std::getenv("STRATA_QL_DENSE_TQ"); tqd != nullptr && *tqd &&
-                        std::filesystem::exists(std::string(tqd) + "/" + strata::kernels::kTqLutFile))
-                        stamp(std::string(tqd) + "/" + strata::kernels::kTqLutFile);
                     c.switches.push_back({"ql.pack_files", (int64_t) pk.digest()});
                 }
                 config_fp = strata::core::session_config_fingerprint(c);

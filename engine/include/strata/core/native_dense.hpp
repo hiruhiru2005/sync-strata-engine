@@ -7,18 +7,6 @@
 
 namespace strata::core {
 
-// QuantLab (10/31), STRATA_QL_DENSE_TQ=<dir> (opt-in; unset: byte-identical): the projection matrices (attn_qkv, attn_gate,
-// ssm_out, attn_q/k/v, attn_output, the shared experts) come from <dir>/dense_tq.bin as APR trellis blocks (types 144-146,
-// 169-174, 2 + 4K bytes per 128 values) instead of the GGUF.  Their weights are stored Hadamard-rotated along the input
-// (W' = W diag(s) H, per 128 values, signs s per input width from <dir>/dense_signs.txt), so a reader rotates its input
-// the same way first (strata::kernels::hadamard_rows with ql_dense_tq_signs(width)).  Index <dir>/dense_tq.txt:
-// "name type ne0 ne1 offset bytes" per line (ne0 = n_in).
-bool ql_dense_tq_active();
-const float* ql_dense_tq_signs(int width);   // device signs (loaded with the matrices); nullptr when absent
-// the trellis bytes of `name` (n_in ne0, n_out ne1) when the folder names it: true with type/out filled; false with err
-// empty when it does not, false with err set when it does but does not match
-bool ql_dense_tq_read(const std::string& name, int64_t ne0, int64_t ne1, int& type, std::vector<uint8_t>& out,
-                      std::string& err);
 // QuantLab (11/4): dense matrices in other ORDINARY ggml types (Q4_K, Q5_K, Q5_1, ...: no trellis, no rotation), the
 // GGUF's own block layout: index dense_nq.txt ("name type ne0 ne1 offset bytes", ne0 = n_in), bytes dense_nq.bin.
 // From STRATA_QL_DENSE_NQ=<dir>, or else from the pack itself when it holds dense_nq.txt (STRATA_QL_DENSE_NQ=0: off).

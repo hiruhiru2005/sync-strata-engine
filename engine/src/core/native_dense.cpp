@@ -31,51 +31,8 @@
 
 namespace strata::core {
 namespace {
-// ---- QuantLab (10/31): the trellis dense matrices (STRATA_QL_DENSE_TQ), see native_dense.hpp
+// ---- QuantLab: an index entry of the dense replacements (dense_nq.txt: name type ne0 ne1 offset bytes)
 struct TqEntry { int type; int64_t ne0, ne1; uint64_t offset, bytes; };
-struct TqDense {
-    bool on = false;
-    std::string dir, error;
-    std::map<std::string, TqEntry> index;
-    std::map<int, std::vector<float>> signs;     // width -> host signs (kept: the device copies are cached by it)
-    std::map<int, const float*> dsigns;          // width -> device signs, filled by NativeDense::load
-};
-TqDense& tq_dense() {
-    static TqDense t = [] {
-        TqDense d;
-        const char* env = std::getenv("STRATA_QL_DENSE_TQ");
-        if (env == nullptr || !*env) return d;
-        d.dir = env;
-        std::ifstream idx(d.dir + "/dense_tq.txt");
-        if (!idx) { d.error = "STRATA_QL_DENSE_TQ: " + d.dir + "/dense_tq.txt is missing"; return d; }
-        std::string line;
-        while (std::getline(idx, line)) {
-            if (line.empty() || line[0] == '#') continue;
-            std::istringstream ss(line);
-            std::string name;
-            TqEntry e{};
-            if (!(ss >> name >> e.type >> e.ne0 >> e.ne1 >> e.offset >> e.bytes)) { d.error = "STRATA_QL_DENSE_TQ: bad line: " + line; return d; }
-            d.index[name] = e;
-        }
-        std::ifstream sg(d.dir + "/dense_signs.txt");
-        if (!sg) { d.error = "STRATA_QL_DENSE_TQ: " + d.dir + "/dense_signs.txt is missing"; return d; }
-        while (std::getline(sg, line)) {
-            std::istringstream ss(line);
-            std::string key;
-            if (!(ss >> key) || key != "signs") continue;
-            int w = 0;
-            ss >> w;
-            std::vector<float> v;
-            float x;
-            while (ss >> x) v.push_back(x);
-            if (w <= 0 || (int) v.size() != w) { d.error = "STRATA_QL_DENSE_TQ: bad signs line for width " + std::to_string(w); return d; }
-            d.signs[w] = std::move(v);
-        }
-        d.on = !d.index.empty();
-        return d;
-    }();
-    return t;
-}
 // `load` makes one cudaMalloc per projection matrix, and the driver backs each call with 2 MiB granules
 // (measured on the RTX 5060: 300 buffers of 6.73 MiB asked 2019 MiB and cost 2400).  So a stage's real
 // footprint is the granule-rounded sum, not the payload sum.  This rule - a granule for every matrix of a
@@ -346,10 +303,6 @@ bool ql_dense_nq_init(const std::string& pack_dir, std::string& err) {
     std::error_code ec;
     const auto size = std::filesystem::file_size(dir + "/dense_nq.bin", ec);
     if (ec || size < end) { err = "dense_nq.bin in " + dir + " is missing or shorter than its index"; return false; }
-    for (const auto& [name, e] : d.index)
-        if (tq_dense().on && tq_dense().index.count(name)) {
-            err = "dense_nq and STRATA_QL_DENSE_TQ both replace " + name; return false;
-        }
     d.dir = dir;
     d.on = !d.index.empty();
     return true;
@@ -384,34 +337,6 @@ std::string ql_dense_nq_unused() {
     return out;
 }
 
-bool ql_dense_tq_active() { return tq_dense().on && tq_dense().error.empty(); }
-bool ql_dense_tq_read(const std::string& name, int64_t ne0, int64_t ne1, int& type, std::vector<uint8_t>& out,
-                      std::string& err) {
-    auto& t = tq_dense();
-    if (!t.on) return false;
-    auto it = t.index.find(name);
-    if (it == t.index.end()) return false;
-    const TqEntry& e = it->second;
-    if (!strata::kernels::native_tq_type(e.type) || e.ne0 != ne0 || e.ne1 != ne1 ||
-        e.bytes != strata::kernels::native_mmvq_weight_bytes(e.type, (int) ne0, (int) ne1)) {
-        err = "STRATA_QL_DENSE_TQ: " + name + " does not match its expected shape or type";
-        return false;
-    }
-    std::ifstream f(t.dir + "/dense_tq.bin", std::ios::binary);
-    out.resize(e.bytes);
-    f.seekg((std::streamoff) e.offset);
-    if (!f || !f.read((char*) out.data(), (std::streamsize) e.bytes)) {
-        err = "STRATA_QL_DENSE_TQ: dense_tq.bin is short at " + name;
-        return false;
-    }
-    type = e.type;
-    return true;
-}
-const float* ql_dense_tq_signs(int width) {
-    auto& t = tq_dense();
-    auto it = t.dsigns.find(width);
-    return it == t.dsigns.end() ? nullptr : it->second;
-}
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
@@ -485,13 +410,10 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     err = "native dense: incompatible matrix " + tensor.name;
                     return false;
                 }
-                const auto tq = tq_dense().index.find(tensor.name);   // QuantLab: the trellis matrix replaces it
-                const auto nq = nq_dense().index.find(tensor.name);   // QuantLab (11/4): or an ordinary type does
-                total += alloc_bytes(tq_dense().on && tq != tq_dense().index.end()
-                                         ? tq->second.bytes
-                                         : nq_dense().on && nq != nq_dense().index.end()
-                                               ? nq->second.bytes
-                                               : strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1));
+                const auto nq = nq_dense().index.find(tensor.name);   // QuantLab (11/4): an ordinary type replaces it (dense_nq)
+                total += alloc_bytes(nq_dense().on && nq != nq_dense().index.end()
+                                         ? nq->second.bytes
+                                         : strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1));
             }
         }
         if (hc_q8_env())   // a bf16 pack: `load` quantizes the layers' down / up projections that the GGUF does not carry as Q8_0
@@ -563,19 +485,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     };
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
-    if (!tq_dense().error.empty()) { err = tq_dense().error; return false; }
-    std::ifstream tq_bin;
-    uint64_t tq_count = 0, tq_bytes = 0, tq_replaced = 0;
     uint64_t nq_count = 0, nq_bytes = 0, nq_replaced = 0;   // QuantLab (11/4): dense_nq
-    if (tq_dense().on) {
-        tq_bin.open(tq_dense().dir + "/dense_tq.bin", std::ios::binary);
-        if (!tq_bin) { err = "STRATA_QL_DENSE_TQ: " + tq_dense().dir + "/dense_tq.bin is missing"; return false; }
-        for (auto& [w, host] : tq_dense().signs) {
-            const float* d = strata::kernels::hadamard_device_signs(host.data(), w);
-            if (d == nullptr) { err = "STRATA_QL_DENSE_TQ: the signs of width " + std::to_string(w) + " could not be uploaded"; return false; }
-            tq_dense().dsigns[w] = d;
-        }
-    }
     try {
         std::vector<Pending> pending;
         std::set<std::string> seen;
@@ -685,41 +595,19 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                // QuantLab (10/31): a matrix STRATA_QL_DENSE_TQ names is uploaded from dense_tq.bin in its trellis type
-                const auto tqe = tq_dense().on ? tq_dense().index.find(tensor.name) : tq_dense().index.end();
-                const bool tq_this = tq_dense().on && tqe != tq_dense().index.end();
-                std::vector<uint8_t> tq_host;
-                if (tq_this) {
-                    const TqEntry& e = tqe->second;
-                    if (!strata::kernels::native_tq_type(e.type) || e.ne0 != ref.ne0 || e.ne1 != ref.ne1 ||
-                        e.bytes != strata::kernels::native_mmvq_weight_bytes(e.type, (int) ref.ne0, (int) ref.ne1) ||
-                        ql_dense_tq_signs((int) ref.ne0) == nullptr) {
-                        err = "STRATA_QL_DENSE_TQ: " + tensor.name + " does not match (type " + std::to_string(e.type) +
-                              ", " + std::to_string(e.ne0) + " x " + std::to_string(e.ne1) + ", or no signs for its width)";
-                        return false;
-                    }
-                    tq_host.resize(e.bytes);
-                    tq_bin.seekg((std::streamoff) e.offset);
-                    if (!tq_bin.read((char*) tq_host.data(), (std::streamsize) e.bytes)) {
-                        err = "STRATA_QL_DENSE_TQ: dense_tq.bin is short at " + tensor.name; return false;
-                    }
-                    ++tq_count;
-                    tq_bytes += e.bytes;
-                    tq_replaced += strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
-                }
-                // QuantLab (11/4): or dense_nq replaces it in another ordinary type (no rotation)
+                // QuantLab (11/4): dense_nq replaces it in another ordinary type (no rotation)
                 int nq_type = -1;
                 std::vector<uint8_t> nq_host;
-                const bool nq_this = !tq_this && ql_dense_nq_read(tensor.name, ref.ne0, ref.ne1, nq_type, nq_host, err);
+                const bool nq_this = ql_dense_nq_read(tensor.name, ref.ne0, ref.ne1, nq_type, nq_host, err);
                 if (!err.empty()) return false;
                 if (nq_this) {
                     ++nq_count;
                     nq_bytes += nq_host.size();
                     nq_replaced += strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
                 }
-                const int up_type = tq_this ? tqe->second.type : nq_this ? nq_type : (int) tensor.type;
+                const int up_type = nq_this ? nq_type : (int) tensor.type;
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(up_type, (int) ref.ne0, (int) ref.ne1);
-                const bool do_inplace = !tq_this && !nq_this && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
+                const bool do_inplace = !nq_this && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
                                         strata::kernels::native_q8_0_inplace_enabled() &&
                                         strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
                 void* allocation = nullptr;
@@ -732,9 +620,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                                                (int) ref.ne1);
                         status = cudaMemcpy(data.get(), host.data(), bytes, cudaMemcpyHostToDevice);
                     } else {
-                        status = cudaMemcpy(data.get(), tq_this ? (const void*) tq_host.data()
-                                                        : nq_this ? (const void*) nq_host.data() : gguf.tensor_data(tensor), bytes,
-                                            cudaMemcpyHostToDevice);   // (QuantLab: the trellis blocks or dense_nq's when named)
+                        status = cudaMemcpy(data.get(), nq_this ? (const void*) nq_host.data() : gguf.tensor_data(tensor), bytes,
+                                            cudaMemcpyHostToDevice);   // (QuantLab: dense_nq's when named)
                     }
                 }
                 if (status != cudaSuccess) {
@@ -753,7 +640,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
                 // copy stays: the prompt path's GEMMs read it).
                 DevicePtr packed;
-                if (!tq_this && !nq_this && !do_inplace && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
+                if (!nq_this && !do_inplace && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
                     strata::kernels::native_q8_0_packed_enabled() &&
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
                     std::vector<uint8_t> host(bytes);
@@ -918,10 +805,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);
-        if (tq_count)
-            std::fprintf(stderr, "strata: QuantLab: STRATA_QL_DENSE_TQ: %llu projection matrices as trellis blocks from %s "
-                                 "(%.1f MiB in place of %.1f MiB)\n", (unsigned long long) tq_count, tq_dense().dir.c_str(),
-                         tq_bytes / 1048576.0, tq_replaced / 1048576.0);
         if (nq_count)
             std::fprintf(stderr, "strata: QuantLab: dense_nq: %llu matrices from %s (projections %.1f MiB in place of "
                                  "%.1f MiB; hyper-connection ones requantized to Q8_0 for the STRATA_HC_Q8 read)\n",

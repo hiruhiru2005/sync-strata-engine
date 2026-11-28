@@ -1445,9 +1445,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
-        // QuantLab (10/31): the trellis projections' rotated input and its q8_1 blocks (STRATA_QL_DENSE_TQ only)
-        tqr_x_ = strata::core::ql_dense_tq_active() ? b.take<float>(T * (uint64_t) max_in) : nullptr;
-        tqr_q_ = strata::core::ql_dense_tq_active() ? b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, (int) T)) : nullptr;
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
             strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
@@ -1772,7 +1769,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int side_mixer_mode = g_side_mixer();
     const bool side_mixer = side_mixer_mode >= 1;
     const bool batch_side = batch_rec_ && batch_side_mixer_on();
-    const bool side_proj = side_mixer_mode >= 2 && (!batch_rec_ || batch_side) && !strata::core::ql_dense_tq_active();   // fork b063c13: the GDN gate projection, the QSA queries (QuantLab: not with STRATA_QL_DENSE_TQ)
+    const bool side_proj = side_mixer_mode >= 2 && (!batch_rec_ || batch_side);   // fork b063c13: the GDN gate projection, the QSA queries
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
         if (to == side_) note_prio_fork(from);   // STRATA_GRAPH_PRIO: where the high-priority branch leaves cs
         if (cudaEventRecord(e, from) == cudaSuccess && cudaStreamWaitEvent(to, e, 0) == cudaSuccess) return true;
@@ -1875,7 +1872,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                          l2pf_env, (double) max_layer / 1048576.0, l2pf_mib > 0 ? ", capped" : "");
         }
     }
-    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer && !strata::core::ql_dense_tq_active();   // STRATA_SIDE_MIXER wins
+    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer;   // STRATA_SIDE_MIXER wins
     auto fork = [&](int i) {
         cudaEventRecord(df_fork_, cs);
         cudaStreamWaitEvent(df_side_[i], df_fork_, 0);
@@ -2199,9 +2196,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
         // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
         // forces it off / on
-        const float* tqr_src = nullptr;   // QuantLab: the input whose rotated q8_1 blocks tqr_q_ holds (this layer)
         auto quant_in = [&](const float* x, int n_in) {
-            tqr_src = nullptr;
 #if !defined(STRATA_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
             const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
@@ -2225,17 +2220,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, cs);
             }
         };
-        // QuantLab (10/31, STRATA_QL_DENSE_TQ): a trellis projection reads its input Hadamard-rotated (the width's signs)
-        // and quantized to q8_1 once per input; every other type is mm on xq_ as before
-        auto mmr = [&](const WeightRef* w, const float* xsrc, float* out, int n_in, int n_out) {
-            if (!strata::kernels::native_tq_type(w->native_type)) { mm(w, out, n_in, n_out); return; }
-            if (tqr_src != xsrc) {
-                hadamard_rows(xsrc, tqr_x_, n, n_in, 128, strata::core::ql_dense_tq_signs(n_in), cs);
-                native_quantize_q8_1(tqr_x_, tqr_q_, n_in, n, cs);
-                tqr_src = xsrc;
-            }
-            native_mmvq(w->native_type, w->native_data, tqr_q_, out, n_in, n_out, n, cs);
-        };
+        // (QuantLab: the projections' call sites that STRATA_QL_DENSE_TQ rotated; every dense weight is an ordinary type now: mm)
+        auto mmr = [&](const WeightRef* w, const float* /*xsrc*/, float* out, int n_in, int n_out) { mm(w, out, n_in, n_out); };
         try {
             if (!is_qsa_layer(g, l)) {
                 // ======================= GDN =======================
