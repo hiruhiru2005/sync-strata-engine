@@ -1974,9 +1974,42 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         const int2 tl = tb.tiles[t0 + w / NFB];
         const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
+        if (blob == nullptr) continue;   // (QuantLab, C2-HIP) an expert of another K class of a mixed layer: its own class's launch takes its rows
         const int rbase = fb * NW_ROWS;
         const uint8_t* wrow = GU ? blob + ((ur & 1) ? geo.up_off : 0) + (size_t) (fb * (NW_ROWS / 2) + (ur >> 1)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
+        // (QuantLab, C2-HIP, bih3) the decode unit's row in the R1Q2 scale tables, as native_kernel's: rowbase[r], colscale[nb], the 2-bit p2
+        // selectors; a block's d = fp16(colscale[b] * p2[m][q(r, b)] * rowbase[r]).  Local row ur: gate/up feature (NW_ROWS / 2) fb + (ur >> 1),
+        // its up row when bit 0 is set (native_kernel's bit 3); down row rbase + ur
+        [[maybe_unused]] const uint8_t* b3_cs = nullptr;
+        [[maybe_unused]] const uint8_t* b3_qb = nullptr;
+        [[maybe_unused]] float b3_rb = 0.0f;
+        [[maybe_unused]] float4 b3_p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if constexpr (is_b3(WT)) {
+            constexpr int NB = (GU ? GU_ROWS_K : D_ROWS_K) / 128, QBN = (NB + 3) / 4, ROWS = GU ? D_ROWS_K : D_ROWS_N;
+            constexpr unsigned G_SC = D_ROWS_K * 2u + (GU_ROWS_K / 128) * 2u + D_ROWS_K * ((GU_ROWS_K / 128 + 3) / 4);   // gate's (and up's) table bytes
+            const int m = GU ? ((ur & 1) ? 1 : 0) : 2;
+            const int r = GU ? fb * (NW_ROWS / 2) + (ur >> 1) : rbase + ur;
+            const uint8_t* sb = blob + geo.sc_off + (size_t) m * G_SC;
+            b3_rb = half_at(ld16(sb + 2 * r));
+            b3_cs = sb + ROWS * 2;
+            b3_qb = sb + ROWS * 2 + NB * 2 + (size_t) r * QBN;
+            // (constant indices into p2, as native_kernel: a run-time index would put the parameter array on the stack)
+            b3_p = GU ? ((ur & 1) ? make_float4(geo.p2[1][0], geo.p2[1][1], geo.p2[1][2], geo.p2[1][3])
+                                  : make_float4(geo.p2[0][0], geo.p2[0][1], geo.p2[0][2], geo.p2[0][3]))
+                      : make_float4(geo.p2[2][0], geo.p2[2][1], geo.p2[2][2], geo.p2[2][3]);
+        }
+        auto b3_d = [&](int blk) -> uint32_t {
+            if constexpr (is_b3(WT)) {
+                const float cs = half_at(ld16(b3_cs + 2 * blk));
+                const int q = (b3_qb[blk >> 2] >> (2 * (blk & 3))) & 3;
+                const float pq = q == 0 ? b3_p.x : q == 1 ? b3_p.y : q == 2 ? b3_p.z : b3_p.w;
+                return (uint32_t) __half_as_ushort(__float2half(cs * pq * b3_rb));
+            } else {
+                (void) blk;
+                return 0u;
+            }
+        };
         constexpr bool B128 = is_tq(WT);   // (STRATA_PF_FUSED_TQ=1, gfx12) 128-value blocks, gate/up and down: a block per two stages, sub-blocks 0-3
         // (STRATA_PF_FUSED_Q8GU=1, gfx12) a Q8_0 gate/up has 32-value blocks, two a stage, like its down: not a 256-value superblock
         // (K-quant DOWN, gfx12 Qwen3.6 copy: n_ff 512 = two whole 256-value super-blocks a row, UD-Q4_K_XL's Q5_K / Q6_K downs) the same walk for a down row: a Q4_K / Q5_K / Q6_K down with K a multiple
@@ -2006,8 +2039,12 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         }
         uint32_t raw[raw_words(WT)] = {};
         load_unit<WT>(unit(0), sub(0), raw);
+        if constexpr (is_b3(WT)) raw[3] = b3_d(0);   // (QuantLab, C2-HIP) bih3: the block's d from the scale tables
         put(raw, 0);
-        if (NS > 1) load_unit<WT>(unit(1), sub(1), raw);
+        if (NS > 1) {
+            load_unit<WT>(unit(1), sub(1), raw);
+            if constexpr (is_b3(WT)) raw[3] = b3_d(0);
+        }
         __syncthreads();                                          // srow
         const bool on = 32 * wn < nrows;
         const uint8_t* brow[2];
@@ -2099,7 +2136,10 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 #else
                 __syncthreads();                                      // the writes of every thread are in LDS before the next stage reads them (#1180)
 #endif
-                if (s + 2 < NS) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                if (s + 2 < NS) {
+                    load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                    if constexpr (is_b3(WT)) raw[3] = b3_d((s + 2) >> 1);   // (QuantLab, C2-HIP)
+                }
                 if (on) {
 #pragma unroll
                     for (int nt = 0; nt < 2; ++nt) {
@@ -3187,6 +3227,7 @@ bool gu_covered(int t) {
            || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
            || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
            || ((t == T_TQK6 || t == T_TQ2_T) && tq_hip_device(dev_info()))   // STRATA_PF_FUSED_TQ=1 on gfx12; gfx1151 by fused_tq_hip.hpp
+           || (is_b3(t) && tq_hip_device(dev_info()))   // (QuantLab, C2-HIP) Sync's R1Q2 / bih3 classes (K 2..14): the same device rule
            || (t == T_Q8_0 && dev_info().w12 && q8gu_hip_requested())   // STRATA_PF_FUSED_Q8GU=1 on gfx12
            || (t == T_Q6_K && dev_info().w12 && q6k_hip_requested())    // STRATA_PF_FUSED_Q6K=1 on gfx12
            || (t == T_NVFP4 && dev_info().g11_wmma && !dev_info().w12 && h11p_wanted())   // gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4>
@@ -3322,6 +3363,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_Q8_0 && !d.w12 && (f16::requested() || q8d_f16_default(d))) return true;
     if (t == T_Q8_0 && d.w12 && (q8d_hip_requested() || q8gu_hip_requested() || q6k_hip_requested())) return true;   // (behind an i-quant gate/up with Q8D, a Q8_0 one with Q8GU, a Q6_K one with Q6K: native_supported)
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
+    if (is_b3(t)) return tq_hip_device(d);   // (QuantLab, C2-HIP: behind a bih3 gate/up only: native_supported)
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
 #else
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
@@ -3657,7 +3699,9 @@ bool native_supported(int gu_type, int d_type) {
         constexpr bool geo_ok = D_ROWS_K <= D_ROWS_N && D_ROWS_K % 128 == 0 && GU_ROWS_K % 128 == 0;
         const DevInfo& d = dev_info();
         // gfx1151 (fused_tq_hip.hpp): Gyro-S's pair by STRATA_PF_TQ_G1151 and its default, Gyro-M's only with STRATA_PF_TQ_G1151=1
-        return geo_ok && d.ok && tq_hip_pair(d, gu_type == T_TQK6 && d_type == T_TQK7, gu_type == T_TQ2_T && d_type == T_TQ2_T);
+        // (QuantLab, C2-HIP) a Sync R1Q2 / bih3 class pair (any K of 2..14 for gate/up and down) by Gyro-S's rule
+        const bool b3_pair = is_b3(gu_type) && is_b3(d_type);
+        return geo_ok && d.ok && tq_hip_pair(d, (gu_type == T_TQK6 && d_type == T_TQK7) || b3_pair, gu_type == T_TQ2_T && d_type == T_TQ2_T);
     }
     // A Q8_0 gate/up on gfx12 (opt-in STRATA_PF_FUSED_Q8GU=1; gu_covered checked it above): with a Q8_0 down only.
     if (gu_type == T_Q8_0) {
@@ -3940,6 +3984,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             case T_Q6_K: native_w11_kernel<T_Q6_K, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); break;
             case T_TQK6: native_w11_kernel<T_TQK6, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, g_rot_on ? dm : nullptr); break;
             case T_TQ2_T: native_w11_kernel<T_TQ2_T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, g_rot_on ? dm : nullptr); break;
+            // (QuantLab, C2-HIP) Sync's R1Q2 / bih3 gate/up of one K class (the other classes' blobs nullptr in b): as the trellis gate/ups
+#define STRATA_B3_HGU(K) case 180 + K: native_w11_kernel<180 + K, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, g_rot_on ? dm : nullptr); break;
+            STRATA_B3_HGU(2) STRATA_B3_HGU(3) STRATA_B3_HGU(4) STRATA_B3_HGU(5) STRATA_B3_HGU(6) STRATA_B3_HGU(7) STRATA_B3_HGU(8)
+            STRATA_B3_HGU(9) STRATA_B3_HGU(10) STRATA_B3_HGU(11) STRATA_B3_HGU(12) STRATA_B3_HGU(13) STRATA_B3_HGU(14)
+#undef STRATA_B3_HGU
             default: STRATA_NW_GU(T_IQ4_XS); break;
         }
 #undef STRATA_NW_GU
@@ -3950,6 +3999,22 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else if (g.d_type == T_Q8_0) STRATA_F16_LAUNCH(T_Q8_0, false, f16::D_NFB, ha8, nullptr, dm);
             else if (g.d_type == T_Q5_0) STRATA_F16_LAUNCH(T_Q5_0, false, f16::D_NFB, ha8, nullptr, dm);
             else STRATA_F16_LAUNCH(T_IQ4_NL, false, f16::D_NFB, ha8, nullptr, dm);
+        }
+        else if (is_b3(g.d_type)) {   // (QuantLab, C2-HIP) Sync's R1Q2 / bih3 down of the class: as the trellis downs
+            if (g_rot_on) {   // a folded down: the class's experts' FP32 H rows only (the other classes' blobs are nullptr)
+                const int64_t nw = n * (D_ROWS_K / 128);
+                uint64_t mk[2] = {~0ull, ~0ull};
+                for (int e = b.e0; e < b.e1 && e - b.e0 < 128; ++e)
+                    if (b.blob[e - b.e0] == nullptr) mk[(e - b.e0) >> 6] &= ~(1ull << ((e - b.e0) & 63));
+                rot_quant_h_kernel<<<blocks(nw, 8), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, ha8, mk[0], mk[1]);
+            }
+            switch (g.d_type) {
+#define STRATA_B3_HD(K) case 180 + K: native_w11_kernel<180 + K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); break;
+                STRATA_B3_HD(2) STRATA_B3_HD(3) STRATA_B3_HD(4) STRATA_B3_HD(5) STRATA_B3_HD(6) STRATA_B3_HD(7) STRATA_B3_HD(8)
+                STRATA_B3_HD(9) STRATA_B3_HD(10) STRATA_B3_HD(11) STRATA_B3_HD(12) STRATA_B3_HD(13) STRATA_B3_HD(14)
+#undef STRATA_B3_HD
+                default: break;
+            }
         }
         else if (g.d_type == T_TQK7 || g.d_type == T_TQ2_T) {   // (STRATA_PF_FUSED_TQ=1, gfx12; d_covered_on checked it above)
             if (g_rot_on) {   // a folded down: the FP32 H rows of this call's experts (in dm), rotated and quantized into ha, as on CUDA
