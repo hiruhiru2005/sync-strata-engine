@@ -690,8 +690,8 @@ bool fuse_convab_on() {
 
 // 143-amdk: STRATA_FUSE_HITS - moe_hit_add folded into the combine (gfx12 default; =0 / 1 forces off / on)
 bool fuse_hits_on() {
-#if defined(STRATA_USE_HIP)
     static const int env = [] { const char* v = std::getenv("STRATA_FUSE_HITS"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+#if defined(STRATA_USE_HIP)
     if (env >= 0) return env != 0;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -702,12 +702,11 @@ bool fuse_hits_on() {
     }
     return per_dev[dev] == 2;
 #else
-    // QuantLab (11/13) STRATA_QL_FUSE_HITS=1: the same fold in a CUDA build (combine_k10_vec4_hits is compiled for both;
-    // the CUDA build was off only because 143-amdk measured gfx12 alone).  part + hit is the add add_hits_kernel made
+    // QuantLab (11/13): STRATA_FUSE_HITS=1 forces the same fold in a CUDA build too (combine_k10_vec4_hits is compiled
+    // for both; off by default there because 143-amdk measured gfx12 alone).  part + hit is the add add_hits_kernel made
     // in place, then combine_k10_vec4's products and FMAs in the same order: the same output bits.  Read once (the
-    // first window's recording), so it holds for every captured graph.
-    static const bool on = [] { const char* v = std::getenv("STRATA_QL_FUSE_HITS"); return v != nullptr && v[0] == '1'; }();
-    return on;
+    // first window's recording), so it holds for every captured graph.  (Was STRATA_QL_FUSE_HITS until the rebase.)
+    return env == 1;
 #endif
 }
 
