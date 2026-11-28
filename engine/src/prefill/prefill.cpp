@@ -4869,7 +4869,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         [&](size_t idx, int sl) {   // the copy of the loop below, unchanged
                             const StreamEntry& en = seq[idx];
                             const auto th = Clock::now();
-                            const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+                            const size_t bytes = (size_t) lay0.expert_bytes(en.l, en.e);   // (QuantLab) the expert's own size, as the loop below
                             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                             if (en.job < 0) {
                                 cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
