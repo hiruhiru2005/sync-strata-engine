@@ -312,8 +312,10 @@ __global__ void hadamard128_kernel(float* __restrict__ x, int64_t nblk, int cols
 // the FP32 H rows the trellis gate/up wrote (a folded down; n_ff values at the start of each row's n_embd-float down-output row): rotated,
 // then int8 per 32 values into the down product's activation layout (quant_act_nat_kernel's: 64 codes, the two scales, the two code sums
 // per 80 bytes), for the rows of experts e0..e1 only (tb.off on the device)
+// (QuantLab, C2) m0 / m1: bit e - e0 = expert e's rows are taken (all of them without the arguments); a per-expert K layer's class launch names its own
+// experts, so the batch's other classes' rows are not rotated once per class
 __global__ void rot_quant_h_kernel(const float* __restrict__ hf, const int32_t* __restrict__ off, int e0, int e1, int64_t n,
-                                   const float* __restrict__ signs, uint8_t* __restrict__ ha) {
+                                   const float* __restrict__ signs, uint8_t* __restrict__ ha, uint64_t m0 = ~0ull, uint64_t m1 = ~0ull) {
     constexpr int BLK = D_ROWS_K / 128;   // Hadamard blocks a row (5 for n_ff 640)
     const int lane = threadIdx.x & 31;
     const int64_t warps_per_blk = (int64_t) (blockDim.x / 32);
@@ -323,6 +325,15 @@ __global__ void rot_quant_h_kernel(const float* __restrict__ hf, const int32_t* 
         const int64_t row = w / BLK;
         const int b = (int) (w % BLK);
         if (row < off[e0] || row >= off[e1]) continue;
+        if ((m0 & m1) != ~0ull) {   // (QuantLab, C2) the row's expert: the last e with off[e] <= row
+            int lo = e0, hi = e1 - 1;
+            while (lo < hi) {
+                const int mid = (lo + hi + 1) >> 1;
+                if ((int64_t) off[mid] <= row) lo = mid; else hi = mid - 1;
+            }
+            const int x = lo - e0;
+            if ((((x < 64 ? m0 : m1) >> (x & 63)) & 1ull) == 0) continue;
+        }
         const float* p = hf + row * D_ROWS_N + 128 * b;
         float v[4];
 #pragma unroll
@@ -3091,8 +3102,10 @@ const DevInfo& dev_info() {
         d.occ_tq_gu = og;
         d.occ_tq_d = od;
     }
-    // (QuantLab, Sync R1 / R2) the R1Q2 / bih3 classes on the same rule as the trellis pairs (no switch of their own): all K 2..14 set up or none
-    if (int og = 1 << 20, od = 1 << 20; d.ok && strata::prefill::fused_tq::on(tq_env(), d.s86, d.sms) && setup_b3<true, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14>(og) &&
+    // (QuantLab, Sync R1 / R2) the R1Q2 / bih3 classes: all K 2..14 set up or none.  On every card where they set up, unless STRATA_PF_FUSED_TQ is 0
+    // (the trellis pairs' switch): Sync's packs have no other int8 prompt path in a build without MMQ, and its cards are the 12 GB class (an RTX 3080 has
+    // 68 SMs: the trellis pairs' default of 80 SMs or more, measured on the A6000 for Gyro-S, would leave them on the FP16 path)
+    if (int og = 1 << 20, od = 1 << 20; d.ok && tq_env() != 0 && setup_b3<true, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14>(og) &&
                                        setup_b3<false, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14>(od)) {
         d.b3 = true;
         d.occ_b3_gu = og;
@@ -4061,7 +4074,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     } else if (is_b3(g.d_type)) {   // (QuantLab) Sync's R1Q2 / bih3 down of the class: as the trellis downs
         if (g_rot_on) {
             const int64_t nw = n * (D_ROWS_K / 128);
-            rot_quant_h_kernel<<<blocks(nw, 8), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, (uint8_t*) ha);
+            uint64_t mk[2] = {~0ull, ~0ull};   // the class's experts (the other classes' blobs are nullptr)
+            for (int e = b.e0; e < b.e1 && e - b.e0 < 128; ++e)
+                if (b.blob[e - b.e0] == nullptr) mk[(e - b.e0) >> 6] &= ~(1ull << ((e - b.e0) & 63));
+            rot_quant_h_kernel<<<blocks(nw, 8), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, (uint8_t*) ha, mk[0], mk[1]);
         }
         const unsigned gt = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_b3_d);
         switch (g.d_type) {

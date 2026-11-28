@@ -2026,6 +2026,17 @@ bool gp100_fp16_default(const char* env) {
     return on;
 #endif
 }
+// QuantLab (rebase onto 0.2.23, C2): a native format's geometry for the fused kernels; an R1Q2 / bih3 class (types 182..194) also gives its scale
+// tables' place and its p2 values (moe_fused_iq.hpp NativeGeom::sc_off / p2).  Every other format: upstream's six fields.
+inline fused::NativeGeom ql_native_geom(const strata::kernels::cpu::NativeFmt& f) {
+    fused::NativeGeom g{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+    if (f.r1q2) {
+        g.sc_off = f.sc_off;
+        for (int a = 0; a < 3; ++a)
+            for (int q = 0; q < 4; ++q) g.p2[a][q] = f.p2[a][q];
+    }
+    return g;
+}
 const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
         MmqPlan p;
@@ -2051,7 +2062,14 @@ const MmqPlan& mmq_plan() {
         for (int64_t l = 0; on && l < layers; ++l) {
             // QuantLab v6: a per-expert K layer's MMQ group would take one type for experts of several - the FP16
             // path, which dequantizes each expert by its own format
-            if (lay.native && lay.layer_mixed(l)) { p.fallback = true; continue; }
+            // (rebase onto 0.2.23, C2) a bih3 layer (R1Q2 blocks, every class a type 180 + K): the fused kernels take it class by class where they are
+            // set up for those types on this card (fused::native_supported of the layer's largest format: all K classes or none), as a
+            // fused-only layer (fo) - the streamed chunks; a chunk below the floor keeps the FP16 path
+            if (lay.native && lay.layer_mixed(l)) {
+                p.fallback = true;
+                if (lay.layer_bih3(l) && fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type)) { p.fo[(size_t) l] = 1; p.any = true; }
+                continue;
+            }
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             // #420: a tile on every GPU for these shapes (gate+up: 1280 rows, down: N rows), else the FP16 path
             if (!mmq::fits(gt, kFF2) || !mmq::fits(dt, N)) {
@@ -5732,7 +5750,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // a Hadamard-folded layer (APR / Gyro) on the fused kernels: only the trellis pairs (CUDA, STRATA_PF_FUSED_TQ=1: native_supported
                     // answers for them only with it), block 128: the gate/up input rotated into m.Xr as the MMQ path does, the down input
                     // rotated inside experts_native (fused::set_down_rotation); every other folded layer keeps MMQ
-                    const bool fold_ok = had_block == 128 && ((mmq_gt == 145 && mmq_dt == 146) || (mmq_gt == 144 && mmq_dt == 144)) &&
+                    // (QuantLab, C2) Sync's R1Q2 / bih3 classes (types 182..194) too: the same rotations, class by class below
+                    const bool b3_l = mmq_gt >= 182 && mmq_gt <= 194 && mmq_dt >= 182 && mmq_dt <= 194;
+                    const bool fold_ok = had_block == 128 && ((mmq_gt == 145 && mmq_dt == 146) || (mmq_gt == 144 && mmq_dt == 144) || b3_l) &&
                                          (!had_gu || m.Xr != nullptr);
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native && ((!had_gu && !had_d) || fold_ok) &&
                                            fused::native_supported(mmq_gt, mmq_dt);
@@ -5829,7 +5849,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int n = v ? std::atoi(v) : 0;
                             return n > 0 ? std::min(n, fused::kBatchRoom) : fused::kMaxBatch;
                         }();
-                        const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
+                        const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide() && !lay.layer_mixed(l);
                         const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
                         for (int32_t e = 0; e < m.g->n_expert;) {
                             fused::Batch b;
@@ -5869,8 +5889,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else if (fused_nat) {
                                 fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                                 const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                if (wb) {
+                                const fused::NativeGeom ng = ql_native_geom(f);
+                                if (lay.layer_mixed(l)) {
+                                    // QuantLab (rebase onto 0.2.23, C2): a per-expert K layer - one launch pair per class the batch holds, the other
+                                    // classes' blobs nullptr (native_kernel skips their items; a folded down rotates the class's rows only).  The
+                                    // tables, the int8 rows, H and Dm are the layer's, as for one format.
+                                    const auto& cls = lay.cls_fmt[(size_t) l];
+                                    const uint8_t* ecls = lay.ecls.data() + lay.eidx(l, 0);
+                                    for (size_t c = 0; c < cls.size(); ++c) {
+                                        fused::Batch bc;
+                                        bc.e0 = b.e0;
+                                        bc.e1 = b.e1;
+                                        bool any = false;
+                                        for (int32_t x = b.e0; x < b.e1; ++x)
+                                            if ((size_t) ecls[x] == c && b.blob[x - b.e0] != nullptr) {
+                                                bc.blob[x - b.e0] = b.blob[x - b.e0];
+                                                any = true;
+                                            }
+                                        if (!any) continue;
+                                        fused::experts_native(bc, ql_native_geom(cls[c]), (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                              m.Dm, m.cs);
+                                        dm16_used = fused::dm_f16_used();
+                                    }
+                                } else if (wb) {
                                     wb->e0 = b.e0;
                                     wb->e1 = b.e1;
                                     fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
@@ -5879,7 +5920,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
                                                           m.Dm, m.cs);
                                 }
-                                dm16_used = fused::dm_f16_used();
+                                if (!lay.layer_mixed(l)) dm16_used = fused::dm_f16_used();
                                 p1a_layer = p1a_layer || fused::p1a_used();
                             } else {
                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
@@ -6420,7 +6461,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // src_dev, the groups' relative bounds MMQ's own, H into H, the down rows into Dm at the group's rows (the combine is MMQ's).
                         // The staging is the resident groups' (STAGE_GRP slots held until the group's launch).  Not (in a build with MMQ) with a layer the CPU share took experts of (share_own_rule.hpp), nor with a peer,
                         // STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4 tails, Hadamard-folded or nibble layers.
-                        const bool fz_staged = !stream_all && strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && lay.native && !fused_l && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) &&
+                        // (QuantLab, C2: not a per-expert K layer - the entry launches the layer's one format; its chunks below the floor keep the FP16 path)
+                        const bool fz_staged = !stream_all && strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && lay.native && !fused_l && !wmma_l && !had_gu && !had_d && !lay.layer_mixed(l) && share_keeps_own_kernels(rows_cpu) &&
                                                on_peer.empty() && !m.pp && m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || fused::native_supported(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
                                                !(m.cache && mmq_plan().direct[(size_t) l]) && staged_group_gather() && staged_group_entry_on() &&
                                                MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch &&
@@ -8230,6 +8272,7 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
     if (!mp.layer[(size_t) l] && !(!mmq::built() && mp.any && mp.fo[(size_t) l])) return false;
     const auto& f = lay.fmt[(size_t) l];
     if (f.had_gu || f.had_d || f.tail_off) return false;
+    if (lay.layer_mixed(l)) return false;   // (QuantLab, C2) a per-expert K layer: the walk's groups launch the layer's one format - the FP16 path, expert by expert
     return fused::native_supported(f.gu_type, f.d_type);
 #endif
 }
