@@ -166,10 +166,10 @@ __host__ __device__ constexpr unsigned t75_bit(int t, bool gu) { return t75_slot
 constexpr unsigned kT75Formats = t75_bit(T_IQ3_S, true) | t75_bit(T_IQ4_NL, false) | t75_bit(T_IQ2_S, true) | t75_bit(T_IQ3_XXS, true) | t75_bit(T_IQ4_XS, true) |
                                  t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true);
 // the trellis types: 128-value blocks (32 steps of 4 weights), two 32-value sub-blocks a 64-value stage
-// (QuantLab, Sync R1 / R2) Sync's R1Q2 expert classes with the bih3 points, K 2..10 (type 180 + K, as Sync's packs name them): the TQK block's
+// (QuantLab, Sync R1 / R2) Sync's R1Q2 expert classes with the bih3 points, K 2..14 (type 180 + K, as Sync's packs name them): the TQK block's
 // codes without the fp16 d (4 K bytes a 128-value block; the block's d from the blob's scale tables, NativeGeom::sc_off / p2), and each step's 4
 // points computed from its 15-bit state instead of looked up (tq.cuh's STRATA_TQ_MMQ_BIH3 rounding: the int8 weights and scale d / 32 of Sync's MMQ path)
-__host__ __device__ constexpr bool is_b3(int t) { return t >= 182 && t <= 190; }
+__host__ __device__ constexpr bool is_b3(int t) { return t >= 182 && t <= 194; }
 __host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_TQK6 || t == T_TQK7 || is_b3(t); }
 __host__ __device__ constexpr int tq_k(int t) { return is_b3(t) ? t - 180 : t == T_TQK6 ? 6 : t == T_TQK7 ? 7 : 8; }
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
@@ -188,7 +188,7 @@ __host__ __device__ constexpr int block_bytes(int t) {
 // the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
 __host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
 __host__ __device__ constexpr int raw_words(int t) {
-    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_0 ? 6 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : t == T_Q6_K ? 18 : t == T_TQ2_T ? 4 : 5;
+    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_0 ? 6 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : t == T_Q6_K ? 18 : t == T_TQ2_T ? 4 : is_b3(t) && t - 180 > 10 ? 6 : 5;
 }
 __host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S || t == T_Q6_K || t == T_NVFP4; }
 __host__ __device__ constexpr int grid_bytes(int t) {
@@ -594,10 +594,13 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
         // words from word (24 - 8 ib) K / 16, wrapped modulo 2 K, into w[0..2]; w[3] = d, w[4] = the start bit inside the first word
         constexpr int K = tq_k(T), NWD = 2 * K;   // (the u16 words of qs; NWD: NW is the template parameter)
         const int s0 = (24 - 8 * ib) * K, wb = s0 >> 4;
-        uint32_t h[6];
+        // (QuantLab, bih3 K 11..14: 8 K + 15 bits from a start of 0 or 8 need up to 127 bits - eight words, the fourth pair into w[5])
+        constexpr int NH = is_b3(T) && K > 10 ? 8 : 6;
+        uint32_t h[NH];
 #pragma unroll
-        for (int k = 0; k < 6; ++k) h[k] = ld16(bp + (is_b3(T) ? 0 : 2) + 2 * ((wb + k) % NWD));   // (bih3: no d before the codes)
+        for (int k = 0; k < NH; ++k) h[k] = ld16(bp + (is_b3(T) ? 0 : 2) + 2 * ((wb + k) % NWD));   // (bih3: no d before the codes)
         w[0] = h[0] | (h[1] << 16); w[1] = h[2] | (h[3] << 16); w[2] = h[4] | (h[5] << 16);
+        if constexpr (NH == 8) w[5] = h[6] | (h[7] << 16);
         w[3] = is_b3(T) ? 0u : ld16(bp);   // (bih3: native_kernel puts the block's d here from the scale tables)
         w[4] = (uint32_t) (s0 & 15);
     } else {   // Q2_0
@@ -739,10 +742,19 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
             constexpr int K = tq_k(T);
             const uint64_t lo = (uint64_t) w[0] | ((uint64_t) w[1] << 32), hi = (uint64_t) w[1] | ((uint64_t) w[2] << 32);
             const int r = (int) w[4];
+            if constexpr (is_b3(T) && K > 10) {   // (QuantLab, bih3 K 11..14) the 128-bit window: rel <= 8 + 7 K <= 106
+                const uint64_t top = (uint64_t) w[2] | ((uint64_t) w[5] << 32);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int rel = r + (7 - j) * K;
+                    st[j] = (uint32_t) ((rel <= 48 ? lo >> rel : rel <= 80 ? hi >> (rel - 32) : top >> (rel - 64)) & 0xFFFFu);
+                }
+            } else {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int rel = r + (7 - j) * K;   // <= 15 + 7 K: inside the 96 bits
                 st[j] = (uint32_t) ((rel <= 48 ? lo >> rel : hi >> (rel - 32)) & 0xFFFFu);
+            }
             }
         }
 #pragma unroll
@@ -2762,7 +2774,7 @@ struct DevInfo {
     int occ_q6k = 1;    // the Q6_K gate/up kernels' blocks per multiprocessor (the down keeps occ_kq8)
     bool tq = false;    // the trellis kernels (TQK6 / TQ2_T gate/up, TQK7 / TQ2_T down) are set up: by default on sm_86 with 80+ SMs, STRATA_PF_FUSED_TQ=1 on any sm_80+ (fused_tq_default.hpp)
     int occ_tq_gu = 1, occ_tq_d = 1;   // their blocks per multiprocessor (their own)
-    bool b3 = false;                   // (QuantLab) Sync's R1Q2 / bih3 classes (K 2..10) set up, on the trellis pairs' rule
+    bool b3 = false;                   // (QuantLab) Sync's R1Q2 / bih3 classes (K 2..14) set up, on the trellis pairs' rule
     int occ_b3_gu = 1, occ_b3_d = 1;
     bool nvfp4 = false; // the NVFP4 kernels (gate/up and down) are set up on this sm_80+ card (whether a layer takes them: native_supported)
     int occ_nvfp4_gu = 1, occ_nvfp4_d = 1;   // their blocks per multiprocessor (their own)
@@ -3079,9 +3091,9 @@ const DevInfo& dev_info() {
         d.occ_tq_gu = og;
         d.occ_tq_d = od;
     }
-    // (QuantLab, Sync R1 / R2) the R1Q2 / bih3 classes on the same rule as the trellis pairs (no switch of their own): all K 2..10 set up or none
-    if (int og = 1 << 20, od = 1 << 20; d.ok && strata::prefill::fused_tq::on(tq_env(), d.s86, d.sms) && setup_b3<true, 2, 3, 4, 5, 6, 7, 8, 9, 10>(og) &&
-                                       setup_b3<false, 2, 3, 4, 5, 6, 7, 8, 9, 10>(od)) {
+    // (QuantLab, Sync R1 / R2) the R1Q2 / bih3 classes on the same rule as the trellis pairs (no switch of their own): all K 2..14 set up or none
+    if (int og = 1 << 20, od = 1 << 20; d.ok && strata::prefill::fused_tq::on(tq_env(), d.s86, d.sms) && setup_b3<true, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14>(og) &&
+                                       setup_b3<false, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14>(od)) {
         d.b3 = true;
         d.occ_b3_gu = og;
         d.occ_b3_d = od;
@@ -3551,7 +3563,7 @@ bool native_supported(int gu_type, int d_type) {
         const DevInfo& d = dev_info();
         // Gyro-S's pair follows the default rule (d.tq); Gyro-M's TQ2_T / TQ2_T has no gate series yet: only with STRATA_PF_FUSED_TQ=1 (fused_tq::gyro_m_on)
         const bool pair = (gu_type == T_TQK6 && d_type == T_TQK7) || (gu_type == T_TQ2_T && d_type == T_TQ2_T && strata::prefill::fused_tq::gyro_m_on(tq_env()));
-        const bool b3_pair = is_b3(gu_type) && is_b3(d_type) && d.b3;   // (QuantLab) a Sync R1Q2 / bih3 class: any K pair of 2..10
+        const bool b3_pair = is_b3(gu_type) && is_b3(d_type) && d.b3;   // (QuantLab) a Sync R1Q2 / bih3 class: any K pair of 2..14
         return geo_ok && ((pair && d.tq) || b3_pair) && d.ok && !d.t75 && d.occ_nt <= 0 && !d.ws;
     }
     // NVFP4 (ModelOpt packs), the NVFP4 / NVFP4 pair only (a mixed pair keeps MMQ or the FP16 path): taken when STRATA_PF_FUSED is 1 AS SET (by the user, or by a build without MMQ, whose
@@ -4025,6 +4037,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                                                      b, g, tb, xa, src, ha, g_rot_on ? dm : nullptr, s); break;
         // (QuantLab) Sync's R1Q2 / bih3 gate/up of one K class (the other classes' blobs nullptr in b): as the trellis pairs
         STRATA_B3_GU(2) STRATA_B3_GU(3) STRATA_B3_GU(4) STRATA_B3_GU(5) STRATA_B3_GU(6) STRATA_B3_GU(7) STRATA_B3_GU(8) STRATA_B3_GU(9) STRATA_B3_GU(10)
+        STRATA_B3_GU(11) STRATA_B3_GU(12) STRATA_B3_GU(13) STRATA_B3_GU(14)
 #undef STRATA_B3_GU
 #endif
         default: launch<T_IQ4_XS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
@@ -4054,6 +4067,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         switch (g.d_type) {
 #define STRATA_B3_D(K) case 180 + K: launch<180 + K, false>(ww, gt, b, g, tb, ha, src, nullptr, dm, s); break;
             STRATA_B3_D(2) STRATA_B3_D(3) STRATA_B3_D(4) STRATA_B3_D(5) STRATA_B3_D(6) STRATA_B3_D(7) STRATA_B3_D(8) STRATA_B3_D(9) STRATA_B3_D(10)
+            STRATA_B3_D(11) STRATA_B3_D(12) STRATA_B3_D(13) STRATA_B3_D(14)
 #undef STRATA_B3_D
             default: break;
         }
