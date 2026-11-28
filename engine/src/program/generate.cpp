@@ -130,7 +130,6 @@ void ql_flagb_skip0_counts(long long& calls, long long& skips);
 bool ql_pcie_layer_on();
 double ql_pcie_layer_beta();
 void ql_pcie_layer_beta_add(double d);
-bool ql_pin_stats(long long* out5);   // QuantLab (11/24) STRATA_QL_PIN_STATS (expert_source.cpp): false when off
 }
 struct QlPcieAuto {
     bool on = false, verbose = false;
@@ -23960,8 +23959,6 @@ int main(int argc, char** argv) {
             const int64_t tail_cold0 = drive.d.ql_tail_cold;   // QuantLab (11/15) STRATA_QL_TAIL_SKIP_COLD
             strata::kernels::QlLag lag0{};   // QuantLab (11/15) STRATA_QL_LAG: the counters as this request's decode starts
             if (strata::kernels::QlLag* L = strata::kernels::ql_lag_host()) std::memcpy(&lag0, (const void*) L, sizeof lag0);
-            long long pin0[5] = {0, 0, 0, 0, 0};   // QuantLab (11/24) STRATA_QL_PIN_STATS: the counters as the decode starts
-            strata::core::ql_pin_stats(pin0);
             DecSnap ql_sw_prev = ds0;   // QuantLab (11/23) STRATA_QL_SWAP_TIMING: the last window's counters
             strata::kernels::QlLag ql_lag_prev = lag0;
             double ql_resup_prev = ql_resup_ms;
@@ -25945,16 +25942,6 @@ int main(int argc, char** argv) {
                         const auto& A = ql_pcie_auto();
                         std::fprintf(stderr, "strata ql pcie obj (since the start): center %.3f, dither %.4f, %d rounds, %d steps, "
                                              "%lld blocks\n", A.center / 256.0, A.dither / 256.0, A.obj_rounds, A.obj_moves, A.sn);
-                    }
-                }
-                {   // QuantLab (11/24) STRATA_QL_PIN_STATS=1: this request's misses by where they live (expert_source.cpp)
-                    long long pc[5] = {0, 0, 0, 0, 0};
-                    if (strata::core::ql_pin_stats(pc)) {
-                        const double wl = w * L;
-                        auto pk = [&](int k) { return (double) (pc[k] - pin0[k]) / wl; };
-                        std::fprintf(stderr, "strata ql pin (per layer-window): misses pinned %.3f, RAM only %.3f, file only %.3f; "
-                                             "chosen for PCIe %.3f, of them not pinned (left to the CPU) %.3f\n",
-                                     pk(0), pk(1), pk(2), pk(3), pk(4));
                     }
                 }
                 if (strata::core::ql_flagb_skip0_enabled()) {   // QuantLab (11/15) (B): since the start
