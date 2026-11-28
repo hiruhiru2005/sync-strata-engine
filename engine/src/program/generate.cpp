@@ -1211,12 +1211,6 @@ struct SwapHome {
     cudaStream_t stream;
     int dev;
 };
-// QuantLab (10/28): STRATA_QL_ADAPT_IN_PROMPT=1 lets the adaptive tier move during a short-read prompt (quality tests only;
-// 262af2ad8's switch - its use came with 325991330's tier moves in the yardstick's read)
-static bool ql_adapt_in_prompt() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_QL_ADAPT_IN_PROMPT"); return v && std::atoi(v) != 0; }();
-    return on;
-}
 // QuantLab (11/15) STRATA_QL_RAM_ELASTIC=1 (E1): the RAM copy's size follows the available RAM (FileExpertSource::ql_el_tick)
 static bool ql_ram_elastic_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_RAM_ELASTIC"); return v != nullptr && v[0] == '1'; }();
@@ -22439,12 +22433,6 @@ int main(int argc, char** argv) {
                 } no_head_sampling(ver);
                 std::vector<int32_t> win((size_t) S), outw((size_t) S), nxt((size_t) S);
                 pp_exact = true;   // between windows the session is exactly at `a`
-                // QuantLab (10/28): STRATA_QL_ADAPT_IN_PROMPT=1 (quality tests only) - the adaptive tier moves between
-                // this read's windows as it does between decode windows (a round every --adapt-every windows, its
-                // copies landed before the next window reads), so the yardstick's KL sees what the swaps change
-                const bool ql_tier = ql_adapt_in_prompt() && !drive.d.usage.empty() && o.adapt_every > 0 && o.adapt_swaps > 0;
-                int64_t ql_windows = 0, ql_rounds = 0;
-                const int64_t ql_swaps0 = adapt_nswaps;
                 for (int64_t q = a; q < b;) {
                     if (stop_req.load()) { e = "cancelled"; return false; }
                     pp_exact = false;   // until this window and the drafter's rows are in
@@ -22495,18 +22483,7 @@ int main(int argc, char** argv) {
                     q += T;
                     pp_reached = q;   // #471
                     pp_exact = true;
-                    if (ql_tier && q < b && (++ql_windows % o.adapt_every) == 0) {
-                        if (!ver.wait_commit(e)) return false;   // nothing in flight reads a slot the round overwrites
-                        apply_pending(true);
-                        if (!adapt()) { e = "an adaptive round failed during the read"; return false; }
-                        apply_pending(true);
-                        ++ql_rounds;
-                    }
                 }
-                if (ql_rounds > 0)
-                    std::fprintf(stderr, "strata: QuantLab adaptive tier during the read: %lld rounds, %lld experts swapped "
-                                         "(STRATA_QL_ADAPT_IN_PROMPT)\n", (long long) ql_rounds,
-                                 (long long) (adapt_nswaps - ql_swaps0));
                 // the batched prompt path (other streams), checkpoints and snapshots may follow: the last commit first
                 if (!ver.wait_commit(e)) return false;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
