@@ -89,8 +89,8 @@ static inline int ql_msvc_popcountll(unsigned long long x) { return (int) __popc
 #include <sys/syscall.h>
 #include <dirent.h>          // QuantLab (11/16) STRATA_QL_PRIO_CPU on Linux: /proc/self/task
 #include <sys/resource.h>    // setpriority / RLIMIT_NICE
-#include "strata/core/ql_memmark.hpp"   // QuantLab (11/28, engine 3)
 #endif
+#include "strata/core/ql_memmark.hpp"   // QuantLab (11/28, engine 3)
 
 // a 64-bit seek (as in pinned.cu): the 32-bit `fseek` wraps past 4 GiB, and the spelling differs per platform
 #ifndef STRATA_FSEEK64
@@ -1399,7 +1399,7 @@ void FileExpertSource::ql_direct_ahead(int64_t layer, const int64_t* experts, co
     for (size_t at = 0; at < todo.size(); at += 16) {   // the batches fill_many reads (16 blobs in flight)
         const size_t k = std::min<size_t>(16, todo.size() - at);
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = read_direct(todo.data() + at, k, ql_drive_for(dec));
+        const bool ok = read_direct(todo.data() + at, k);
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         ql_ah_us_.fetch_add((uint64_t) us, std::memory_order_relaxed);
         ql_ah_batch_.fetch_add(1, std::memory_order_relaxed);
@@ -2882,21 +2882,6 @@ std::string FileExpertSource::ql_path_line() {
                   (double) d[4] / nb / 1e3, (double) d[5] / nb / 1e3, (double) d[6] / nb / 1e3,
                   d[8] ? (double) d[7] / (double) d[8] / 1e3 : 0.0, (unsigned long long) d[8],
                   d[10] ? (double) d[9] / (double) d[10] / 1e3 : 0.0, (unsigned long long) d[10]);
-    return std::string(buf);
-}
-
-std::string FileExpertSource::ql_split_line() {
-    if (split_h_ == nullptr) return std::string();
-    const uint64_t c = split_rd_copy_.load(std::memory_order_relaxed), m = split_rd_main_.load(std::memory_order_relaxed);
-    const uint64_t dc = c - split_prev_[0], dm = m - split_prev_[1];
-    split_prev_[0] = c;
-    split_prev_[1] = m;
-    char buf[256];
-    std::snprintf(buf, sizeof buf,
-                  "strata serve: ql split this request: %llu blobs read from the second drive's copy, %llu that have a copy "
-                  "read from experts.v2.bin (%s)\n",
-                  (unsigned long long) dc, (unsigned long long) dm,
-                  split_decode_ ? "the decode reads the copy too" : "the copy is the prefill's, experts.v2.bin the decode's");
     return std::string(buf);
 }
 
