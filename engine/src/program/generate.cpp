@@ -17276,17 +17276,6 @@ int main(int argc, char** argv) {
                                      "on average), %lld found none, over %lld rounds\n", (long long) rot_n,
                              rot_n ? rot_vu / (double) rot_n : 0.0, rot_n ? rot_ou / (double) rot_n : 0.0, (long long) rot_miss,
                              (long long) rot_rounds);
-            // QuantLab (11/23 engine 2) STRATA_QL_ADAPT_TRACE=1: one line a round with this round's pairs (layer:in>out, `x` for an
-            // exchange with a RAM place), to count experts swapped in and out again within a reply (sync-transfer-design-1123 stage 1)
-            static const bool tr_on = [] { const char* v = std::getenv("STRATA_QL_ADAPT_TRACE"); return v != nullptr && v[0] == '1'; }();
-            if (tr_on) {
-                static int64_t tr_round = 0;
-                std::string ln = "strata ql adapt trace: round " + std::to_string(++tr_round) + " n " + std::to_string(aswaps.size()) + ":";
-                for (const ASwap& w : aswaps)
-                    ln += " " + std::to_string(w.layer) + ":" + std::to_string(w.in) + ">" + std::to_string(w.out) + (w.exchange ? "x" : "");
-                ln += "\n";
-                std::fputs(ln.c_str(), stderr);
-            }
         };
         auto a_back = [&](int hi) {   // step 1's copies back (D2H) from home hi's cache, then its event
             AHome& h = ahomes[(size_t) hi];
