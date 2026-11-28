@@ -368,6 +368,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <vector>
 #include <ctime>
 #include "strata/core/ql_memmark.hpp"   // QuantLab (11/28, engine 3)
+#include "strata/core/stop_reason.hpp"   // QuantLab: strata stop: <code> | <detail> for the launcher
 
 // QuantLab (11/20, 0.1.3) STRATA_QL_PCIE_AUTO_STATE (QlPcieAuto (a), above): the settled PCIe share, per pack, GPU, CPU and
 // --pcie-mode.  The file is a small JSON object, {"version": 1, "entries": [{"key": "...", "share": 0.7031, "time": ...},
@@ -6220,6 +6221,8 @@ int main(int argc, char** argv) {
         const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            // QuantLab: a pack format this engine no longer reads (a per-expert K layer without R1Q2 blocks) - the launcher shows the reason
+            if (err.find("cannot be read by this engine") != std::string::npos) strata::core::stop_reason("pack-unsupported", err);
             return 1;
         }
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
@@ -6319,6 +6322,8 @@ int main(int argc, char** argv) {
         if (std::filesystem::exists(lut_path, lut_ec)) {
             std::fprintf(stderr, "strata generate: this pack's format (its own trellis codebook, %s) cannot be read by this "
                                  "engine: please update the model\n", lut_path.c_str());
+            strata::core::stop_reason("pack-unsupported", "this pack's format (its own trellis codebook, " + lut_path +
+                                                           ") cannot be read by this engine: please update the model");
             return 1;
         }
     }
