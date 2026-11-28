@@ -23931,7 +23931,6 @@ int main(int argc, char** argv) {
                                drive.d.pcie_experts};
             };
             const DecSnap ds0 = dec_snap();
-            const int64_t tail_cold0 = drive.d.ql_tail_cold;   // QuantLab (11/15) STRATA_QL_TAIL_SKIP_COLD
             strata::kernels::QlLag lag0{};   // QuantLab (11/15) STRATA_QL_LAG: the counters as this request's decode starts
             if (strata::kernels::QlLag* L = strata::kernels::ql_lag_host()) std::memcpy(&lag0, (const void*) L, sizeof lag0);
             DecSnap ql_sw_prev = ds0;   // QuantLab (11/23) STRATA_QL_SWAP_TIMING: the last window's counters
@@ -25893,9 +25892,6 @@ int main(int argc, char** argv) {
                 if (aov)
                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
                                  (long long) aov_flips, ver.ms_gate);
-                if (strata::core::ql_tail_skip_cold_rank() > 0)   // QuantLab (11/15) STRATA_QL_TAIL_SKIP_COLD
-                    std::fprintf(stderr, "strata ql tail cold: %.2f experts per window skipped by the file-only rank %d (beyond R's)\n",
-                                 (double) (drive.d.ql_tail_cold - tail_cold0) / w, strata::core::ql_tail_skip_cold_rank());
                 if (strata::kernels::QlLag* L = strata::kernels::ql_lag_host()) {   // QuantLab (11/15) STRATA_QL_LAG
                     strata::kernels::QlLag l1{};
                     std::memcpy(&l1, (const void*) L, sizeof l1);

@@ -7430,20 +7430,6 @@ namespace {
 // environment value is read once.  Not set: off on every backend (strata/core/tail_skip_default.hpp; rank 7 on CUDA and gfx1200/gfx1201 until 0.1.62).
 std::atomic<int> g_tail_skip_rank{-1};   // -1: not resolved yet
 }  // namespace
-// QuantLab (11/15) STRATA_QL_TAIL_SKIP_COLD=Rc (1..9; unset/0 = off; changes the output): a missed expert with no RAM
-// copy (read from the files) is skipped when every token of the window routes it at rank >= Rc - a stricter rank than
-// STRATA_ROUTE_TAIL_SKIP's R for the experts that cost an SSD read.  Works with R off too.
-int ql_tail_skip_cold_rank() {
-    static const int r = [] {
-        const char* v = std::getenv("STRATA_QL_TAIL_SKIP_COLD");
-        const int x = v != nullptr ? std::atoi(v) : 0;
-        if (x > 0 && x < 10)
-            std::fprintf(stderr, "strata: QuantLab STRATA_QL_TAIL_SKIP_COLD=%d: a missed expert read from the files is skipped "
-                                 "when every token ranks it %d or lower (changes the output)\n", x, x);
-        return x > 0 && x < 10 ? x : 0;
-    }();
-    return r;
-}
 
 // QuantLab (11/15) STRATA_QL_PCIE_LAYER=1 (E-B2; off by default): each layer's PCIe count from its own misses instead of
 // the share of all of them: the misses split into pinned (movable), RAM-only (CPU) and file-only (cold); a layer with a cold
@@ -7737,14 +7723,12 @@ int ql_prefetch_pick(int64_t layer, const int32_t* e0, int n_tok, int k, int m, 
     }
     // the misses as the plan would see them: outside VRAM, no peer; E0's own tail skip (every token ranks it >= R)
     const int tail = d.peer == nullptr && d.remote_count == 0 ? tail_skip_rank() : 0;
-    const int tail_cold = d.peer == nullptr && d.remote_count == 0 ? ql_tail_skip_cold_rank() : 0;   // QuantLab (11/15)
     int miss[128], nmiss = 0;
     for (int q = 0; q < nd; ++q) {
         const int32_t e = dist[q];
         if (d.host_res[(size_t) layer * (size_t) d.n_expert + (size_t) e] >= 0) continue;
         if (d.peer != nullptr && d.peer->has(layer, e)) continue;
         if (tail > 0 && brank[q] >= tail) continue;
-        if (tail_cold > 0 && brank[q] >= tail_cold && !d.src->in_ram(layer, e)) continue;
         miss[nmiss++] = q;
     }
     // mode A: the plan's PCIe share is the last `mp` misses in that order - those first; then by best rank (ties: order)
@@ -8232,12 +8216,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // only at rank >= R (the smallest weights of the top-10) is neither copied nor computed; its contribution is
         // zero, without renormalisation (the others keep the weight the router gave them).  Less PCIe and CPU work.
         const int tail_rank = tail_skip_rank();
-        const int tail_cold = ql_tail_skip_cold_rank();   // QuantLab (11/15) STRATA_QL_TAIL_SKIP_COLD
         bool skip_d[kMaxWindowEntries];
         for (int q = 0; q < nd; ++q) skip_d[q] = false;
         // (not taken from #6023: the tail skip with a peer card - it changes the bits of a --peer-device run that sets
         // STRATA_ROUTE_TAIL_SKIP, and the owner's default for the skip is off; the peer-resident test below stays, it is right)
-        if ((tail_rank > 0 || tail_cold > 0) && d.peer == nullptr && d.remote_count == 0) {
+        if (tail_rank > 0 && d.peer == nullptr && d.remote_count == 0) {
             int minr[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) minr[q] = 99;
             for (int64_t i = 0; i < n; ++i) {
@@ -8248,16 +8231,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int q = 0; q < nd; ++q) {
                 const int32_t e = ids[distinct[q]];
                 if (e < 0 || e >= d.n_expert) continue;
-                const bool by_r = tail_rank > 0 && minr[q] >= tail_rank;
-                const bool by_cold = !by_r && tail_cold > 0 && minr[q] >= tail_cold;   // checked against the files below
-                if (!by_r && !by_cold) continue;
+                if (minr[q] < tail_rank) continue;
                 if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ||
                     (d.peer != nullptr && d.peer->has(d.layers, e))) continue;   // resident
-                if (by_cold && d.src->in_ram(d.layers, e)) continue;   // a RAM copy: the cold rank does not apply
                 skip_d[q] = true;
                 --nmiss;
                 ++d.tail_experts;
-                if (by_cold) ++d.ql_tail_cold;
             }
         }
         // STRATA_ROUTE_DUMP=<file> (bench only, off by default): one text line per layer-window, "layer n_tok nd nmiss | e:rows:res ..." in routing

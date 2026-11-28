@@ -661,7 +661,6 @@ struct ExpertDispatch {
     /// and the distinct experts behind them (neither copied nor computed)
     int64_t tail_skipped = 0;
     int64_t tail_experts = 0;
-    int64_t ql_tail_cold = 0;   ///< QuantLab (11/15) STRATA_QL_TAIL_SKIP_COLD: experts skipped by the file-only rank only
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     /// QuantLab (11/12) STRATA_QL_LAYER_CPU=1: per layer the pool's wall time (ms, the cold batches included), the jobs
     /// (distinct CPU experts) and the dispatches; over all layers the jobs by token count (1..7, 8 = 8 or more; the
@@ -781,7 +780,6 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 /// resident experts' rows are zeroed (the GPU adds them).  Requires `host_res` (the token-graph residency).
 /// STRATA_ROUTE_TAIL_SKIP rank (0: off).  Unset in the environment: 0, on every backend (tail_skip_default.hpp).
 int tail_skip_rank();
-int ql_tail_skip_cold_rank();   ///< QuantLab (11/15) STRATA_QL_TAIL_SKIP_COLD (0 = off)
 void set_tail_skip_rank(int r);
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
