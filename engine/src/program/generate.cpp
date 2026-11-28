@@ -16241,6 +16241,7 @@ int main(int argc, char** argv) {
                 pp_total - done <= T &&   // this chunk's real size (--prefill auto chunks differ from o.prefill_chunk)
                 !sp.layer_major_mid();
             if (periodic_checkpoint || tail_checkpoint) {
+                strata::core::ql_mem_mark("before a checkpoint (the chunk read)");   // QuantLab (11/28, engine 3)
                 bool saved = false;
                 if (multi_gpu) {   // the stages' parts, saved when each of them read this chunk
                     std::vector<ConvCheckpoint> parts;
@@ -23740,6 +23741,7 @@ int main(int argc, char** argv) {
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                if (!win) strata::core::ql_mem_mark("after the prompt part's batched read");   // QuantLab (11/28, engine 3)
                 if (sp_ok) pp_exact = true;
                 if (sp_ok && read_to > at && req_imgs.empty()) {   // (11/27) STRATA_QL_SHORT_READ_AUTO's measures
                     const double ms_p = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
