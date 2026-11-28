@@ -1342,6 +1342,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
         if (!gen_set) { tq_set_act_generation(act_gen_); gen_set = true; }   // read after a claim of this batch succeeded
+        static const bool ql_busy_on = [] { const char* v = std::getenv("STRATA_QL_LAYER_CPU"); return v && v[0] == '1'; }();
+        const int64_t ql_t0 = ql_busy_on ? now_ns() : 0;   // QuantLab (11/12): the task's busy time (pool.hpp)
         const bool dg_task = diag_pool_on() && mode_ >= 5;
         const int64_t dg_t0 = dg_task ? now_ns() : 0;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);

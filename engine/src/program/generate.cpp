@@ -1211,6 +1211,12 @@ struct SwapHome {
     cudaStream_t stream;
     int dev;
 };
+// QuantLab (10/28): STRATA_QL_ADAPT_IN_PROMPT=1 lets the adaptive tier move during a short-read prompt (quality tests only;
+// 262af2ad8's switch - its use came with 325991330's tier moves in the yardstick's read)
+static bool ql_adapt_in_prompt() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_ADAPT_IN_PROMPT"); return v && std::atoi(v) != 0; }();
+    return on;
+}
 // QuantLab (11/15) STRATA_QL_RAM_ELASTIC=1 (E1): the RAM copy's size follows the available RAM (FileExpertSource::ql_el_tick)
 static bool ql_ram_elastic_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_RAM_ELASTIC"); return v != nullptr && v[0] == '1'; }();
