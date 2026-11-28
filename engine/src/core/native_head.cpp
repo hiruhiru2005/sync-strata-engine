@@ -80,10 +80,8 @@ void NativeHead::unload() {
         if (host_) cudaFreeHost(host_);
         else if (weights_) cudaFree(weights_);
     }
-    if (rot_) cudaFree(rot_);
     scratch_ = nullptr;
     weights_ = nullptr;
-    rot_ = nullptr;
     host_ = nullptr;
     peer_device_ = -1;
     split_rows0_ = split_rows1_ = max_split_t_ = 0;
@@ -372,10 +370,6 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         }
         if (type_ == 13) {
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
-        } else if (strata::kernels::native_tq_type(type_)) {   // QuantLab: the input rotated like the trellis head
-            strata::kernels::hadamard_rows(mixed, rot_, 1, n_in_, 128, ql_dense_tq_signs(n_in_), stream);
-            strata::kernels::native_quantize_q8_1(rot_, scratch_, n_in_, 1, stream);
-            strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
             strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
