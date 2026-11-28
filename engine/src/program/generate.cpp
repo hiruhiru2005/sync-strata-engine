@@ -21495,24 +21495,6 @@ int main(int argc, char** argv) {
                 bool par = false;
                 strata::core::FileExpertSource::RefillReadStats rd{};
             } ql_rf;
-            // QuantLab 11/13 STRATA_QL_REFILL_PAR=<depth> (default 0 = off, the path above unchanged): the lent slots'
-            // experts that only the file holds are read ahead on <depth> threads (FileExpertSource::refill_read_ahead,
-            // into stage buffers, in the lent order), while this thread copies each slot as before - the same expert into
-            // the same slot from the same bytes, the same queued copies and the one wait.  One refill read the file one
-            // blob at a time (O_DIRECT, queue depth 1: ~2.2 GB/s); the drive gives 3.9-4.2 GB/s from depth 2 (11/13 probe).
-            // STRATA_QL_REFILL_STATS=1 (or STRATA_TRACE=1): one line per refill, with the flag on or off.
-            // STRATA_QL_REFILL_VERIFY=1 (tests): every refilled slot read back and compared with the file / the RAM copy.
-            static const int ql_refill_par = [] { const char* v = std::getenv("STRATA_QL_REFILL_PAR"); return v != nullptr ? std::max(0, std::min(64, std::atoi(v))) : 0; }();
-            static const bool ql_refill_stats = [] { const char* v = std::getenv("STRATA_QL_REFILL_STATS"); return v != nullptr && std::atoi(v) != 0; }();
-            static const bool ql_refill_verify = [] { const char* v = std::getenv("STRATA_QL_REFILL_VERIFY"); return v != nullptr && std::atoi(v) != 0; }();
-            struct QlRefillStat {
-                Clock::time_point t0{};
-                int64_t ram_n = 0, file_n = 0;
-                uint64_t ram_bytes = 0, file_bytes = 0;
-                double file_wait_ms = 0;   // this thread's time in blob_stable() for the experts the RAM copy lacks
-                bool par = false;
-                strata::core::FileExpertSource::RefillReadStats rd{};
-            } ql_rf;
             auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
