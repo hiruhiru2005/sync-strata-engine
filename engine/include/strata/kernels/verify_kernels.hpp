@@ -199,8 +199,8 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 /// (rebase onto 0.2.23) dst2 (may be null): blob k goes to dst2[k] instead where that is not 0 (an ADAPT_FETCH slot of its own K class)
 void fetch_blobs_mixed(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t slot_bytes, int64_t gu_unit,
                        int64_t d_unit, int cap, void* stream, int64_t sc_bytes = 0, const unsigned long long* dst2 = nullptr);
-/// QuantLab (11/9): fetch_blobs_mixed with the kernel picked by `impl`: 0 the 10/31 kernel, 1 the per-blob kernel with four
-/// loads in flight (fetch_blobs_mixed itself takes 1 when STRATA_QL_FETCH2=1)
+/// QuantLab (11/9): fetch_blobs_mixed with the kernel picked by `impl`: 0 (or below) the 10/31 kernel, 1 the per-blob kernel with
+/// four loads in flight (fetch_blobs_mixed takes the 10/31 kernel)
 void fetch_blobs_mixed_impl(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t slot_bytes, int64_t gu_unit,
                             int64_t d_unit, int cap, void* stream, int64_t sc_bytes, int impl, const unsigned long long* dst2 = nullptr);
 /// table[pairs[2k]] = pairs[2k + 1] for k < n, `pairs` in mapped host memory: a residency table's changed entries,

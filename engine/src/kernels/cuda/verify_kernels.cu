@@ -841,9 +841,8 @@ void fetch_blobs_mixed_impl(const unsigned long long* src, const int32_t* n, uin
         std::fprintf(stderr, "fetch_blobs_mixed: sizes must be multiples of 16\n");
         std::exit(1);
     }
-    // QuantLab (11/9): impl < 0 - STRATA_QL_FETCH2=1 picks the per-blob kernel (fetch_blobs_mixed2_kernel); 0 / 1 force one
-    static const bool env2 = [] { const char* v = std::getenv("STRATA_QL_FETCH2"); return v && v[0] == '1'; }();
-    if (impl > 0 || (impl < 0 && env2)) {
+    // QuantLab (11/9): impl > 0 - the per-blob kernel (fetch_blobs_mixed2_kernel, tq_mix_parity's A/B); otherwise the 10/31 kernel
+    if (impl > 0) {
         fetch_blobs_mixed2_kernel<<<dim3(96, (unsigned) cap), 256, 0, (cudaStream_t) stream>>>(
             src, n, (uint4*) dst, (long long) (slot_bytes / 16), (long long) gu_unit, (long long) d_unit, (long long) sc_bytes, dst2);
     } else {
