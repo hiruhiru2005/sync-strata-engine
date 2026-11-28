@@ -196,19 +196,21 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 /// and lands at dst + k * slot_bytes (the layer's largest).
 /// QuantLab (10/31): sc_bytes > 0 - R1Q2 blobs (cpu::NativeFmt::r1q2): gu_unit * 4 K + d_unit * 4 K code bytes,
 /// 16-aligned, then sc_bytes of scales (cpu::ql_r1q2_scale_bytes), 256-aligned.
+/// (rebase onto 0.2.23) dst2 (may be null): blob k goes to dst2[k] instead where that is not 0 (an ADAPT_FETCH slot of its own K class)
 void fetch_blobs_mixed(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t slot_bytes, int64_t gu_unit,
-                       int64_t d_unit, int cap, void* stream, int64_t sc_bytes = 0);
+                       int64_t d_unit, int cap, void* stream, int64_t sc_bytes = 0, const unsigned long long* dst2 = nullptr);
 /// QuantLab (11/9): fetch_blobs_mixed with the kernel picked by `impl`: 0 the 10/31 kernel, 1 the per-blob kernel with four
 /// loads in flight (fetch_blobs_mixed itself takes 1 when STRATA_QL_FETCH2=1)
 void fetch_blobs_mixed_impl(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t slot_bytes, int64_t gu_unit,
-                            int64_t d_unit, int cap, void* stream, int64_t sc_bytes, int impl);
+                            int64_t d_unit, int cap, void* stream, int64_t sc_bytes, int impl, const unsigned long long* dst2 = nullptr);
 /// table[pairs[2k]] = pairs[2k + 1] for k < n, `pairs` in mapped host memory: a residency table's changed entries,
 /// stream-ordered before the window that reads it, without the copy engine (where the tier's swaps may queue).
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream);
 /// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).  QuantLab: ptr[k]'s top byte (a
 /// mixed layer's K tag; 0 for every other pointer, which is below 2^48) is kept.
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream);
-/// The same, or dst2[k] where `dst2` (may be null) is not 0 (fetch_blobs' second target).
+/// The same, or dst2[k] where `dst2` (may be null) is not 0 (fetch_blobs' second target); the top byte is kept either way (a mixed
+/// layer's ADAPT_FETCH target carries the expert's K tag like its staged copy).
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
                  const unsigned long long* dst2);
 

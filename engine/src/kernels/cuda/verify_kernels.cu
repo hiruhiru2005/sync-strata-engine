@@ -672,7 +672,7 @@ __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, c
 // flat index walks every slot's largest size and skips past the blob's end
 __global__ void fetch_blobs_mixed_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                          uint4* __restrict__ dst, long long slot_per, long long gu_unit, long long d_unit,
-                                         long long sc_bytes) {
+                                         long long sc_bytes, const unsigned long long* __restrict__ dst2) {
     const long long total = (long long) *n * slot_per;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (long long) gridDim.x * blockDim.x) {
@@ -683,7 +683,10 @@ __global__ void fetch_blobs_mixed_kernel(const unsigned long long* __restrict__ 
         const long long own = sc_bytes > 0
             ? (((gu_unit * 4 * (long long) (tag & 15u) + d_unit * 4 * (long long) (tag >> 4)) + 15) / 16 * 16 + sc_bytes + 255) / 256 * 256
             : gu_unit * (2 + 4 * (long long) (tag & 15u)) + d_unit * (2 + 4 * (long long) (tag >> 4));
-        if (off * 16 < own) dst[i] = ((const uint4*) (p & ((1ull << 56) - 1)))[off];
+        if (off * 16 < own) {   // (rebase onto 0.2.23) dst2[k]: an ADAPT_FETCH slot of the expert's own class (untagged address)
+            uint4* d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) dst2[k] + off : dst + i;
+            *d = ((const uint4*) (p & ((1ull << 56) - 1)))[off];
+        }
     }
 }
 
@@ -693,7 +696,7 @@ __global__ void fetch_blobs_mixed_kernel(const unsigned long long* __restrict__ 
 // link's 26.8).  The same uint4 of every blob to the same place, so the staging bytes are the same.
 __global__ void fetch_blobs_mixed2_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                           uint4* __restrict__ dst, long long slot_per, long long gu_unit, long long d_unit,
-                                          long long sc_bytes) {
+                                          long long sc_bytes, const unsigned long long* __restrict__ dst2) {
     const int k = (int) blockIdx.y;
     if (k >= *n) return;
     const unsigned long long p = src[k];
@@ -703,7 +706,7 @@ __global__ void fetch_blobs_mixed2_kernel(const unsigned long long* __restrict__
         : gu_unit * (2 + 4 * (long long) (tag & 15u)) + d_unit * (2 + 4 * (long long) (tag >> 4));
     const long long cnt = min((own + 15) / 16, slot_per);   // the uint4 whose start is inside the blob (off * 16 < own)
     const uint4* __restrict__ s = (const uint4*) (p & ((1ull << 56) - 1));
-    uint4* __restrict__ d = dst + (long long) k * slot_per;
+    uint4* __restrict__ d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) dst2[k] : dst + (long long) k * slot_per;   // (an ADAPT_FETCH slot)
     const long long step = (long long) gridDim.x * blockDim.x;
     long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     for (; i + 3 * step < cnt; i += 4 * step) {
@@ -723,9 +726,10 @@ __global__ void res_patch_kernel(int32_t* __restrict__ table, const volatile int
 __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes,
                                    const unsigned long long* dst2) {
     const int k = threadIdx.x;
-    // QuantLab: keep the top byte (a mixed layer's K tag; 0 for every other pointer); an ADAPT_FETCH target (dst2) is never tagged
-    if (k < *n) ptr[k] = dst2 != nullptr && dst2[k] != 0 ? dst2[k]
-                                                    : (base + (unsigned long long) k * (unsigned long long) bytes) | (ptr[k] & ~((1ull << 56) - 1));
+    // QuantLab: keep the top byte (a mixed layer's K tag; 0 for every other pointer) - also on an ADAPT_FETCH target (dst2, an untagged
+    // slot address): a mixed layer's fetched expert keeps its K pair there (rebase onto 0.2.23)
+    if (k < *n) ptr[k] = (dst2 != nullptr && dst2[k] != 0 ? dst2[k] : base + (unsigned long long) k * (unsigned long long) bytes) |
+                         (ptr[k] & ~((1ull << 56) - 1));
 }
 
 __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
@@ -826,12 +830,12 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 }
 
 void fetch_blobs_mixed(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t slot_bytes, int64_t gu_unit,
-                       int64_t d_unit, int cap, void* stream, int64_t sc_bytes) {
-    fetch_blobs_mixed_impl(src, n, dst, slot_bytes, gu_unit, d_unit, cap, stream, sc_bytes, -1);
+                       int64_t d_unit, int cap, void* stream, int64_t sc_bytes, const unsigned long long* dst2) {
+    fetch_blobs_mixed_impl(src, n, dst, slot_bytes, gu_unit, d_unit, cap, stream, sc_bytes, -1, dst2);
 }
 
 void fetch_blobs_mixed_impl(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t slot_bytes, int64_t gu_unit,
-                            int64_t d_unit, int cap, void* stream, int64_t sc_bytes, int impl) {
+                            int64_t d_unit, int cap, void* stream, int64_t sc_bytes, int impl, const unsigned long long* dst2) {
     if (cap <= 0) return;
     if (slot_bytes % 16 != 0 || gu_unit % 8 != 0 || d_unit % 8 != 0) {   // (2 + 4K) is even: unit * 2 is a multiple of 16
         std::fprintf(stderr, "fetch_blobs_mixed: sizes must be multiples of 16\n");
@@ -841,11 +845,11 @@ void fetch_blobs_mixed_impl(const unsigned long long* src, const int32_t* n, uin
     static const bool env2 = [] { const char* v = std::getenv("STRATA_QL_FETCH2"); return v && v[0] == '1'; }();
     if (impl > 0 || (impl < 0 && env2)) {
         fetch_blobs_mixed2_kernel<<<dim3(96, (unsigned) cap), 256, 0, (cudaStream_t) stream>>>(
-            src, n, (uint4*) dst, (long long) (slot_bytes / 16), (long long) gu_unit, (long long) d_unit, (long long) sc_bytes);
+            src, n, (uint4*) dst, (long long) (slot_bytes / 16), (long long) gu_unit, (long long) d_unit, (long long) sc_bytes, dst2);
     } else {
         fetch_blobs_mixed_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (slot_bytes / 16),
                                                                            (long long) gu_unit, (long long) d_unit,
-                                                                           (long long) sc_bytes);
+                                                                           (long long) sc_bytes, dst2);
     }
     check("fetch_blobs_mixed");
 }

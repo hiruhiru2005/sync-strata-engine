@@ -8409,7 +8409,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         int64_t pcie_i0[64];
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
         // into a slot as they are fetched (ExpertDispatch::fetch_admit)
-        const bool fetch_on = m > 0 && d.fetch_can(d.layers) && !mixed;   // (QuantLab v6: not into a mixed layer's own-size slots)
+        // (QuantLab, rebase onto 0.2.23) a per-expert K layer too: a fetched expert takes the slot of an expert of its own K class (the same blob
+        // size, so the slot fits; the victims below), and the copy kernel writes its own size there (fetch_blobs_mixed's dst2)
+        const bool fetch_on = m > 0 && d.fetch_can(d.layers);
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
         if (fetch_on) {
@@ -8619,6 +8621,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
             int32_t vic[64];
             int nv = 0;
+            int32_t vtaken[64];   // (QuantLab) a mixed layer's victims, marked in fetch_mark while the pairs are made, cleared below
+            int nvt = 0;
+            if (!mixed) {
             for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
                 if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
                     (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
@@ -8627,10 +8632,30 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 else continue;
                 for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
             }
+            } else {
+                // (QuantLab) a per-expert K layer: each fetched expert (most-routed first) against the least-routed resident expert of its own
+                // class that the window does not route - a slot of exactly its size.  nc fetched experts x n_expert: a few thousand checks a layer.
+                const uint8_t* ec = lay.ecls.data() + lay.eidx(d.layers, 0);
+                for (int j = 0; j < nc; ++j) {
+                    const int32_t e = ids[pcie_i0[cq[j]]];
+                    int32_t best = -1;
+                    for (int32_t v = 0; v < (int32_t) d.n_expert; ++v) {
+                        if (ec[v] != ec[e] || d.res_mut[lb + (size_t) v] < 0 || d.fetch_mark[(size_t) v] != 0 ||
+                            (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) v] != 0)) continue;
+                        if (best < 0 || use[v] < use[best]) best = v;
+                    }
+                    vic[nv++] = best;
+                    if (best >= 0) { d.fetch_mark[(size_t) best] = 1; vtaken[nvt++] = best; }
+                }
+            }
             for (int j = 0; j < nc && j < nv; ++j) {
                 const int q = cq[j];
                 const int32_t e = ids[pcie_i0[q]], v = vic[j];
-                if (use[e] < use[v] + d.fetch_margin) break;
+                if (v < 0) continue;   // (QuantLab, a mixed layer: no slot of its class to take)
+                if (use[e] < use[v] + d.fetch_margin) {
+                    if (mixed) continue;   // (QuantLab: the victims are per class, not sorted against the list)
+                    break;
+                }
                 const int32_t slot = d.res_mut[lb + (size_t) v];
                 P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                    : (size_t) slot * (size_t) d.cache_blob));
@@ -8644,6 +8669,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             for (int64_t i = 0; i < n; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;
+            for (int j = 0; j < nvt; ++j) d.fetch_mark[(size_t) vtaken[j]] = 0;   // (QuantLab) a mixed layer's victims
         }
         if (!P.device_hits_only) {
             P.start2[fetches] = entries;

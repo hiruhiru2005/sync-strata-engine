@@ -3401,15 +3401,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (lay.native && lay.layer_mixed(l)) {
                     // QuantLab: a per-expert K layer's PCIe share (STRATA_QL_PCIE_MIXED) - each pointer carries its K pair;
                     // the kernel copies that expert's own size (the slots still stride the layer's largest) and the
-                    // rebase keeps the tag (rebase_ptrs keeps every pointer's top byte).  No ADAPT_FETCH target in a mixed
-                    // layer (expert_source.cpp: fetch_on), so p_dst2 is all 0 there.
+                    // rebase keeps the tag (rebase_ptrs keeps every pointer's top byte).  (rebase onto 0.2.23) An ADAPT_FETCH target
+                    // (p_dst2, mode 2) is a slot of the expert's own K class: the kernel writes the expert's own size there.
                     const auto& f = lay.fmt[(size_t) l];
                     const int64_t gu_unit = 2 * f.n_ff * (f.n_embd / 128), d_unit = f.n_embd * (f.n_ff / 128);
                     // QuantLab (10/31): an R1Q2 blob's own size is its codes, 16-aligned, its scales (the same bytes
                     // at every K), 256-aligned
                     const int64_t sc_bytes = f.r1q2 ? (int64_t) strata::kernels::cpu::ql_r1q2_scale_bytes(f) : 0;
                     fetch_blobs_mixed(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), gu_unit, d_unit, (int) per, cs,
-                                      sc_bytes);
+                                      sc_bytes, p_dst2);
                 } else {
                     fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
                 }
