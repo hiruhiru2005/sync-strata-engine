@@ -13,6 +13,7 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/stop_reason.hpp"   // QuantLab (11/27, P5)
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -4644,6 +4645,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     std::fprintf(stderr, "strata ql prefetch: a copy could not be issued: %s\n", cudaGetErrorString(cudaGetLastError()));
                     std::fflush(stderr);
                     release_gpu_waits(5000);
+                    strata::core::stop_reason("gpu-copy-failed", "a host-to-device copy could not be issued (the line above)");   // QuantLab (11/27, P5)
                     std::abort();
                 }
             }
@@ -5244,6 +5246,7 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
             std::fprintf(stderr, "strata DMA: expert upload failed: %s\n", cudaGetErrorString(copied));
             std::fflush(stderr);
             v->release_gpu_waits(5000);
+            strata::core::stop_reason("gpu-copy-failed", "a host-to-device copy could not be issued (the line above)");   // QuantLab (11/27, P5)
             std::abort();
         }
     } else if (v->sink_.fetch_sizes != nullptr) {   // QuantLab: a mixed layer - each blob at its own size, the slots striding `bytes`
@@ -5257,6 +5260,7 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
             std::fprintf(stderr, "strata DMA: expert upload failed: %s\n", cudaGetErrorString(copied));
             std::fflush(stderr);
             v->release_gpu_waits(5000);
+            strata::core::stop_reason("gpu-copy-failed", "a host-to-device copy could not be issued (the line above)");   // QuantLab (11/27, P5)
             std::abort();
         }
     }
@@ -5314,6 +5318,7 @@ void Verifier::ql_pfq_submit(const QlPfqJob& j) {
             std::fprintf(stderr, "strata ql prefetch (queue): a copy could not be issued: %s\n", cudaGetErrorString(cudaGetLastError()));
             std::fflush(stderr);
             release_gpu_waits(5000);
+            strata::core::stop_reason("gpu-copy-failed", "a host-to-device copy could not be issued (the line above)");   // QuantLab (11/27, P5)
             std::abort();
         }
     }
@@ -5417,6 +5422,7 @@ void Verifier::ql_pf_loop() {
                 std::fprintf(stderr, "strata ql prefetch (thread): a copy could not be issued: %s\n", cudaGetErrorString(cudaGetLastError()));
                 std::fflush(stderr);
                 release_gpu_waits(5000);
+                strata::core::stop_reason("gpu-copy-failed", "a host-to-device copy could not be issued (the line above)");   // QuantLab (11/27, P5)
                 std::abort();
             }
         }
