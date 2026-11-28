@@ -22483,10 +22483,8 @@ int main(int argc, char** argv) {
             // the same slot from the same bytes, the same queued copies and the one wait.  One refill read the file one
             // blob at a time (O_DIRECT, queue depth 1: ~2.2 GB/s); the drive gives 3.9-4.2 GB/s from depth 2 (11/13 probe).
             // STRATA_QL_REFILL_STATS=1 (or STRATA_TRACE=1): one line per refill, with the flag on or off.
-            // STRATA_QL_REFILL_VERIFY=1 (tests): every refilled slot read back and compared with the file / the RAM copy.
             static const int ql_refill_par = [] { const char* v = std::getenv("STRATA_QL_REFILL_PAR"); return v != nullptr ? std::max(0, std::min(64, std::atoi(v))) : 0; }();
             static const bool ql_refill_stats = [] { const char* v = std::getenv("STRATA_QL_REFILL_STATS"); return v != nullptr && std::atoi(v) != 0; }();
-            static const bool ql_refill_verify = [] { const char* v = std::getenv("STRATA_QL_REFILL_VERIFY"); return v != nullptr && std::atoi(v) != 0; }();
             struct QlRefillStat {
                 Clock::time_point t0{};
                 int64_t ram_n = 0, file_n = 0;
@@ -22572,38 +22570,6 @@ int main(int argc, char** argv) {
                                  (long long) ql_rf.file_n, (double) ql_rf.file_bytes / 1e9, rd_ms,
                                  rd_ms > 0 ? (double) ql_rf.file_bytes / 1e6 / rd_ms : 0.0, ql_rf.file_wait_ms,
                                  ql_rf.par ? ql_refill_par : 0, (unsigned long long) ql_rf.rd.reads, (double) ql_rf.rd.bytes / 1e9);
-                    std::fflush(stderr);
-                }
-                if (ql_refill_verify && srcp == &src) {
-                    // every refilled slot back from the device, against the RAM copy or the file read again (unbuffered)
-                    std::vector<uint8_t> dev_b, ref_b;
-                    int64_t ok_n = 0, bad_n = 0, skip_n = 0;
-                    for (const auto& [i, slot] : p.lent) {
-                        const int64_t l = i / g.n_expert, x = i % g.n_expert;
-                        const size_t nb = (size_t) strata::kernels::cpu::expert_layout().expert_bytes(l, x);
-                        const uint8_t* d = p.cache->device_slot(slot);
-                        dev_b.resize(nb);
-                        if (d == nullptr || cudaMemcpy(dev_b.data(), d, nb, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                            (void) cudaGetLastError();
-                            ++bad_n;
-                            continue;
-                        }
-                        const uint8_t* ref = src.resident_blob(l, x);
-                        if (ref == nullptr) {
-                            ref_b.assign((size_t) std::max<uint64_t>(nb, src.refill_blob_bytes(l, x)), 0);
-                            if (!src.read_blob_fresh(l, x, ref_b.data())) { ++skip_n; continue; }
-                            ref = ref_b.data();
-                        }
-                        if (std::memcmp(dev_b.data(), ref, nb) == 0) ++ok_n;
-                        else {
-                            if (bad_n < 5)
-                                std::fprintf(stderr, "strata ql refill: BAD slot %d (layer %lld expert %lld, %zu bytes, %s)\n", (int) slot,
-                                             (long long) l, (long long) x, nb, src.resident_blob(l, x) != nullptr ? "RAM" : "file");
-                            ++bad_n;
-                        }
-                    }
-                    std::fprintf(stderr, "strata ql refill: verified %lld ok / %lld BAD (%lld not readable again)\n", (long long) ok_n,
-                                 (long long) bad_n, (long long) skip_n);
                     std::fflush(stderr);
                 }
 #if defined(_WIN32)
