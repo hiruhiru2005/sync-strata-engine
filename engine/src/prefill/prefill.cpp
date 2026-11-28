@@ -553,8 +553,12 @@ inline bool trellis_cuda_all_fused() {
 #if defined(STRATA_PF_OWN_ONLY) && !defined(STRATA_USE_HIP)
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.fmt.empty()) return false;
-    for (const auto& f : lay.fmt)
+    for (size_t l = 0; l < lay.fmt.size(); ++l) {
+        const auto& f = lay.fmt[l];
+        // (QuantLab, C2; engine 2's review) Sync's R1Q2 / bih3 layers (types 182..194) are trellis layers on the same kernels, class by class: the same floor
+        if (lay.layer_bih3((int64_t) l)) continue;
         if (f.gu_type < (int) strata::quant::Type::TQ2_T || f.gu_type > (int) strata::quant::Type::TQP7) return false;   // not a trellis gate/up
+    }
     return layers_all_fused_only();
 #else
     return false;
