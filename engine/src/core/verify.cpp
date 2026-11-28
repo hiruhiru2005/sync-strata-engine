@@ -584,40 +584,11 @@ bool ql_pf_late() {
     return on;
 }
 
-// QuantLab (11/25 A) STRATA_QL_PF_GPUFLAG_FORM=1 (opt-in, off by default; nothing computed changes): the prefetch in the
-// GPU-flag form.  With STRATA_QL_DMA_GPUFLAG=1 (the engine template's value, which Linux keeps) the DMA thread 0 is off
-// (ql_dma_thread0_on), so the queue (STRATA_QL_PF_QUEUE) cannot run and G turned the prefetch off.  This form runs the
-// 11/13 copies ahead from the verifier's thread instead (pf_live): they go on the copy stream before the layer's plan,
-// and flag B - a set_flag kernel behind them on the same stream (raise_flagB / fetch_dma with GPUFLAG) - covers them, so
-// PF_LAND (a host function behind them, landing after flag B) is not used.  No DMA thread: on Linux (11/25) it alone made
-// the GPU wait 8.57 -> 11.92 ms a window (Sync-M).  Never on with GPUFLAG=0 (Windows' launcher), on HIP or Metal
-// (unmeasured), with the DMA thread or with the prefetch thread.  PF_AUTO's "late" test reads the other waits (QlLag 3),
-// where PF_LAND's wait was; in this form a late copy shows in flag B's wait (QlLag 1), so only its "few read" test acts.
-bool ql_dma_thread_on();
-bool ql_pf_gpuflag_form() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-    return false;
-#else
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_QL_PF_GPUFLAG_FORM");
-        if (v == nullptr || v[0] != '1') return false;
-        const bool ok = ql_dma_gpuflag() && !ql_dma_thread_on() && !ql_pf_thread();
-        std::fprintf(stderr, "strata: QuantLab STRATA_QL_PF_GPUFLAG_FORM=1: %s\n",
-                     ok ? "the copies ahead from the verifier's thread before the layer's plan, flag B behind them on the copy "
-                          "stream; no PF_LAND, no DMA thread (with --pcie-mode dma)"
-                        : "off (it needs STRATA_QL_DMA_GPUFLAG=1, without STRATA_QL_DMA_THREAD or STRATA_QL_PF_THREAD)");
-        return ok;
-    }();
-    return on;
-#endif
-}
-
 // QuantLab (11/23) STRATA_QL_PF_LAND=1: the prefetched experts' own flag (see the GPU's wait after flag B)
-// (11/25 A: not in the GPU-flag form, where flag B covers the copies ahead)
 bool ql_pf_land() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_QL_PF_LAND");
-        return v != nullptr && v[0] == '1' && !ql_pf_gpuflag_form();
+        return v != nullptr && v[0] == '1';
     }();
     return on;
 }
@@ -813,7 +784,7 @@ void ql_flagb_skip0_counts(long long& calls, long long& skips) { ql_flagb_counts
 // STRATA_QL_DMA_GPUFLAG=1 and a Radeon has no STRATA_QL_DMA_THREAD0, where the older forms are unmeasured)
 bool ql_pf_queue_blocked() {
     const char* v = std::getenv("STRATA_QL_PF_QUEUE");
-    return v != nullptr && v[0] == '1' && !ql_pf_queue() && !ql_pf_gpuflag_form();   // (11/25 A: the GPU-flag form runs)
+    return v != nullptr && v[0] == '1' && !ql_pf_queue();
 }
 
 namespace {
