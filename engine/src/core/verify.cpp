@@ -4796,7 +4796,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             sink_.start2[0] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             *(volatile uint32_t*) h_flagA_ = want;
-            raise_flagB(want);   // behind any copy still queued from an earlier layer (QuantLab: or the GPU raises it, STRATA_QL_DMA_GPUFLAG)
+            if (pfq_step_live_) {   // QuantLab (11/24) STRATA_QL_PF_QUEUE: no plan reads a slot
+                pfq_step_live_ = false;
+                raise_flag(h_pfland_, want);
+            }
+            raise_flagB_ordered(want);   // behind any copy still queued from an earlier layer (QuantLab 11/24: raise_flagB unless PF_QUEUE in a two-group window)
         }
         // Layer 1's pre(1, 0) copies h_ple_ -> ple_ after Layer 0's wait_flag_ge(m_flag_, 1).
         // By collecting PLE here at k == 0 (after publishing flagA/flagB for Layer 0 so the GPU can run
@@ -5163,11 +5167,7 @@ void Verifier::raise_flagB_ordered(uint32_t want) {
         ql_dma_push(j);
         return;
     }
-    if (pfq_step_live_) {   // QuantLab (11/24) STRATA_QL_PF_QUEUE: no plan reads a slot
-        pfq_step_live_ = false;
-        raise_flag(h_pfland_, want);
-    }
-    raise_flagB_ordered(want);   // QuantLab (11/24): raise_flagB unless PF_QUEUE in a two-group window
+    raise_flagB(want);
 }
 
 void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
@@ -5280,10 +5280,6 @@ void Verifier::ql_dma_push(const QlDmaJob& j) {
     ql_dma_jobs_[h % kQlDmaRing] = j;
     ql_dma_head_.store(h + 1, std::memory_order_release);
     ql_dma_head_.notify_one();
-    if (ql_pf_queue()) {   // QuantLab (11/24): the queue loop waits on the kick (both queues)
-        ql_dma_kick_.fetch_add(1, std::memory_order_release);
-        ql_dma_kick_.notify_one();
-    }
     if (ql_pf_queue()) {   // QuantLab (11/24): the queue loop waits on the kick (both queues)
         ql_dma_kick_.fetch_add(1, std::memory_order_release);
         ql_dma_kick_.notify_one();
