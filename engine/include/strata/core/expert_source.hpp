@@ -1019,10 +1019,6 @@ public:
     bool ql_el_tick(const float* usage, const int32_t* host_res, bool idle);
     bool ql_el_on() const { return el_on_; }
     uint64_t ql_el_live_bytes() const { return el_live_; }   ///< the bytes of the copy's places that hold an expert
-    /// QuantLab (11/15) STRATA_QL_PROBE (E-F): the host half of the start-up probe - the pack's shape, the RAM copy's read
-    /// bandwidth (1 thread, half and all the logical cores) and the drive's unbuffered expert reads (one at a time, 8 at
-    /// once).  JSON members without the braces.
-    std::string ql_probe_host() const;
     /// The bytes an expert's place in the copy holds (its own size when packed by size, else the layer's largest).
     uint64_t ql_place_bytes(int64_t layer, int64_t expert) const { return blob_len(layer, expert); }
     int64_t ql_pin_swaps() const { return ql_pin_swaps_; }
