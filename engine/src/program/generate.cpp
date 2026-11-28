@@ -6310,51 +6310,16 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
     }
-    // ---- QuantLab (11/4): the pack's own trellis codebook (<pack>/tq_lut_f16.bin, strata/kernels/tq_lut.hpp), read here, on
-    // the primary device before anything is allocated or any kernel runs: the CPU state table, the GPU's fp16 copies and
-    // its int8 copy all follow it.  No file: the built-in table, nothing changes.  Every trellis source must agree: the
-    // dense matrices of STRATA_QL_DENSE_TQ carry the codebook they were quantized with beside them (none: the built-in
-    // one) and a mismatch refuses the start; so do the other GPUs (only the primary's copies are written) and a pack
-    // without experts.bin (its experts would come from the model file, quantized with the built-in codebook).
+    // ---- QuantLab (rebase onto 0.2.23): a pack's own trellis codebook (<pack>/tq_lut_f16.bin, 11/4) is not read: the Sync
+    // packs compute their points (bih3) and none ships one.  A pack that has it is refused by name - read with the built-in
+    // table its experts would answer differently.
     if (!o.pack.empty()) {
-        namespace tl = strata::kernels;
         std::error_code lut_ec;
-        const std::string lut_path = o.pack + "/" + tl::kTqLutFile;
-        const bool pack_lut = std::filesystem::exists(lut_path, lut_ec);
-        if (pack_lut && !tl::tq_lut_load(lut_path, err)) {
-            std::fprintf(stderr, "strata generate: QuantLab: the pack's trellis codebook: %s\n", err.c_str());
+        const std::string lut_path = o.pack + "/" + strata::kernels::kTqLutFile;
+        if (std::filesystem::exists(lut_path, lut_ec)) {
+            std::fprintf(stderr, "strata generate: this pack's format (its own trellis codebook, %s) cannot be read by this "
+                                 "engine: please update the model\n", lut_path.c_str());
             return 1;
-        }
-        const std::string pack_sha = tl::tq_lut_sha256();
-        if (pack_lut && !tl::tq_lut_builtin()) {
-            bool other_gpus = !o.layer_split.empty();
-            for (int r = 0; r < 3; ++r)
-                other_gpus = other_gpus || o.expert_cache_remote[(size_t) r] > 0 || o.expert_cache_remote_auto[(size_t) r];
-            if (other_gpus) {
-                std::fprintf(stderr, "strata generate: QuantLab: %s: a pack's own trellis codebook is written to the primary "
-                                     "GPU only; --layer-split and the helper-GPU caches are not supported with it yet\n",
-                             lut_path.c_str());
-                return 1;
-            }
-            if (!std::filesystem::exists(strata::core::pack_experts_path(o.pack), lut_ec)) {
-                std::fprintf(stderr, "strata generate: QuantLab: %s: the pack has its own trellis codebook but no experts.bin "
-                                     "(experts read from the model file were quantized with the built-in one)\n",
-                             lut_path.c_str());
-                return 1;
-            }
-            std::vector<uint16_t> lut_i8((size_t) tl::kTqLutPoints);
-            tl::tq_lut_i8_from_f16(tl::tq_lut_f16_host(), lut_i8.data());
-            int copies = 0;
-            if (!tl::tq_lut_device_upload(tl::tq_lut_f16_host(), lut_i8.data(), copies, err)) {
-                std::fprintf(stderr, "strata generate: QuantLab: %s\n", err.c_str());
-                return 1;
-            }
-            std::fprintf(stderr, "strata generate: QuantLab: trellis codebook from %s (sha256 %.16s, max |v| %.4f; built-in "
-                                 "%.16s): the CPU table and %d device copies use it\n",
-                         lut_path.c_str(), pack_sha.c_str(), (double) tl::tq_lut_max_abs(tl::tq_lut_f16_host()),
-                         tl::tq_lut_builtin_sha256().c_str(), copies);
-        } else if (pack_lut) {
-            std::fprintf(stderr, "strata generate: QuantLab: %s holds the built-in trellis codebook\n", lut_path.c_str());
         }
     }
     // ---- QuantLab (11/4): dense replacements in ordinary ggml types (dense_nq, strata/core/native_dense.hpp): the pack's
@@ -15357,10 +15322,6 @@ int main(int argc, char** argv) {
                         for (const char* n : {"native_experts.txt", "index.txt", "dense.bin", "experts.bin", "manifest.json",
                                               "experts_k.txt", "hadamard.txt", "r1q2.txt"})   // QuantLab (10/31): + the tables
                             stamp(o.pack + "/" + n);
-                    // QuantLab (11/4): a pack's own trellis codebook changes every K/V (stamped only where it exists:
-                    // the fingerprint of a pack without one stays what it was)
-                    if (!o.pack.empty() && std::filesystem::exists(o.pack + "/" + strata::kernels::kTqLutFile))
-                        stamp(o.pack + "/" + strata::kernels::kTqLutFile);
                     // QuantLab (11/4): experts.v2.bin and the dense replacements, where they exist
                     if (!o.pack.empty() && std::filesystem::exists(o.pack + "/experts.v2.bin")) stamp(o.pack + "/experts.v2.bin");
                     if (strata::core::ql_dense_nq_active())
