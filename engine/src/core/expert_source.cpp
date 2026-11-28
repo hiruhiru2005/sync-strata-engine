@@ -4224,22 +4224,11 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n, int drive) const
         sc.buf = (uint8_t*) VirtualAlloc(nullptr, sc.cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (sc.buf == nullptr) { sc.cap = 0; return false; }
     }
-    // QuantLab (11/15) STRATA_QL_DIRECT_CHUNK_KIB=c (a multiple of 4; 0 / unset = off): each request goes out as reads of at
-    // most c KiB, all in flight at once (one 1.3 MB expert is one ReadFile otherwise: ~1.06 ms, ~1.2 GB/s on this PC's E:
-    // in the 11/15 jconv runs).  The same bytes land in the same places.
-    static const uint64_t chunk = [] {
-        const char* v = std::getenv("STRATA_QL_DIRECT_CHUNK_KIB");
-        const long long c = v != nullptr ? std::atoll(v) : 0;
-        return c >= 4 ? (uint64_t) (c / 4 * 4) * 1024ull : 0ull;
-    }();
+    // one read a request (QuantLab (11/15): the request's Io; STRATA_QL_DIRECT_CHUNK_KIB, which split it, is gone)
     struct Io { size_t q; uint64_t off, size; };
     thread_local std::vector<Io> ios;
     ios.clear();
-    for (size_t q = 0; q < sc.req.size(); ++q) {
-        const uint64_t sz = sc.req[q].size;
-        if (chunk == 0 || sz <= chunk) { ios.push_back({q, 0, sz}); continue; }
-        for (uint64_t o = 0; o < sz; o += chunk) ios.push_back({q, o, std::min<uint64_t>(chunk, sz - o)});
-    }
+    for (size_t q = 0; q < sc.req.size(); ++q) ios.push_back({q, 0, sc.req[q].size});
     while (sc.ev.size() < ios.size()) {
         HANDLE e = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (e == nullptr) return false;
