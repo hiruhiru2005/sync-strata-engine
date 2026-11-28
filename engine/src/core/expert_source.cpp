@@ -89,6 +89,7 @@ static inline int ql_msvc_popcountll(unsigned long long x) { return (int) __popc
 #include <sys/syscall.h>
 #include <dirent.h>          // QuantLab (11/16) STRATA_QL_PRIO_CPU on Linux: /proc/self/task
 #include <sys/resource.h>    // setpriority / RLIMIT_NICE
+#include "strata/core/ql_memmark.hpp"   // QuantLab (11/28, engine 3)
 #endif
 
 // a 64-bit seek (as in pinned.cu): the 32-bit `fseek` wraps past 4 GiB, and the spelling differs per platform
@@ -6231,6 +6232,7 @@ void FileExpertSource::el_worker() {
         uint64_t phys = 0, commit = std::numeric_limits<uint64_t>::max();
         if (!available_memory_bytes(phys, &commit)) return;
         const uint64_t avail = std::min(phys, commit);
+        strata::core::ql_mem_note(phys, commit);   // QuantLab (11/28, engine 3): the request's lowest (ql_memmark.hpp)
         el_avail_.store(avail, std::memory_order_relaxed);
         el_commit_.store(commit, std::memory_order_relaxed);
         const double g = (double) avail / kElGiB;

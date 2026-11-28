@@ -139,6 +139,7 @@ bool ple_batch_enabled() {
 #include <optional>
 #include <mutex>
 #include <thread>
+#include "strata/core/ql_memmark.hpp"   // QuantLab (11/28, engine 3)
 #include <utility>
 #include <vector>
 
@@ -9155,6 +9156,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int64_t nc = (int64_t) subs.size();
         int64_t last_seg0 = -1;
         for (int64_t c = 0; c < nc; ++c) if (subs[(size_t) c].seg == 0) last_seg0 = c;
+        strata::core::ql_mem_mark("a layer-major super-chunk's start");   // QuantLab (11/28, engine 3)
         ++lm_supers;
         lm_mid_ = true;
         for (int64_t l = LB; l <= LE; ++l) {

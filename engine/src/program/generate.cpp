@@ -368,6 +368,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <unordered_map>
 #include <vector>
 #include <ctime>
+#include "strata/core/ql_memmark.hpp"   // QuantLab (11/28, engine 3)
 
 // QuantLab (11/20, 0.1.3) STRATA_QL_PCIE_AUTO_STATE (QlPcieAuto (a), above): the settled PCIe share, per pack, GPU, CPU and
 // --pcie-mode.  The file is a small JSON object, {"version": 1, "entries": [{"key": "...", "share": 0.7031, "time": ...},
@@ -12901,6 +12902,7 @@ int main(int argc, char** argv) {
                      (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
                      (long long) xcache.slots(),
                      fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
+        strata::core::ql_mem_mark("after the K/V grew");   // QuantLab (11/28, engine 3)
         if (took > 0) {   // QuantLab (10/31), STRATA_QL_KV_LOAN
             kvg.loan_taken += took;
             std::fprintf(stderr, "strata: QuantLab: %lld of those slots came out of the prompt path's loan (STRATA_QL_KV_LOAN): "
@@ -16254,6 +16256,7 @@ int main(int argc, char** argv) {
                 } else {
                     saved = checkpoint_at(done, nullptr, tail_checkpoint && !periodic_checkpoint);
                 }
+                strata::core::ql_mem_mark("after a checkpoint");   // QuantLab (11/28, engine 3)
                 if (!saved) {
                     // #3350: only a GPU that is unwell ends the request; a copy that ran out of memory skips this checkpoint
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {
@@ -23721,10 +23724,17 @@ int main(int argc, char** argv) {
                 // another, and the loan decides which experts are read in place: bits)
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
+                // QuantLab (11/28, engine 3): the RAM at a long prompt's stages (ql_memmark.hpp; marks only for 2+ chunks)
+                if (!win && !strata::core::ql_mem_marks_on() && to - at >= 2048) {
+                    strata::core::ql_mem_marks_begin(true);
+                    strata::core::ql_mem_mark("the prompt's start (before its loan)");
+                }
                 if (!win && !lend(to - at, err, plan_lend)) {
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     return 1;
                 }
+                if (!win) strata::core::ql_mem_mark("after the prompt path's loan");
+                if (!win) strata::core::ql_mem_mark("after the prompt path's loan");
                 if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
                 const auto tsp = Clock::now();
@@ -26423,6 +26433,8 @@ int main(int argc, char** argv) {
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
             // the resident RAM mode, cumulative: experts read from experts.bin since the copy was made (what the plain
             // mmap mode reads through the OS file cache, from the SSD when the RAM could not keep it)
+            strata::core::ql_mem_mark("the request's end");   // QuantLab (11/28, engine 3)
+            strata::core::ql_mem_request_end();               // "strata serve: RAM: lowest available ..."
             if (src.complement_ready())
                 std::fprintf(stderr, "strata serve: resident RAM: %.2f GiB of experts in RAM, %lld exchanged with the "
                                      "VRAM tier, %lld blob reads from the file\n",
