@@ -578,12 +578,6 @@ bool ql_pf_thread() {
     return on;
 }
 
-// QuantLab (11/23) STRATA_QL_PF_LATE=1: E1's branch after the mixer's big GEMV (see the E0 / E1 launch in the layer)
-bool ql_pf_late() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_QL_PF_LATE"); return v != nullptr && v[0] == '1'; }();
-    return on;
-}
-
 // QuantLab (11/23) STRATA_QL_PF_LAND=1: the prefetched experts' own flag (see the GPU's wait after flag B)
 bool ql_pf_land() {
     static const bool on = [] {
@@ -2110,7 +2104,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // FFN-side read with apply off (R untouched), the router GEMV, the device top-10; the ids to mapped memory, then
         // the flag = this step's number, which the host's doorbell wait watches.  Nothing on the main stream reads it.
         bool pf_forked = false;
-        // QuantLab (11/23) STRATA_QL_PF_LATE=1 with E1: launched after the mixer's big GEMV (stamps 2 / 7 below), not here
         auto pf_launch = [&]() -> bool {
         if (pf_forked) return true;
         // QuantLab (11/26, review #11): not in a two-group window with STRATA_QL_PF_QUEUE - the host copies nothing ahead there
@@ -2163,9 +2156,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         return true;
         };
-        const bool pf_late = ql_pf_late() && ql_pf_e1();
         // QuantLab (11/23) STRATA_QL_PF_SRC=e2: past the window's first layer this layer's guess was made during the last one's waits
-        if (!pf_late && !(ql_pf_e2() && l > lb_) && !pf_launch()) return false;
+        if (!(ql_pf_e2() && l > lb_) && !pf_launch()) return false;
         // QuantLab (11/13) STRATA_QL_PREDICT_STATS=2: the early routing, for the plan's counters only (nothing else reads
         // it; the buffers exist only under the flag, so no node is added without it).  E0 = this layer's FFN-side
         // hyper-connection read (the router's own norm and mix, apply off: R is not written) of the entrance residual R -
@@ -2330,7 +2322,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
                 if (!side_proj) mmr(wqkv, xm, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 stamp(l, 2, grp);
-                if (pf_late && !pf_launch()) return false;   // QuantLab (11/23) STRATA_QL_PF_LATE: E1 after the qkv GEMV
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -2733,7 +2724,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                if (pf_late && !pf_launch()) return false;   // QuantLab (11/23) STRATA_QL_PF_LATE: E1 after the keys' GEMV
                 // QuantLab (11/13) STRATA_QL_MMVQ_PAIR=1: the keys and the values (one type and shape, one input) in one
                 // launch, each output bitwise its own call (native_mmvq_pair_kq); a launch's fixed cost once, not twice
                 static const bool kv_pair = [] { const char* e = std::getenv("STRATA_QL_MMVQ_PAIR"); return e && e[0] == '1'; }();
