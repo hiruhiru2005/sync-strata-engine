@@ -24,6 +24,10 @@ struct NativeGeom {
     int gu_type = -1, d_type = -1;    ///< ggml types
     size_t gu_row = 0, d_row = 0;     ///< bytes per gate/up row and per down row
     size_t up_off = 0, down_off = 0;  ///< inside the blob
+    /// (QuantLab, Sync R1 / R2) an R1Q2 / bih3 class (types 182..190): its scale tables' offset in the blob and its p2 values (gate, up, down; the
+    /// 2-bit selectors pick one), as mmq::gather_r1q2 reads them.  Unused by every other type.
+    size_t sc_off = 0;
+    float p2[3][4] = {};
 };
 
 /// enabled() (STRATA_PF_FUSED=1 on sm_80+), and the kernels cover this gate/up and down pair on this device.
