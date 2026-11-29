@@ -5,6 +5,7 @@ The real Vision cache and Service run against an in-memory ENC pipe; no GPU, mod
 """
 import contextlib
 import hashlib
+import os
 import tempfile
 import threading
 import unittest
@@ -13,6 +14,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 from serve import server
+
+# Sync (11/28): the bound is STRATA_VISION_CACHE (default 512, server.py); these tests are written for upstream's 64
+os.environ.setdefault("STRATA_VISION_CACHE", "64")
 from serve.frontend import ChatTemplate
 
 ROOT = Path(__file__).resolve().parents[1]
