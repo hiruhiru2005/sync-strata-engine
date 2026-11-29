@@ -8470,7 +8470,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             if (e >= 0 && e < d.n_expert) {
                 const int32_t slot = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
-                if (slot >= 0) {
+                // (QuantLab 11/30 STRATA_QL_DMA_ADMIT: an expert admitted in this window - its copy may still be landing - is a miss)
+                if (slot >= 0 && !(d.ql_dma_admit && d.ql_inflight[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] != 0)) {
                     kd = 0;
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
@@ -8651,6 +8652,68 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;
             for (int j = 0; j < nvt; ++j) d.fetch_mark[(size_t) vtaken[j]] = 0;   // (QuantLab) a mixed layer's victims
         }
+        // QuantLab (11/30) STRATA_QL_DMA_ADMIT: the admission above in Sync's form (--pcie-mode dma).  A PCIe expert routed enough
+        // (fetch_min, and fetch_margin more than the seat's expert), most-routed first, takes the seat of the layer's least-routed
+        // resident expert that the window does not route (of its own K class in a mixed layer: a seat of its size); its DMA copy
+        // lands there instead of in staging, and its PCIe group reads the seat behind flag B as before (engine 2: not a VRAM group,
+        // those run before flag B).  E1: only a seat whose expert has a RAM place is given (the expert then reads from RAM as any
+        // miss; one placed at the start has none - the round's own rule).  Not while the adaptive tier's round is between its
+        // snapshot and its commit, not with a prefetched layer, not with the nibble-converted cache.
+        int ql_dst_n = 0;
+        unsigned long long ql_dst[64] = {};
+        if (d.ql_dma_admit && !d.ql_round_busy && P.pcie_mode == 0 && !pf_here && fetches > 0 && fetches <= 64 && use != nullptr &&
+            d.res_mut != nullptr && !strata::core::nibble::any_on()) {
+            const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
+            if (d.fetch_mark.size() != (size_t) d.n_expert) d.fetch_mark.assign((size_t) d.n_expert, 0);
+            for (int64_t i = 0; i < n; ++i)
+                if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 1;
+            int cq[64], nc = 0;
+            for (int q = 0; q < fetches; ++q) {
+                const int32_t e = ids[pcie_i0[q]];
+                if (use[e] >= d.fetch_min && d.ql_inflight[lb + (size_t) e] == 0) cq[nc++] = q;
+            }
+            std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
+            const uint8_t* ec = mixed ? lay.ecls.data() + lay.eidx(d.layers, 0) : nullptr;
+            int32_t vtaken[64];
+            int nvt = 0;
+            for (int j = 0; j < nc; ++j) {
+                const int q = cq[j];
+                const int32_t e = ids[pcie_i0[q]];
+                int32_t v = -1;
+                for (int32_t c = 0; c < (int32_t) d.n_expert; ++c) {
+                    if (d.res_mut[lb + (size_t) c] < 0 || d.fetch_mark[(size_t) c] != 0 || (ec != nullptr && ec[c] != ec[e]) ||
+                        (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) c] != 0)) continue;
+                    if (v >= 0 && use[c] >= use[v]) continue;
+                    if (!d.src->in_ram(d.layers, c)) continue;   // E1
+                    v = c;
+                }
+                if (v < 0) continue;
+                if (use[e] < use[v] + d.fetch_margin) {
+                    if (mixed) continue;   // (the victims are per class, not sorted against the list)
+                    break;
+                }
+                const int32_t slot = d.res_mut[lb + (size_t) v];
+                const unsigned long long seat = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                                   : (size_t) slot * (size_t) d.cache_blob));
+                if ((seat & ~strata::kernels::kTqAddrMask) != 0) continue;   // (the K pair's tag needs the top byte)
+                P.ptr2[q] = seat | (P.ptr2[q] & ~strata::kernels::kTqAddrMask);   // a mixed layer's K pair stays
+                ql_dst[q] = seat;
+                ++ql_dst_n;
+                d.res_mut[lb + (size_t) v] = -1;   // kNotResident: read from its RAM place from now on
+                d.res_mut[lb + (size_t) e] = slot;
+                d.ql_inflight[lb + (size_t) e] = 1;
+                d.ql_inflight_idx.push_back((int32_t) (lb + (size_t) e));
+                d.res_dirty = true;
+                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
+                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
+                d.fetch_mark[(size_t) v] = 1;   // one admission a seat
+                vtaken[nvt++] = v;
+                ++d.ql_admitted;
+            }
+            for (int64_t i = 0; i < n; ++i)
+                if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;
+            for (int j = 0; j < nvt; ++j) d.fetch_mark[(size_t) vtaken[j]] = 0;
+        }
         if (!P.device_hits_only) {
             P.start2[fetches] = entries;
             const bool peer_p2p_hit = d.peer != nullptr && d.peer->p2p() && P.hit_out_dev != nullptr && d.peer->direct_mode();
@@ -8669,6 +8732,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (ql_hostsplit_on()) ql_hostsplit_add(0, std::chrono::duration_cast<std::chrono::nanoseconds>(ql_hs_f0 - c0).count());
             pt("fetch", fetches);
             P.fetch_sizes = mixed && fetches > 0 ? (pf_here ? pf_fsz : fsz) : nullptr;   // QuantLab: read by the fetch call only
+            P.fetch_dst = ql_dst_n > 0 ? ql_dst : nullptr;   // QuantLab (11/30) STRATA_QL_DMA_ADMIT: the seats some copies land in
             if (P.fetch) P.fetch(P.ctx, pf_here ? pf_dma : dma_src, P.pcie_mode != 0 ? 0 : (pf_here ? pf_ndma : fetches),
                                  (size_t) bb);   // the copy engine, beside the CPU's work
             if (ql_hostsplit_on()) {
@@ -8676,6 +8740,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ql_hostsplit_add(1, std::chrono::duration_cast<std::chrono::nanoseconds>(ql_hs_fe - ql_hs_f0).count());
             }
             P.fetch_sizes = nullptr;
+            P.fetch_dst = nullptr;
             if (pf_on) tl_pf_layer = -1;   // QuantLab (11/13) STRATA_QL_PREFETCH: this layer's slots are spoken for
         }
     } else {

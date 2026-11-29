@@ -844,6 +844,7 @@ private:
         uint8_t* stage = nullptr;
         const uint8_t* src[16] = {};
         size_t sizes[16] = {};
+        uint8_t* dst[16] = {};   // QuantLab (11/30) STRATA_QL_DMA_ADMIT: a copy's own target, a VRAM seat (null: stage + i * bytes)
         int n = 0;
         size_t bytes = 0;
         uint32_t want = 0;

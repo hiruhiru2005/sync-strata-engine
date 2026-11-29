@@ -5329,6 +5329,7 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
         for (int i = 0; i < n; ++i) {
             j.src[i] = src[i];
             j.sizes[i] = v->sink_.fetch_sizes != nullptr ? v->sink_.fetch_sizes[i] : bytes;
+            j.dst[i] = v->sink_.fetch_dst != nullptr && v->sink_.fetch_dst[i] != 0 ? (uint8_t*) v->sink_.fetch_dst[i] : nullptr;
         }
         v->ql_dma_push(j);
         return;
@@ -5342,7 +5343,24 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     // STRATA_QL_SWAP_PACE=2's share after them were missing there
     ql_copy_hook_call(0);
     const int batch_mode = strata::core::dma_batch_mode();
-    if (v->sink_.fetch_sizes != nullptr && batch_mode != 0 && n <= 64) {
+    if (v->sink_.fetch_dst != nullptr && n <= 64) {   // QuantLab (11/30) STRATA_QL_DMA_ADMIT: some copies land in VRAM seats
+        void* d[64] = {};
+        const void* s[64] = {};
+        size_t b[64] = {};
+        for (int i = 0; i < n; ++i) {
+            d[i] = v->sink_.fetch_dst[i] != 0 ? (void*) v->sink_.fetch_dst[i] : (void*) (stage + (size_t) i * bytes);
+            s[i] = src[i];
+            b[i] = v->sink_.fetch_sizes != nullptr ? v->sink_.fetch_sizes[i] : bytes;
+        }
+        const cudaError_t copied = strata::core::copy_blobs(d, s, b, (size_t) n, v->copy_, batch_mode);
+        if (copied != cudaSuccess) {
+            std::fprintf(stderr, "strata DMA: expert upload failed: %s\n", cudaGetErrorString(copied));
+            std::fflush(stderr);
+            v->release_gpu_waits(5000);
+            strata::core::stop_reason("gpu-copy-failed", "a host-to-device copy could not be issued (the line above)");
+            std::abort();
+        }
+    } else if (v->sink_.fetch_sizes != nullptr && batch_mode != 0 && n <= 64) {
         // QuantLab (11/9): a mixed layer's copies as one batch as well (STRATA_DMA_BATCH=1|2): one submission, one interrupt
         const size_t* sz = v->sink_.fetch_sizes;
         void* d[64] = {};
@@ -5651,7 +5669,7 @@ void Verifier::ql_dma_submit(const QlDmaJob& j) {
         void* d[16] = {};
         const void* s[16] = {};
         size_t b[16] = {};
-        for (int i = 0; i < j.n; ++i) { d[i] = j.stage + (size_t) i * j.bytes; s[i] = j.src[i]; b[i] = j.sizes[i]; }
+        for (int i = 0; i < j.n; ++i) { d[i] = j.dst[i] != nullptr ? j.dst[i] : j.stage + (size_t) i * j.bytes; s[i] = j.src[i]; b[i] = j.sizes[i]; }
         const cudaError_t copied = strata::core::copy_blobs(d, s, b, (size_t) j.n, copy_, strata::core::dma_batch_mode());
         if (copied != cudaSuccess) {
             std::fprintf(stderr, "strata DMA (QuantLab thread): expert upload failed: %s\n", cudaGetErrorString(copied));

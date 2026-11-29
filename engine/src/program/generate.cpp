@@ -16691,6 +16691,33 @@ int main(int argc, char** argv) {
                              drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
             }
         }
+        // QuantLab (11/30) STRATA_QL_DMA_ADMIT (default on; =0 off; the person through the manager, 11/30 02:2x - it changes the
+        // answers, so the KL check decides the default): upstream's admission above in Sync's form - --pcie-mode dma, the RAM copy
+        // and --adapt-async, where upstream's is off.  A PCIe expert routed enough lands by its own DMA copy in the seat of a resident
+        // expert the window does not route (expert_pool_dispatch); the seat's expert keeps its RAM place (E1).
+        {
+            static const bool ql_admit_env = [] { const char* v = std::getenv("STRATA_QL_DMA_ADMIT"); return v == nullptr || v[0] != '0'; }();
+            const char* ql_off = !ql_admit_env ? "STRATA_QL_DMA_ADMIT=0"
+                               : drive.d.fetch_admit > 0 ? "upstream's STRATA_ADAPT_FETCH runs"
+                               : o.pcie_mode != "dma" ? "not --pcie-mode dma"
+                               : drive.d.usage.empty() ? "the adaptive tier is off"
+                               : drive.d.plan == nullptr ? "no GPU plan"
+                               : drive.d.pcie_num <= 0 ? "no PCIe share"
+                               : fetch_off != nullptr && std::string(fetch_off) != "--adapt-async" ? fetch_off
+                               : nib::any_on() ? "STRATA_EXPERT_NIBBLE" : nullptr;
+            if (ql_off != nullptr) {
+                if (ql_admit_env) std::fprintf(stderr, "strata serve: QuantLab DMA admit (STRATA_QL_DMA_ADMIT) is off (%s)\n", ql_off);
+            } else {
+                drive.d.ql_dma_admit = true;
+                drive.d.res_mut = host_res.data();
+                drive.d.ql_inflight.assign(host_res.size(), 0);
+                if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MIN")) drive.d.fetch_min = (float) std::atof(v);
+                if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MARGIN")) drive.d.fetch_margin = (float) std::atof(v);
+                std::fprintf(stderr, "strata serve: QuantLab DMA admit (STRATA_QL_DMA_ADMIT=0: off): a PCIe expert routed >= %.2f and "
+                                     "%.2f more than a resident one lands by its DMA copy in that one's seat (the seat's expert keeps "
+                                     "its RAM place; not while a round of the adaptive tier is in flight)\n", drive.d.fetch_min, drive.d.fetch_margin);
+            }
+        }
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
@@ -16887,9 +16914,12 @@ int main(int argc, char** argv) {
         constexpr size_t kResPatchCap = 16384;
         std::vector<int> res_devs{-1};
         for (auto& st : stages) res_devs.push_back(st->dev);
-        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync))
+        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || drive.d.ql_dma_admit))
                                  ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
         auto res_sync = [&](bool check, std::string& e) -> bool {
+            // QuantLab (11/30) STRATA_QL_DMA_ADMIT: the experts admitted in the window before are in their seats for every group now
+            for (const int32_t i : drive.d.ql_inflight_idx) drive.d.ql_inflight[(size_t) i] = 0;
+            drive.d.ql_inflight_idx.clear();
             if (drive.d.res_dirty) {
                 const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
                 cudaError_t r = cudaSuccess;
@@ -16947,7 +16977,7 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, stages, drive.d, res_pairs};
-        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)) {
+        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || drive.d.ql_dma_admit)) {
             ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
             for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
             if (drive.d.evict_sync && adapt_evict_sync())
@@ -17207,7 +17237,16 @@ int main(int argc, char** argv) {
                        int32_t victim = -1; };   // QuantLab (11/15) STRATA_QL_RAM_ROTATE: the RAM resident `out` replaces
         struct AHome { strata::core::ExpertCache* cache; cudaStream_t stream; cudaEvent_t ev; int dev; bool used; };
         enum class AState { Idle, Pick, CopyBack, SwapIn, RamFence, Commit };
-        AState astate = AState::Idle;
+        // QuantLab (11/30) STRATA_QL_DMA_ADMIT: the decode plan admits only while the round is Idle (from the round's snapshot to
+        // its commit its copy-back checks its own experts only - engine 2's (i)); the box sets drive.d.ql_round_busy on every change
+        struct AStateBox {
+            AState v = AState::Idle;
+            bool* busy = nullptr;
+            AStateBox& operator=(AState s) { v = s; if (busy != nullptr) *busy = s != AState::Idle; return *this; }
+            operator AState() const { return v; }
+        };
+        AStateBox astate;
+        astate.busy = &drive.d.ql_round_busy;
         std::vector<ASwap> aswaps;
         std::vector<float> a_usage;
         std::vector<int32_t> a_res;
@@ -26798,6 +26837,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: resident RAM: %lld experts moved in in place of unused ones, %lld of "
                                      "them out of a stage buffer (STRATA_RAM_ADAPT)\n", (long long) src.ram_adapts(),
                                      (long long) src.ram_staged());
+            if (drive.d.ql_dma_admit)   // QuantLab (11/30) STRATA_QL_DMA_ADMIT, cumulative
+                std::fprintf(stderr, "strata serve: QuantLab DMA admit: %lld PCIe experts took a VRAM seat with their own copy since the start\n",
+                             (long long) drive.d.ql_admitted);
             if (ajob)   // --adapt-async, cumulative (a round may still be in flight: it lands before the next request)
                 std::fprintf(stderr, "strata serve: asynchronous adaptive tier: %lld rounds, %lld experts swapped in, "
                                      "%.1f ms per round (start to flip, between windows)",

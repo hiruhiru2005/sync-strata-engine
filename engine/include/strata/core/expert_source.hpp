@@ -429,6 +429,9 @@ struct GpuPlanSink {
     /// QuantLab: a per-expert K (mixed) layer's PCIe share - blob q copies fetch_sizes[q] bytes (its own size; the
     /// staging slots still stride `bytes`, the layer's largest).  Set by the pool for the one fetch call, else null.
     const size_t* fetch_sizes = nullptr;
+    /// QuantLab (11/30) STRATA_QL_DMA_ADMIT: blob q's DMA target when it is admitted into a VRAM seat (0: staging slot q);
+    /// null when no blob of the step is admitted.  Read by the fetch call only.
+    const unsigned long long* fetch_dst = nullptr;
     void* ctx = nullptr;
     /// Plan v0.3 P6: how a PCIe group reaches the GPU.  0 = the copy engine stages it (DMA, `fetch`); 1 = the grouped
     /// kernel reads the mapped arena directly; 2 = a copy kernel stages it inside the graph.  For 1 and 2 `ptr2`
@@ -759,6 +762,16 @@ struct ExpertDispatch {
     /// candidates to the admission under STRATA_ADAPT_FETCH=2, and swaps the rest itself)
     std::vector<uint8_t> fetch_avail;
     int64_t fetch_admitted = 0;
+    /// QuantLab (11/30) STRATA_QL_DMA_ADMIT (default on; =0 off): upstream's admission above in Sync's form (--pcie-mode dma, the
+    /// RAM copy, --adapt-async): a PCIe expert routed enough lands by its DMA copy in a VRAM seat instead of the staging
+    /// (expert_pool_dispatch).  `ql_round_busy`: the asynchronous tier's round is between its snapshot and its commit (no
+    /// admission then); `ql_inflight` / `ql_inflight_idx`: the experts admitted in the window being planned (a miss for the
+    /// window's other group until the next launch clears them).
+    bool ql_dma_admit = false;
+    bool ql_round_busy = false;
+    std::vector<uint8_t> ql_inflight;
+    std::vector<int32_t> ql_inflight_idx;
+    int64_t ql_admitted = 0;
     bool fetch_log_on = false;          ///< STRATA_ADAPT_FETCH_VERIFY: keep the admissions for a read-back
     std::vector<std::pair<int64_t, int32_t>> fetch_log;   ///< (layer * n_expert + expert, slot)
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
