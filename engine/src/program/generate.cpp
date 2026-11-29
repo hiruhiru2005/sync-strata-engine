@@ -2619,10 +2619,20 @@ void disk_wait_threads(std::FILE* f) {
 
 // #2824: what the drive under `path` reads at, GB/s, for the prompt planner (it prices the file set a chunk re-reads).  Linux:
 // rotational disk 0.15, NVMe 2.5, other 0.45 (SATA); elsewhere 1.5.  STRATA_SSD_GBPS overrides.  `why` says where it came from.
+// QuantLab (11/27, engine 2; strata-desktop's B: no fixed figures): the file tier's read speed this start saw - the profile fill
+// reads every cache pair from the files (unbuffered) and copies it, so its bytes over its time are what the drive gave this
+// pack at the fill's depth (a floor: the copies are in it).  Set after the fill; -1 until then (or with nothing read).
+// (complete build, 11/30: restored from 4a88d76d3 - the rebase had skipped that commit whole for its chunk-ceiling part)
+double g_ql_drive_gbps = -1.0;
+std::string g_ql_drive_why;
 double drive_read_gbps(const std::string& path, std::string& why) {
     if (const char* e = std::getenv("STRATA_SSD_GBPS"); e != nullptr && std::atof(e) > 0.0) {
         why = "STRATA_SSD_GBPS";
         return std::atof(e);
+    }
+    if (g_ql_drive_gbps > 0.0) {   // measured at this start (above)
+        why = g_ql_drive_why;
+        return g_ql_drive_gbps;
     }
 #if !defined(_WIN32)
     std::string dev;
@@ -6465,6 +6475,20 @@ int main(int argc, char** argv) {
             o.pcie_frac_auto = false;
             std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1 -> pcie_frac 0.00 "
                                  "(on-device VRAM hit planning; pass --pcie-frac or STRATA_VERIFY_DEVICE_HITS=0 to override)\n");
+        }
+    }
+    // QuantLab (11/27, engine 2; strata-desktop's B): with --pcie-frac given (the launcher passes one) the probe above never
+    // ran, and the prompt planner and pf-smooth priced every stream at the fixed 12.0 GB/s (jun76's 5090, PCIe 5: upstream
+    // measured 26.1 there).  The link is measured anyway (four 256 MiB bursts, ~40 ms, before the caches are filled); the
+    // share stays the one given.  STRATA_QL_PCIE_PROBE=0: as before.  (complete build, 11/30: restored from 4a88d76d3)
+    if (g_last_h2d_gbps <= 0.0 && native_pack) {
+        const char* pp = std::getenv("STRATA_QL_PCIE_PROBE");
+        if (pp == nullptr || pp[0] != '0') {
+            std::string bursts;
+            const double bw = probe_pcie_h2d_gbps(&bursts);
+            if (bw > 0.0)
+                std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s) for the prompt planner; "
+                                     "pcie_frac stays %.2f (given)\n", bw, bursts.c_str(), o.pcie_frac);
         }
     }
     // STRATA_PCIE_BALANCE=1 (opt-in): each verify layer's PCIe count from measured costs (Verifier::set_pcie_balance)
@@ -10766,6 +10790,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
+        // QuantLab (11/27): the drive's speed for the prompt planner, from this fill (at least 1 GiB read from the files)
+        // (complete build, 11/30: restored from 4a88d76d3)
+        if (srcp == &src && src.unbuffered() && !per_layer && fill_s > 0.2 && fill_bytes >= (1ull << 30)) {
+            g_ql_drive_gbps = (double) fill_bytes / fill_s / 1e9;
+            char why_b[160];
+            std::snprintf(why_b, sizeof why_b, "measured: the profile fill read %.2f GB from the files in %.1f s", (double) fill_bytes / 1e9, fill_s);
+            g_ql_drive_why = why_b;
+        }
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
