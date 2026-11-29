@@ -10,6 +10,10 @@
 // two-call run of the same K pair is what splitting a batch into class launches costs.
 // par 1: each class's launches on a stream of its own, forked from the run's stream and joined into it by events - the form prefill.cpp
 // runs a per-expert K layer's batch in ((2b)).  The same numbers as one call after another.
+//   b3_fused_parity bench NC EPC KTOP T form kg kd [rotate]      timing only (no reference): a batch of the engine's shape - NC classes
+// of EPC experts each (class c: K kg + c / kd + c, kept in 2..14), KTOP experts a token, T tokens - as class launches one after another
+// (form 0), side by side as the engine deals them (form 1: the run's stream and three beside it, the classes dealt round), or every
+// expert in one call (form 2: one class of K kg / kd - the least a single launch of the batch could cost).  Three timings of ten layers.
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 
@@ -86,7 +90,134 @@ struct Expert {
 
 }  // namespace
 
+int bench(int argc, char** argv) {
+    if (argc < 9) { std::fprintf(stderr, "b3_fused_parity bench NC EPC KTOP T form kg kd [rotate]\n"); return 2; }
+    const int NC = std::atoi(argv[2]), EPC = std::atoi(argv[3]), KTOP = std::atoi(argv[4]), T = std::atoi(argv[5]), form = std::atoi(argv[6]);
+    const int kg0 = std::atoi(argv[7]), kd0 = std::atoi(argv[8]);
+    const bool rotate = argc > 9 ? std::atoi(argv[9]) != 0 : true;
+    const int NX = NC * EPC, n = T * KTOP;
+    if (NC < 1 || EPC < 1 || NX > fused::kMaxBatch || KTOP < 1 || KTOP > NX || T < 1) { std::fprintf(stderr, "b3_fused_parity bench: bad shape\n"); return 2; }
+    auto kk = [](int k) { return std::max(2, std::min(14, k)); };
+    std::mt19937 rng(1129);
+    std::uniform_real_distribution<float> U(-1.0f, 1.0f), P(0.5f, 1.5f);
+    std::vector<fused::NativeGeom> geo((size_t) NC);
+    for (int c = 0; c < NC; ++c) {
+        const int kg = form == 2 ? kk(kg0) : kk(kg0 + c), kd = form == 2 ? kk(kd0) : kk(kd0 + c);
+        if (!fused::native_supported(180 + kg, 180 + kd)) { std::fprintf(stderr, "b3_fused_parity bench: the bih3 classes are not set up here\n"); return 77; }
+        fused::NativeGeom& g = geo[(size_t) c];
+        g.gu_type = 180 + kg; g.d_type = 180 + kd;
+        g.gu_row = (size_t) NBE * 4 * kg; g.d_row = (size_t) NBF * 4 * kd;
+        g.up_off = (size_t) NF * g.gu_row; g.down_off = 2 * g.up_off;
+        g.sc_off = (g.down_off + (size_t) NE * g.d_row + 3) / 4 * 4;
+        for (auto& m : g.p2) for (float& v : m) v = P(rng);
+        if (form == 2 && c > 0) g = geo[0];
+    }
+    const size_t g_sc = (size_t) NF * 2 + NBE * 2 + (size_t) NF * QGE;
+    std::vector<uint8_t*> dblob((size_t) NX);
+    for (int e = 0; e < NX; ++e) {
+        const fused::NativeGeom& g = geo[(size_t) (e / EPC)];
+        std::vector<uint8_t> b(g.sc_off + 2 * g_sc + (size_t) NE * 2 + NBF * 2 + (size_t) NE * QDF + 16);
+        for (size_t i = 0; i < g.sc_off; ++i) b[i] = (uint8_t) rng();
+        auto tables = [&](size_t base, int rows, int nb, int qbn) {
+            for (int r = 0; r < rows; ++r) { const uint16_t h = f2h(0.02f * P(rng)); std::memcpy(&b[base + 2 * r], &h, 2); }
+            for (int k = 0; k < nb; ++k) { const uint16_t h = f2h(P(rng)); std::memcpy(&b[base + 2 * rows + 2 * k], &h, 2); }
+            for (int i = 0; i < rows * qbn; ++i) b[base + 2 * rows + 2 * nb + i] = (uint8_t) rng();
+        };
+        tables(g.sc_off, NF, NBE, QGE);
+        tables(g.sc_off + g_sc, NF, NBE, QGE);
+        tables(g.sc_off + 2 * g_sc, NE, NBF, QDF);
+        ck(cudaMalloc(&dblob[(size_t) e], b.size()), "blob");
+        ck(cudaMemcpy(dblob[(size_t) e], b.data(), b.size(), cudaMemcpyHostToDevice), "blob copy");
+    }
+    std::vector<int32_t> ids((size_t) n), perm((size_t) NX);
+    for (int t = 0; t < T; ++t) {   // KTOP distinct experts a token
+        for (int e = 0; e < NX; ++e) perm[(size_t) e] = e;
+        for (int k = 0; k < KTOP; ++k) {
+            const int j = k + (int) (rng() % (uint32_t) (NX - k));
+            std::swap(perm[(size_t) k], perm[(size_t) j]);
+            ids[(size_t) t * KTOP + k] = perm[(size_t) k];
+        }
+    }
+    std::vector<float> x((size_t) T * NE), signs(NF);
+    for (float& v : x) v = U(rng);
+    for (float& v : signs) v = (rng() & 1) ? 1.0f : -1.0f;
+    float *dx, *ddm, *dsg;
+    void *dxa, *dha, *dscr;
+    int32_t *dids, *dslot, *dsrc;
+    ck(cudaMalloc(&dx, x.size() * 4), "x");
+    ck(cudaMalloc(&dxa, fused::act_bytes(T, NE)), "xa");
+    ck(cudaMalloc(&dha, fused::act_bytes(n, NF)), "ha");
+    ck(cudaMalloc(&ddm, (size_t) n * NE * 4), "dm");
+    ck(cudaMalloc(&dsg, NF * 4), "signs");
+    ck(cudaMalloc(&dscr, fused::group_bytes(n, NX)), "scratch");
+    ck(cudaMalloc(&dids, (size_t) n * 4), "ids");
+    ck(cudaMalloc(&dslot, (size_t) n * 4), "slot");
+    ck(cudaMalloc(&dsrc, (size_t) n * 4), "src");
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dsg, signs.data(), NF * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dids, ids.data(), (size_t) n * 4, cudaMemcpyHostToDevice);
+    cudaMemset(ddm, 0, (size_t) n * NE * 4);
+    cudaStream_t s_main = nullptr, s_lane[3] = {nullptr, nullptr, nullptr};
+    cudaEvent_t ev_fork = nullptr, ev_join[3] = {nullptr, nullptr, nullptr};
+    ck(cudaStreamCreateWithFlags(&s_main, cudaStreamNonBlocking), "stream");
+    ck(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming), "event");
+    for (int i = 0; i < 3; ++i) {
+        ck(cudaStreamCreateWithFlags(&s_lane[i], cudaStreamNonBlocking), "stream");
+        ck(cudaEventCreateWithFlags(&ev_join[i], cudaEventDisableTiming), "event");
+    }
+    auto run = [&]() {
+        fused::quantize_act_native(dx, T, NE, dxa, s_main);
+        fused::group(dids, n, KTOP, NX, dscr, dslot, dsrc, s_main);
+        fused::set_down_rotation(rotate, rotate ? dsg : nullptr);
+        if (form == 2) {
+            fused::Batch b;
+            b.e0 = 0; b.e1 = NX;
+            for (int e = 0; e < NX; ++e) b.blob[e] = dblob[(size_t) e];
+            fused::experts_native(b, geo[0], NX, n, dscr, dxa, dsrc, dha, ddm, s_main);
+        } else {
+            const bool lanes = form == 1 && NC > 1;
+            if (lanes) ck(cudaEventRecord(ev_fork, s_main), "fork");
+            unsigned used = 0;
+            for (int c = 0; c < NC; ++c) {   // (prefill.cpp ql_b3_class_launches: lane 0 the run's stream, the classes dealt round)
+                fused::Batch b;
+                b.e0 = 0; b.e1 = NX;
+                for (int e = 0; e < NX; ++e) b.blob[e] = e / EPC == c ? dblob[(size_t) e] : nullptr;
+                cudaStream_t st = s_main;
+                const int lane = lanes ? c % 4 : 0;
+                if (lane > 0) {
+                    st = s_lane[lane - 1];
+                    if (((used >> lane) & 1u) == 0) { ck(cudaStreamWaitEvent(st, ev_fork, 0), "fork wait"); used |= 1u << lane; }
+                }
+                fused::experts_native(b, geo[(size_t) c], NX, n, dscr, dxa, dsrc, dha, ddm, st);
+            }
+            for (int lane = 1; lane < 4; ++lane)
+                if ((used >> lane) & 1u) {
+                    ck(cudaEventRecord(ev_join[lane - 1], s_lane[lane - 1]), "join");
+                    ck(cudaStreamWaitEvent(s_main, ev_join[lane - 1], 0), "join wait");
+                }
+        }
+        fused::set_down_rotation(false, nullptr);
+    };
+    run();
+    ck(cudaDeviceSynchronize(), "run");
+    float ms3[3] = {0, 0, 0};
+    for (int r = 0; r < 3; ++r) {
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        cudaEventRecord(e0, s_main);
+        for (int i = 0; i < 10; ++i) run();
+        cudaEventRecord(e1, s_main);
+        ck(cudaEventSynchronize(e1), "timing");
+        cudaEventElapsedTime(&ms3[r], e0, e1);
+    }
+    std::printf("b3_fused_parity bench: %d classes x %d experts, top-%d of %d, %d tokens = %d rows, rotate %d, %s (K %d/%d%s): ms a layer %.3f %.3f %.3f\n",
+                NC, EPC, KTOP, NX, T, n, (int) rotate, form == 2 ? "one call" : form == 1 ? "side by side" : "one after another", kk(kg0), kk(kd0),
+                form == 2 ? "" : " upward by class", ms3[0] / 10.0f, ms3[1] / 10.0f, ms3[2] / 10.0f);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "bench") == 0) return bench(argc, argv);
     const int kgA = argc > 1 ? std::atoi(argv[1]) : 6, kdA = argc > 2 ? std::atoi(argv[2]) : 7;
     const int kgB = argc > 3 ? std::atoi(argv[3]) : 12, kdB = argc > 4 ? std::atoi(argv[4]) : 14;
     const bool rotate = argc > 5 ? std::atoi(argv[5]) != 0 : true;
