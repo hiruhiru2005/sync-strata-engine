@@ -1212,6 +1212,12 @@ struct SwapHome {
     int dev;
 };
 // QuantLab (11/15) STRATA_QL_RAM_ELASTIC=1 (E1): the RAM copy's size follows the available RAM (FileExpertSource::ql_el_tick)
+// QuantLab (11/29) STRATA_QL_DYN_FLEX=1: the flexible ring is ticked from the same places as RAM_ELASTIC (FileExpertSource::ql_el_tick
+// calls dyn_flex_tick first), so a start with STRATA_QL_RAM_ELASTIC=0 still grows and shrinks its ring
+static bool ql_dyn_flex_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_QL_DYN_FLEX"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
 static bool ql_ram_elastic_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QL_RAM_ELASTIC"); return v != nullptr && v[0] == '1'; }();
     return on;
@@ -20059,7 +20065,7 @@ int main(int argc, char** argv) {
                         std::fflush(stderr);
                     }
                 }
-            } else if (!(ql_ram_elastic_env() && o.batch == 0 && !piped && srcp == &src && !multi_gpu && !peer.valid() && !remote_opt
+            } else if (!((ql_ram_elastic_env() || ql_dyn_flex_env()) && o.batch == 0 && !piped && srcp == &src && !multi_gpu && !peer.valid() && !remote_opt
                              ? next_line_el(line) : next_line(line))) {
                 break;
             }
@@ -25080,7 +25086,7 @@ int main(int argc, char** argv) {
                 }
                 // QuantLab (11/15) STRATA_QL_RAM_ELASTIC=1 (E1): the window boundary, before the round moves on - nothing reads
                 // the RAM copy now (as for STRATA_RAM_ADAPT2's install); a tick without work is two loads and a lock
-                if (ql_ram_elastic_env() && pending.empty() && (!ajob || astate == AState::Idle) && srcp == &src &&
+                if ((ql_ram_elastic_env() || ql_dyn_flex_env()) && pending.empty() && (!ajob || astate == AState::Idle) && srcp == &src &&
                     src.complement_ready() && !multi_gpu && !peer.valid() && !remote_opt && o.batch == 0)
                     (void) src.ql_el_tick(drive.d.usage.empty() ? nullptr : drive.d.usage.data(), host_res.data(), false);
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
