@@ -5559,11 +5559,11 @@ bool fused_gr_hc_i8_tune(const uint8_t* const* downs, const uint8_t* const* ups,
     if (!kQlI8Geometry || n <= 0) return finish("the int8 read is not this build's geometry");
     const int64_t nb = (int64_t) D * LR / 32;            // Q8_0 blocks of one down or up projection
     const size_t mbytes = (size_t) nb * 34;
-    int dev = 0, l2 = 0;
+    int dev = 0;
     cudaGetDevice(&dev);
-    if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) { (void) cudaGetLastError(); l2 = 0; }
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) { (void) cudaGetLastError(); prop.name[0] = '?'; prop.name[1] = 0; }
+    cudaDeviceProp prop{};   // (its l2CacheSize: the HIP shim has no cudaDevAttrL2CacheSize, the property is in both)
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) { (void) cudaGetLastError(); prop.name[0] = '?'; prop.name[1] = 0; prop.l2CacheSize = 0; }
+    const int l2 = prop.l2CacheSize;
     const int k = (int) std::min<int64_t>(n, std::max<int64_t>(2, (int64_t) (2.0 * l2 / (2.0 * (double) mbytes)) + 1));
     cudaStream_t st = nullptr;
     std::vector<const uint8_t*> sd((size_t) k), su((size_t) k);   // the int8 read's copies (split) of the first k pairs
