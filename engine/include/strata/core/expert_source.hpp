@@ -661,6 +661,12 @@ struct ExpertDispatch {
     /// and the distinct experts behind them (neither copied nor computed)
     int64_t tail_skipped = 0;
     int64_t tail_experts = 0;
+    /// QuantLab (11/29) the misses of verify windows left to the CPU (distinct experts, summed over layer-windows; printed
+    /// with the decode timing line, host-side counting only), by where the expert is: page-locked RAM (it could have gone
+    /// over PCIe), RAM outside the page-locked part, no RAM copy (read from the files); and why the PCIe share did not
+    /// take a miss: not in the share's count (not among the last m), or chosen with no staging slot left (kStagingBlobs a
+    /// layer-window, half each with two groups)
+    int64_t ql_cpu_pinned = 0, ql_cpu_unpinned = 0, ql_cpu_file = 0, ql_miss_share = 0, ql_miss_nocap = 0;
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     /// QuantLab (11/12) STRATA_QL_LAYER_CPU=1: per layer the pool's wall time (ms, the cold batches included), the jobs
     /// (distinct CPU experts) and the dispatches; over all layers the jobs by token count (1..7, 8 = 8 or more; the

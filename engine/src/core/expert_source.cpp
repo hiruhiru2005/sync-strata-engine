@@ -8273,6 +8273,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                             if (pf_here) pf_slot_of_q[fetches] = pf_find(e);
                             ++fetches;
                         }
+                    } else if (to_pcie) {
+                        ++d.ql_miss_nocap;       // QuantLab (11/29): chosen, no staging slot left
+                    } else {
+                        ++d.ql_miss_share;       // QuantLab (11/29): not in the share's count
+                    }
+                    if (kd == -1) {   // QuantLab (11/29): where a miss left to the CPU is
+                        if (d.src->pinned(d.layers, e)) ++d.ql_cpu_pinned;
+                        else if (d.src->in_ram(d.layers, e)) ++d.ql_cpu_unpinned;
+                        else ++d.ql_cpu_file;
                     }
                     ++miss_rank;
                 }

@@ -23836,6 +23836,9 @@ int main(int argc, char** argv) {
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
+            // QuantLab (11/29) the PCIe-limit counters as this request's decode starts (printed with the decode timing line)
+            const int64_t qlm_pin0 = drive.d.ql_cpu_pinned, qlm_unpin0 = drive.d.ql_cpu_unpinned, qlm_file0 = drive.d.ql_cpu_file,
+                          qlm_share0 = drive.d.ql_miss_share, qlm_nocap0 = drive.d.ql_miss_nocap;
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
             // CS-T: the RAM and file tiers of this request (the mmap source; 0 with the arena)
@@ -25772,6 +25775,13 @@ int main(int argc, char** argv) {
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
                                  dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
                 }
+                // QuantLab (11/29): where the misses left to the CPU were, and why the PCIe share did not take them
+                std::fprintf(stderr, "strata ql pcie limits (per layer-window): CPU misses in page-locked RAM %.2f, in RAM outside "
+                                     "the page-locked part %.2f, read from the files %.2f; misses not in the share's count %.2f, "
+                                     "chosen for PCIe with no staging slot left %.2f\n",
+                             (double) (drive.d.ql_cpu_pinned - qlm_pin0) / (w * L), (double) (drive.d.ql_cpu_unpinned - qlm_unpin0) / (w * L),
+                             (double) (drive.d.ql_cpu_file - qlm_file0) / (w * L), (double) (drive.d.ql_miss_share - qlm_share0) / (w * L),
+                             (double) (drive.d.ql_miss_nocap - qlm_nocap0) / (w * L));
                 if (aov)
                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
                                  (long long) aov_flips, ver.ms_gate);
