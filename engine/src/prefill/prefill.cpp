@@ -993,6 +993,9 @@ inline bool hc_upmix() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
+// QuantLab (11/28, engine 3; rb 11/30): one "the fused read's bits differ from the default pair's on this card" flag for run_impl
+// and the layer-major walk (STRATA_HC_UPMIX_CHECK turns it on for the run; both paths then read the default pair)
+static bool g_hc_upmix_off = false;
 // CUDA: the fused read only on chunks of 33+ tokens - below that cuBLAS's up GEMM takes another kernel, rounding-level
 // apart, so short chunks keep the default pair
 inline int64_t hc_upmix_min_t() {
@@ -1678,6 +1681,11 @@ struct Prefill::Impl {
     // this layout's GU, H and Xq are the fused path's (moe_bufs' `fused`), so a layer that runs MMQ or the FP16 path may
     // only write stream_all_min() - 1 of its rows into them; fused_layout() keeps the two in step (#583, #954)
     bool fused_bufs = false;
+    // QuantLab pf-smooth (11/17): a borrowed layout's room past its carve (the loan's tail: what a request lent beyond the
+    // chunk's buffers) - the layer-major walk's super-chunk buffers take it, and the staging slots past STAGE_GRP, while a
+    // prompt runs (lm_prepare under set_layer_major_auto)
+    uint8_t* lm_tail = nullptr;
+    uint64_t lm_tail_bytes = 0;
     int64_t tail_req = -1;   // the MMQ tail (tokens) the fused layout was carved for: -1 = stream_all_min() - 1 (start-up, the way back); relayout's `tail`
     std::unique_ptr<Stager> stager;         // the unpinned experts' host copies (step 4)
     std::unique_ptr<PrefillWarmer> warmer;   // STRATA_PREFILL_WARM=1: the per-layer walk's page warming
@@ -1754,6 +1762,7 @@ struct Prefill::Impl {
         // stream uploads the next one and downloads the last one while the compute stream works on this one
         float* R2 = nullptr;
         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
+        bool loan = false;                   // QuantLab pf-smooth: carved from the request's loan (dev is null)
     } lm;
 };
 
@@ -2050,6 +2059,75 @@ inline fused::NativeGeom ql_native_geom(const strata::kernels::cpu::NativeFmt& f
             for (int q = 0; q < 4; ++q) g.p2[a][q] = f.p2[a][q];
     }
     return g;
+}
+// QuantLab ((2b), 11/29): a per-expert K layer's batch on the fused kernels - one launch chain (gate/up, the class's own rows' rotation,
+// down) per K class the batch holds, the other classes' blobs nullptr (native_kernel skips their items), and the chains side by side: on
+// `cs` and three streams beside it, the classes dealt round.  A class's launch has few items a block, so its time is its longest block's
+// (two or three items where one launch of the whole batch runs its blocks full); one after another the classes cost about seven such
+// tails a batch.  Side by side a class's idle blocks' places go to another class's items.  A 32K prompt on the RTX 3080 (Sync-S, the
+// phase clocks): the gemm phase 5.90 s against 8.59 s one after another (upstream's one launch a batch on Gyro-S: 3.74 s); three streams
+// and seven gave the same, one 6.44 s.  Every class reads and writes its own experts' rows only (H / Dm), so the order between classes
+// does not change a bit.  `cs` waits for every lane before anything the caller queues behind this call: the rows' readers and the events
+// that release the blobs' slots.  STRATA_QL_B3_LANES=0 (a research switch): one after another on `cs`.
+//   b: the batch (b.blob[i] the i-th expert's blob, nullptr = not in it); cls_of(i): that expert's class, an index into `cls`;
+//   the rest: experts_native's arguments.  Returns fused::dm_f16_used() of the last launch.
+// Shared by the chunk-major stream (run_impl) and the layer-major walk's groups (lm_run).
+template <class M, class Cls, class ClsOf>
+bool ql_b3_class_launches(M& m, const fused::Batch& b, const Cls& cls, ClsOf&& cls_of, int n_expert, int64_t n, const void* scratch,
+                          const void* xa, const int32_t* src, void* ha, float* dm, cudaStream_t cs) {
+    static const bool b3_lanes_on = [] { const char* v = std::getenv("STRATA_QL_B3_LANES"); return v == nullptr || std::atoi(v) != 0; }();
+    const int nb = b.e1 - b.e0;
+    int n_cls_b = 0;   // the classes this batch holds
+    for (size_t c = 0; c < cls.size(); ++c)
+        for (int i = 0; i < nb; ++i)
+            if (b.blob[i] != nullptr && (size_t) cls_of(i) == c) { ++n_cls_b; break; }
+    bool lanes = b3_lanes_on && n_cls_b > 1;
+    if (lanes && !m.b3_lanes_tried) {
+        m.b3_lanes_tried = true;
+        bool ok = cudaEventCreateWithFlags(&m.b3_fork, cudaEventDisableTiming) == cudaSuccess;
+        for (int i = 0; ok && i < 3; ++i)
+            ok = cudaStreamCreateWithFlags(&m.b3_lane[i], cudaStreamNonBlocking) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&m.b3_join[i], cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();   // (no lanes: one after another on cs, as before)
+        m.b3_lanes_ok = ok;
+    }
+    lanes = lanes && m.b3_lanes_ok;
+    if (lanes && cudaEventRecord(m.b3_fork, cs) != cudaSuccess) { (void) cudaGetLastError(); lanes = false; }   // (what the classes read is behind it)
+    unsigned lane_used = 0;
+    int n_put = 0;
+    bool dm16_used = false;
+    for (size_t c = 0; c < cls.size(); ++c) {
+        fused::Batch bc;
+        bc.e0 = b.e0;
+        bc.e1 = b.e1;
+        bool any = false;
+        for (int i = 0; i < nb; ++i)
+            if (b.blob[i] != nullptr && (size_t) cls_of(i) == c) {
+                bc.blob[i] = b.blob[i];
+                any = true;
+            }
+        if (!any) continue;
+        cudaStream_t st = cs;
+        const int lane = lanes ? n_put++ % 4 : 0;   // lane 0: cs itself
+        if (lane > 0) {
+            st = m.b3_lane[lane - 1];
+            if (((lane_used >> lane) & 1u) == 0) {
+                if (cudaStreamWaitEvent(st, m.b3_fork, 0) != cudaSuccess) { (void) cudaGetLastError(); st = cs; }
+                else lane_used |= 1u << lane;
+            }
+        }
+        fused::experts_native(bc, ql_native_geom(cls[c]), n_expert, n, scratch, xa, src, ha, dm, st);
+        dm16_used = fused::dm_f16_used();
+    }
+    for (int lane = 1; lane < 4; ++lane)   // cs goes on behind every lane's launches
+        if ((lane_used >> lane) & 1u) {
+            if (cudaEventRecord(m.b3_join[lane - 1], m.b3_lane[lane - 1]) != cudaSuccess ||
+                cudaStreamWaitEvent(cs, m.b3_join[lane - 1], 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaStreamSynchronize(m.b3_lane[lane - 1]);   // (the join could not be queued: wait here)
+            }
+        }
+    return dm16_used;
 }
 const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
@@ -2784,6 +2862,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         return false;
     }
     pf_mark("init: carve (all buffers of the chunk)", tr_last, o.tr_asked);
+    // QuantLab pf-smooth (11/17): a loan's room past the carve (none when the buffers are owned or spilled)
+    m.lm_tail = (o.base != nullptr && !o.spilled && o.cap > o.used) ? o.base + o.used : nullptr;
+    m.lm_tail_bytes = m.lm_tail != nullptr ? o.cap - o.used : 0;
     if (pf_alloc_trace())
         std::fprintf(stderr, "prefill alloc trace: Alloc takes: %llu cudaMallocs, asked %lld MiB, free fell %lld MiB over them (bytes_needed counts %lld MiB for this chunk's own buffers; o.used %lld MiB)\n",
                      (unsigned long long) o.tr_n, (long long) (o.tr_asked >> 20), (long long) o.tr_drop,
@@ -2994,6 +3075,9 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
     }
+    // QuantLab pf-smooth (11/17): the loan's room past the carve, for the layer-major walk's super-chunk
+    m.lm_tail = !o.spilled && o.cap > o.used ? o.base + o.used : nullptr;
+    m.lm_tail_bytes = m.lm_tail != nullptr ? o.cap - o.used : 0;
     return true;
 }
 
@@ -5166,7 +5250,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // QuantLab (11/27, engine 2) the common defaults set STRATA_HC_UPMIX=1 with STRATA_HC_UPMIX_CHECK=1: a check
                 // that finds the fused read's bits differ from the default pair's turns it off for the run (the default
                 // pair's result is used for that read too)
-                static bool upmix_off = false;
+                bool& upmix_off = g_hc_upmix_off;   // (QuantLab 11/28, engine 3: shared with the layer-major walk)
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
                 if (!upmix_off && wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
@@ -5887,67 +5971,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     // tables, the int8 rows, H and Dm are the layer's, as for one format.
                                     const auto& cls = lay.cls_fmt[(size_t) l];
                                     const uint8_t* ecls = lay.ecls.data() + lay.eidx(l, 0);
-                                    // ((2b), 11/29) the classes' chains (gate/up, the class's own rows' rotation, down) side by side: on cs and
-                                    // three streams beside it, the classes dealt round.  A class's launch has few items a block, so its time
-                                    // is its longest block's (two or three items where one launch of the whole batch runs its blocks full);
-                                    // one after another the classes cost about seven such tails a batch.  Side by side a class's idle blocks'
-                                    // places go to another class's items.  A 32K prompt on the RTX 3080 (Sync-S, the phase clocks): the gemm
-                                    // phase 5.90 s against 8.59 s one after another (upstream's one launch a batch on Gyro-S: 3.74 s); three
-                                    // streams and seven gave the same, one 6.44 s.  Every class reads and writes its own experts' rows only
-                                    // (H / Dm), so the order between classes does not change a bit.  cs waits for every lane before anything
-                                    // after the batch's experts: its results are read and its blobs' slots released (the `used` events below)
-                                    // behind the joins.  STRATA_QL_B3_LANES=0 (a research switch): one after another on cs.
-                                    static const bool b3_lanes_on = [] { const char* v = std::getenv("STRATA_QL_B3_LANES"); return v == nullptr || std::atoi(v) != 0; }();
-                                    int n_cls_b = 0;   // the classes this batch holds
-                                    for (size_t c = 0; c < cls.size(); ++c)
-                                        for (int32_t x = b.e0; x < b.e1; ++x)
-                                            if ((size_t) ecls[x] == c && b.blob[x - b.e0] != nullptr) { ++n_cls_b; break; }
-                                    bool lanes = b3_lanes_on && n_cls_b > 1;
-                                    if (lanes && !m.b3_lanes_tried) {
-                                        m.b3_lanes_tried = true;
-                                        bool ok = cudaEventCreateWithFlags(&m.b3_fork, cudaEventDisableTiming) == cudaSuccess;
-                                        for (int i = 0; ok && i < 3; ++i)
-                                            ok = cudaStreamCreateWithFlags(&m.b3_lane[i], cudaStreamNonBlocking) == cudaSuccess &&
-                                                 cudaEventCreateWithFlags(&m.b3_join[i], cudaEventDisableTiming) == cudaSuccess;
-                                        if (!ok) (void) cudaGetLastError();   // (no lanes: one after another on cs, as before)
-                                        m.b3_lanes_ok = ok;
-                                    }
-                                    lanes = lanes && m.b3_lanes_ok;
-                                    if (lanes && cudaEventRecord(m.b3_fork, m.cs) != cudaSuccess) { (void) cudaGetLastError(); lanes = false; }   // (what the classes read is behind it)
-                                    unsigned lane_used = 0;
-                                    int n_put = 0;
-                                    for (size_t c = 0; c < cls.size(); ++c) {
-                                        fused::Batch bc;
-                                        bc.e0 = b.e0;
-                                        bc.e1 = b.e1;
-                                        bool any = false;
-                                        for (int32_t x = b.e0; x < b.e1; ++x)
-                                            if ((size_t) ecls[x] == c && b.blob[x - b.e0] != nullptr) {
-                                                bc.blob[x - b.e0] = b.blob[x - b.e0];
-                                                any = true;
-                                            }
-                                        if (!any) continue;
-                                        cudaStream_t st = m.cs;
-                                        const int lane = lanes ? n_put++ % 4 : 0;   // lane 0: cs itself
-                                        if (lane > 0) {
-                                            st = m.b3_lane[lane - 1];
-                                            if (((lane_used >> lane) & 1u) == 0) {
-                                                if (cudaStreamWaitEvent(st, m.b3_fork, 0) != cudaSuccess) { (void) cudaGetLastError(); st = m.cs; }
-                                                else lane_used |= 1u << lane;
-                                            }
-                                        }
-                                        fused::experts_native(bc, ql_native_geom(cls[c]), (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
-                                                              m.Dm, st);
-                                        dm16_used = fused::dm_f16_used();
-                                    }
-                                    for (int lane = 1; lane < 4; ++lane)   // cs goes on behind every lane's launches
-                                        if ((lane_used >> lane) & 1u) {
-                                            if (cudaEventRecord(m.b3_join[lane - 1], m.b3_lane[lane - 1]) != cudaSuccess ||
-                                                cudaStreamWaitEvent(m.cs, m.b3_join[lane - 1], 0) != cudaSuccess) {
-                                                (void) cudaGetLastError();
-                                                (void) cudaStreamSynchronize(m.b3_lane[lane - 1]);   // (the join could not be queued: wait here)
-                                            }
-                                        }
+                                    // ((2b)) one launch chain per K class the batch holds, side by side on the lanes (ql_b3_class_launches)
+                                    dm16_used = ql_b3_class_launches(m, b, cls, [&](int i) { return (int) ecls[b.e0 + i]; }, (int) m.g->n_expert, T * K,
+                                                                     m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 } else if (wb) {
                                     wb->e0 = b.e0;
                                     wb->e1 = b.e1;
@@ -8290,15 +8316,64 @@ constexpr int64_t kLmDefaultOnTokens = 32768;
 // u_rows (rows) | u_w (rows), E = the most entries a layer can split into
 int64_t lm_entries_max(int64_t rows, int64_t G) { return NE + rows / std::max<int64_t>(G, 1) + 2; }
 int64_t lm_table_ints(int64_t rows, int64_t G) { return 5 * rows + 3 * lm_entries_max(rows, G); }
+// QuantLab pf-smooth (11/17; rb 11/30): the super-chunk's device buffers one by one, in lm_prepare's carve order (each rounded up
+// to 256 bytes; 0 = not taken in this mode: R with the rows in VRAM, R2 with them in pinned RAM, xa when a layer's groups run
+// fused), and how they are placed in a loan's two spans (lm_place)
+enum { kLmMixed, kLmAcc, kLmMixedH, kLmInj, kLmIds, kLmW, kLmR, kLmTab, kLmR2, kLmXa, kLmArrays };
+struct LmArrays { uint64_t b[kLmArrays] = {}; };
+LmArrays lm_arrays(int64_t s, int64_t T, int64_t G, bool r_dev, bool fz) {
+    auto r256 = [](uint64_t x) { return (x + 255) & ~(uint64_t) 255; };
+    LmArrays a;
+    a.b[kLmMixed] = r256((uint64_t) s * N * 4);
+    a.b[kLmAcc] = r256((uint64_t) s * N * 4);
+    a.b[kLmMixedH] = r256((uint64_t) s * N * 2);
+    a.b[kLmInj] = r256((uint64_t) s * HC * 4);
+    a.b[kLmIds] = r256((uint64_t) s * K * 4);
+    a.b[kLmW] = r256((uint64_t) s * K * 4);
+    a.b[kLmR] = r_dev ? r256((uint64_t) s * D * 4) : 0;
+    a.b[kLmTab] = r256((uint64_t) lm_table_ints(s * K, G) * 4);
+    a.b[kLmR2] = r_dev ? 0 : r256((uint64_t) T * D * 4);
+    a.b[kLmXa] = fz ? r256((uint64_t) fused::act_bytes(s, N)) : 0;
+    return a;
+}
+// The tail bytes the buffers need when the ring's spare span holds `hole` bytes: largest first (ties in order), each
+// into the span when it still fits there, else into the tail.  `reg` / `off` (optional): each one's span (1: the ring's,
+// 0: the tail) and offset.  The serve path's loan (layer_major_tail_bytes) and lm_prepare place them by this one rule.
+uint64_t lm_place(const LmArrays& a, uint64_t hole, int8_t* reg, uint64_t* off) {
+    int ord[kLmArrays];
+    for (int i = 0; i < kLmArrays; ++i) ord[i] = i;
+    std::stable_sort(ord, ord + kLmArrays, [&](int x, int y) { return a.b[x] > a.b[y]; });
+    uint64_t used_h = 0, used_t = 0;
+    for (int k = 0; k < kLmArrays; ++k) {
+        const int i = ord[k];
+        if (a.b[i] == 0) continue;
+        if (used_h + a.b[i] <= hole) {
+            if (reg) reg[i] = 1;
+            if (off) off[i] = used_h;
+            used_h += a.b[i];
+        } else {
+            if (reg) reg[i] = 0;
+            if (off) off[i] = used_t;
+            used_t += a.b[i];
+        }
+    }
+    return used_t;
+}
+// the ring's spare span: the staging slots past STAGE_GRP of a layout, when they lie back to back
+struct LmHole { uint8_t* p = nullptr; uint64_t bytes = 0; };
 // The walk's groups of layer l on the fused int8 kernels (P4-SMALL): one launch pair per gathered group (fused::group_bounds from the group's
 // bounds, experts_native on the experts where they are, the rows' tokens from row_tok) in place of MMQ's quantize, gate/up, SwiGLU,
 // quantize and down.  A native layer MMQ takes in the walk, whose formats the kernels cover on this device (native_supported: the card
 // rule and the formats), not a Hadamard-folded or NVFP4 one (lm_prepare declines those anyway).  The walk's MMQ buffers hold what it
 // needs: the tables in GU, the int8 H in H, the down rows in Dm; the per-token int8 rows are the super-chunk's own (LmBufs::xa).  CUDA
 // (the HIP walk is opt-in and not measured with it); not with STRATA_PF_GROUP_SCRATCH's one-group GU / H.
-bool lm_fused_layer(int64_t l, bool group_scratch) {
+// (QuantLab, 11/29: layer-major for Sync's packs) Sync's R1Q2 / bih3 layers (types 182..194) too, as run_impl's stream takes them: a
+// Hadamard-folded layer of block 128 - the gate/up input rotated through Xr (`have_xr`), the down input inside experts_native - and a
+// per-expert K layer, one launch chain per class of the group (ql_b3_class_launches).  They are the plan's fused-only layers in every
+// build (MMQ has no tile for them).  A folded layer of any other format: not here, as before.
+bool lm_fused_layer(int64_t l, bool group_scratch, bool have_xr) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-    (void) l; (void) group_scratch;
+    (void) l; (void) group_scratch; (void) have_xr;
     return false;
 #else
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
@@ -8306,10 +8381,12 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
     // (a build without MMQ has no layer on MMQ: the layers the fused kernels cover are the plan's `fo` ones, which this walk takes the same way; a build with MMQ keeps
     // its `fo` layers on the FP16 path in the walk as before)
     if (group_scratch || !lay.native || l < 0 || l >= (int64_t) mp.layer.size() || l >= (int64_t) lay.fmt.size()) return false;
-    if (!mp.layer[(size_t) l] && !(!mmq::built() && mp.any && mp.fo[(size_t) l])) return false;
+    const bool ql_l = lay.layer_sync(l);   // (QuantLab) a Sync layer
+    if (!mp.layer[(size_t) l] && !((!mmq::built() || ql_l) && mp.any && mp.fo[(size_t) l])) return false;
     const auto& f = lay.fmt[(size_t) l];
-    if (f.had_gu || f.had_d || f.tail_off) return false;
-    if (lay.layer_mixed(l)) return false;   // (QuantLab, C2) a per-expert K layer: the walk's groups launch the layer's one format - the FP16 path, expert by expert
+    if (f.tail_off) return false;
+    if ((f.had_gu || f.had_d) && (!ql_l || f.had_block != 128 || (f.had_gu && !have_xr))) return false;   // a folded layer: Sync's only
+    if (lay.layer_mixed(l) && !ql_l) return false;   // a per-expert K layer: the bih3 classes only (all of them are set up on this card or none: mmq_plan's fo)
     return fused::native_supported(f.gu_type, f.d_type);
 #endif
 }
@@ -8321,8 +8398,17 @@ void Prefill::lm_release() {
     if (m.lm.dev) {
         cudaStreamSynchronize(m.cs);
         cudaFree(m.lm.dev);
+    } else if (m.lm.loan) {   // QuantLab pf-smooth: the loan goes back (refilled) after this: nothing may still write it
+        cudaStreamSynchronize(m.cs);
+        cudaStreamSynchronize(m.copy);
+        // ... and the pinned RAM it took goes back too (fba136787: the auto walk keeps none of it between prompts; on
+        // Windows the RAM copy has page-locked about all it may)
+        if (m.lm.R_host) cudaFreeHost(m.lm.R_host);
+        m.lm.R_host = nullptr;
+        m.lm.R_host_n = 0;
     }
     m.lm.dev = nullptr;
+    m.lm.loan = false;
     m.lm.mixed = m.lm.acc = m.lm.inj = m.lm.R = m.lm.w = m.lm.R2 = nullptr;
     m.lm.mixed_h = nullptr;
     m.lm.xa = nullptr;
@@ -8380,7 +8466,16 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     int64_t n_mmq = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) n_mmq += mp.layer[(size_t) l] ? 1 : 0;
     if (n_mmq > 0 && (!m.grp_gu || !m.grp_d || !m.Xq || !m.H || !m.Hq)) { why = "the MMQ buffers are missing"; return 0; }
-    if (n_mmq < g.n_layers) {
+    // (QuantLab, 11/29) the layers on run_impl's FP16 path: neither MMQ's nor the fused groups' (those need none of its buffers); and whether the
+    // walk's fused groups take Sync's layers
+    int64_t n_fp16 = 0;
+    bool ql_walk = false;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const bool fzl = lm_fused_layer(l, m.group_cap > 0, m.Xr != nullptr);
+        n_fp16 += !mp.layer[(size_t) l] && !fzl ? 1 : 0;
+        ql_walk = ql_walk || (fzl && strata::kernels::cpu::expert_layout().layer_sync(l));
+    }
+    if (n_fp16 > 0) {
         bool dq_ok = true;
         for (int i = 0; i < DQ; ++i) dq_ok = dq_ok && m.dq_gu[i] && m.dq_d[i];
         if (!m.Xs || !m.Hh || !dq_ok) { why = "the FP16 expert path's buffers are missing"; return 0; }
@@ -8393,16 +8488,25 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             if (l < (int64_t) mp.wmma_only.size() && mp.wmma_only[(size_t) l]) { why = "a layer needs the WMMA tiles"; return 0; }
             if (!lay.native) continue;
             const auto& f = lay.fmt[(size_t) l];
-            if (f.had_gu || f.had_d) { why = "an APR (Hadamard-folded) layer"; return 0; }
+            // (QuantLab, 11/29) but for the folded layers the walk's fused groups take (Sync's R1Q2 / bih3: lm_fused_layer)
+            if ((f.had_gu || f.had_d) && !lm_fused_layer(l, m.group_cap > 0, m.Xr != nullptr)) { why = "an APR (Hadamard-folded) layer"; return 0; }
             if (f.tail_off || mmq::fp4_activations(f.gu_type)) { why = "an NVFP4 layer"; return 0; }
         }
     }
-    if (m.fused_bufs) { why = "the fused expert layout"; return 0; }
+    // (QuantLab, 11/29) but a pack whose every layer the walk's fused groups take (Sync's): they use GU for one group's tables, H, Dm and
+    // Xr, which the fused layout holds at full size; what it lacks - MMQ's and the FP16 path's full-chunk buffers - they never touch
+    if (m.fused_bufs && (n_mmq > 0 || n_fp16 > 0)) { why = "the fused expert layout"; return 0; }
     if (!m.GU || !m.Dm || (n_mmq > 0 && !m.ids_identity)) { why = "the MoE buffers are missing"; return 0; }
+    if (lm_probe_) return 1;   // (QuantLab pf-smooth: layer_major_supported - the tests above do not depend on the prompt)
     // (an explicit STRATA_PREFILL_LM_TOKENS may be one chunk: the A/B against the default path, experts aside)
     const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? m.T : 2 * m.T);   // (lm_force_: run_multi - several prompts, however short)
     if (n < min_s) { why = "a short prompt"; return 0; }
-    const int64_t want = lm_tokens_env() > 0 ? lm_tokens_env() : (lm_by_default_ ? kLmDefaultOnTokens : kLmDefaultTokens);
+    // (QuantLab, 11/29) a Sync pack on the walk: it is there for the drive (each expert once per super-chunk; serve's rule for a pack whose experts do
+    // not all sit in the GPU caches and RAM), so the largest super-chunk that fits - the default-on target, not the small-card rule's 8,192
+    // QuantLab pf-smooth (11/17): the serve path's auto walk targets what its loan was sized for (the whole prompt)
+    const int64_t want = lm_tokens_env() > 0                 ? lm_tokens_env()
+                         : lm_auto_ && lm_auto_tokens_ > 0 ? lm_auto_tokens_
+                                                           : ((lm_by_default_ || ql_walk) ? kLmDefaultOnTokens : kLmDefaultTokens);
     int64_t S = std::max<int64_t>(min_s, want / m.T * m.T);
     S = std::min<int64_t>(S, (n + m.T - 1) / m.T * m.T);
     if (cap > 0) {
@@ -8412,19 +8516,50 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // the MoE scratch caps a group's rows (STRATA_PF_GROUP_SCRATCH: GU/H/Hq hold group_cap rows, not T*K)
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
     bool fz = false;   // a layer's groups run on the fused kernels: the super-chunk's int8 rows (LmBufs::xa)
-    for (int64_t l = 0; l < g.n_layers && !fz; ++l) fz = lm_fused_layer(l, m.group_cap > 0);
+    for (int64_t l = 0; l < g.n_layers && !fz; ++l) fz = lm_fused_layer(l, m.group_cap > 0, m.Xr != nullptr);
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
         const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
         return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
                (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0);
     };
+    // QuantLab pf-smooth (11/17): the auto walk's room is the request's loan - the borrowed region past the chunk's buffers
+    // (lm_tail) and the staging slots past STAGE_GRP (the walk stages through the first STAGE_GRP only) - so it takes no
+    // VRAM beside the expert cache: the cache, the K/V and the reserve are sized as for the chunk walk.  Otherwise (the
+    // explicit STRATA_PREFILL_LAYER_MAJOR, upstream's small-card rule, a layer split) new VRAM, within what is free minus
+    // the margin, as before.
+    const LmHole hole = [&]() -> LmHole {
+        LmHole h;
+        const int ns = m.ring_room_at;   // the layout's staging slots (stage_slots at the carve)
+        if (!lm_auto_ || ns <= STAGE_GRP || m.stage_dev[STAGE_GRP] == nullptr) return h;
+        uint8_t* p0 = m.stage_dev[STAGE_GRP];
+        const size_t stride = ns > STAGE_GRP + 1 ? (size_t) (m.stage_dev[STAGE_GRP + 1] - p0) : (size_t) MAXBLOB();
+        if (m.stage_dev[STAGE_GRP + 1 < ns ? STAGE_GRP + 1 : STAGE_GRP] < p0 || stride < (size_t) MAXBLOB()) return h;
+        for (int i = STAGE_GRP + 1; i < ns; ++i)
+            if (m.stage_dev[i] != p0 + (size_t) (i - STAGE_GRP) * stride) return h;   // not back to back: not used
+        h.p = p0;
+        h.bytes = (uint64_t) (ns - 1 - STAGE_GRP) * stride + (uint64_t) MAXBLOB();
+        return h;
+    }();
+    // the tail: an owned layout's explicit room (set_layer_major_auto), else the borrowed region past the carve
+    uint8_t* const tail = lm_room_ != nullptr ? (uint8_t*) lm_room_ : m.lm_tail;
+    const uint64_t tail_bytes = lm_room_ != nullptr ? lm_room_bytes_ : m.lm_tail_bytes;
+    const bool use_loan = lm_auto_ && (tail_bytes > 0 || hole.bytes > 0);
     size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
-    const int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
-    m.lm.free_mib = (int64_t) (free_b >> 20);
-    auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room`
+    int64_t room = 0;
+    if (use_loan) {
+        m.lm.free_mib = (int64_t) ((tail_bytes + hole.bytes) >> 20);
+    } else {
+        cudaMemGetInfo(&free_b, &total_b);
+        room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
+        m.lm.free_mib = (int64_t) (free_b >> 20);
+    }
+    auto fits = [&](int64_t s, bool r_dev) {
+        if (!use_loan) return (int64_t) dev_bytes(s, r_dev) <= room;
+        return lm_place(lm_arrays(s, m.T, G, r_dev, fz), hole.bytes, nullptr, nullptr) <= tail_bytes;
+    };
+    auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room` (the loan)
         int64_t s = S;
-        while (s >= min_s && (int64_t) dev_bytes(s, r_dev) > room) s -= m.T;
+        while (s >= min_s && !fits(s, r_dev)) s -= m.T;
         return s >= min_s ? s : (int64_t) 0;
     };
     // a stage after the first: its rows arrive in R_host (the previous stage writes them there), so they stay there
@@ -8433,9 +8568,23 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     int64_t s_use = 0;
     if (mode == 1) { s_use = fit(true); r_dev = true; }
     else if (mode == 2) { s_use = fit(false); }
-    else {   // auto: VRAM when the whole target fits there, else pinned host (the bigger super-chunk wins)
+    else if (use_loan) {
+        // QuantLab pf-smooth (fba136787, 11/17): the auto walk keeps its rows in VRAM, in more super-chunks when it must: pinned
+        // rows move 80 KB a token and layer over PCIe (a 7K super-chunk 26 GB, more than a pass of the experts), and on Windows
+        // the RAM copy has page-locked about all it may - an extra 0.3 GB pinned there left the next request's decode stalled
+        // (Sync-XS, 8 GB: 2 of 3 runs; the chunk walk 0 of 3).  Pinned rows only when no VRAM super-chunk fits.
+        s_use = fit(true);
+        if (s_use > 0) r_dev = true;
+        else s_use = fit(false);
+    } else {   // auto: VRAM when the whole target fits there, else pinned host (the bigger super-chunk wins)
         const int64_t sv = fit(true);
         if (sv == S) { s_use = sv; r_dev = true; } else s_use = fit(false);
+    }
+    if (s_use <= 0 && use_loan) {   // (QuantLab pf-smooth)
+        why = "no room for a super-chunk in the prompt's loan (" + std::to_string(m.lm.free_mib) + " MiB: " +
+              std::to_string(tail_bytes >> 20) + " past the chunk's buffers, " + std::to_string(hole.bytes >> 20) +
+              " in the ring's spare slots)";
+        return 0;
     }
     if (s_use <= 0) {
         // the need side too, so a user can see how far off it is and free that much (--vram-reserve-mib,
@@ -8468,30 +8617,69 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     if (!r_dev) {
         int32_t* rh = (int32_t*) lb.R_host;
-        if (!host_grow(rh, lb.R_host_n, (size_t) s_use * D)) { why = "no pinned RAM for the residual rows"; lb.R_host = nullptr; return 0; }
-        lb.R_host = (float*) rh;
+        if (!host_grow(rh, lb.R_host_n, (size_t) s_use * D)) {
+            lb.R_host = nullptr;
+            // QuantLab pf-smooth (11/17): no pinned RAM for the rows (Windows, the RAM copy page-locked most of it: measured,
+            // Sync-XS on an 8 GB card, a 6.6K super-chunk's 0.27 GB): the auto walk keeps them in VRAM instead, in a smaller
+            // super-chunk (more of them) - not the chunk walk, whose loan this request already lent
+            const int64_t sv = mode == 0 && use_loan ? fit(true) : 0;
+            if (sv <= 0) { why = "no pinned RAM for the residual rows"; return 0; }
+            r_dev = true;
+            s_use = sv;
+        } else {
+            lb.R_host = (float*) rh;
+        }
     }
-    const uint64_t bytes = dev_bytes(s_use, r_dev);
-    void* d = nullptr;
-    if (cudaMalloc(&d, bytes) != cudaSuccess) {
-        cudaGetLastError();
-        why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
-        return 0;
+    if (use_loan) {   // QuantLab pf-smooth: the buffers in the loan's two spans (lm_place), nothing allocated
+        // (the loan's slots held experts until the request lent them; nothing of this path may still be reading the ring)
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess) {
+            cudaGetLastError();
+            why = "the prompt streams failed before the super-chunk was laid out";
+            return 0;
+        }
+        const LmArrays a = lm_arrays(s_use, m.T, G, r_dev, fz);
+        int8_t reg[kLmArrays] = {};
+        uint64_t off[kLmArrays] = {};
+        if (lm_place(a, hole.bytes, reg, off) > tail_bytes) { why = "the super-chunk's buffers do not fit the loan"; return 0; }
+        uint8_t* at[kLmArrays] = {};
+        for (int i = 0; i < kLmArrays; ++i) at[i] = a.b[i] == 0 ? nullptr : (reg[i] == 1 ? hole.p : tail) + off[i];
+        lb.dev = nullptr;   // (nothing to free: the loan goes back with the request's refill)
+        lb.loan = true;
+        lb.mixed = (float*) at[kLmMixed];
+        lb.acc = (float*) at[kLmAcc];
+        lb.mixed_h = (uint16_t*) at[kLmMixedH];
+        lb.inj = (float*) at[kLmInj];
+        lb.ids = (int32_t*) at[kLmIds];
+        lb.w = (float*) at[kLmW];
+        lb.R = r_dev ? (float*) at[kLmR] : nullptr;
+        lb.tab = (int32_t*) at[kLmTab];
+        lb.tab_n = (size_t) lm_table_ints(s_use * K, G);   // (s_use may have shrunk above, the rows moved to VRAM)
+        lb.R2 = r_dev ? nullptr : (float*) at[kLmR2];
+        lb.xa = fz ? at[kLmXa] : nullptr;
+    } else {
+        const uint64_t bytes = dev_bytes(s_use, r_dev);
+        void* d = nullptr;
+        if (cudaMalloc(&d, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
+            return 0;
+        }
+        lb.dev = d;
+        lb.loan = false;
+        uint8_t* q = (uint8_t*) d;
+        auto carve_b = [&](size_t b) { uint8_t* p = q; q += (b + 255) & ~(size_t) 255; return p; };
+        lb.mixed = (float*) carve_b((size_t) s_use * N * 4);
+        lb.acc = (float*) carve_b((size_t) s_use * N * 4);
+        lb.mixed_h = (uint16_t*) carve_b((size_t) s_use * N * 2);
+        lb.inj = (float*) carve_b((size_t) s_use * HC * 4);
+        lb.ids = (int32_t*) carve_b((size_t) s_use * K * 4);
+        lb.w = (float*) carve_b((size_t) s_use * K * 4);
+        lb.R = r_dev ? (float*) carve_b((size_t) s_use * D * 4) : nullptr;
+        lb.tab = (int32_t*) carve_b(tab * 4);
+        lb.tab_n = tab;
+        lb.R2 = r_dev ? nullptr : (float*) carve_b((size_t) m.T * D * 4);
+        lb.xa = fz ? carve_b(fused::act_bytes(s_use, N)) : nullptr;
     }
-    lb.dev = d;
-    uint8_t* q = (uint8_t*) d;
-    auto carve_b = [&](size_t b) { uint8_t* p = q; q += (b + 255) & ~(size_t) 255; return p; };
-    lb.mixed = (float*) carve_b((size_t) s_use * N * 4);
-    lb.acc = (float*) carve_b((size_t) s_use * N * 4);
-    lb.mixed_h = (uint16_t*) carve_b((size_t) s_use * N * 2);
-    lb.inj = (float*) carve_b((size_t) s_use * HC * 4);
-    lb.ids = (int32_t*) carve_b((size_t) s_use * K * 4);
-    lb.w = (float*) carve_b((size_t) s_use * K * 4);
-    lb.R = r_dev ? (float*) carve_b((size_t) s_use * D * 4) : nullptr;
-    lb.tab = (int32_t*) carve_b(tab * 4);
-    lb.tab_n = tab;
-    lb.R2 = r_dev ? nullptr : (float*) carve_b((size_t) m.T * D * 4);
-    lb.xa = fz ? carve_b(fused::act_bytes(s_use, N)) : nullptr;
     for (int b = 0; b < 2; ++b)
         for (cudaEvent_t* e : {&lb.ev_in[b], &lb.ev_done[b], &lb.ev_out[b]})
             if (*e == nullptr && cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
@@ -8504,6 +8692,33 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.r_dev = r_dev;
     lb.S = s_use;
     return s_use;
+}
+
+// QuantLab pf-smooth (11/17; rb 11/30): lm_prepare's tests that do not depend on the prompt (the serve path asks once at start
+// whether its auto walk can run at all) - the same tests in the same order, lm_prepare stopping before the prompt's.
+bool Prefill::layer_major_supported(std::string& why) {
+    if (impl_ == nullptr || impl_->g == nullptr) { why = "not initialized"; return false; }
+    lm_probe_ = true;
+    const int64_t r = lm_prepare(0, why, 0);
+    lm_probe_ = false;
+    return r > 0;
+}
+
+uint64_t Prefill::layer_major_ring_room(int64_t chunk) {
+    const int ns = stage_slots((size_t) chunk);
+    if (ns <= STAGE_GRP) return 0;
+    const uint64_t stride = ((uint64_t) MAXBLOB() + 256 + 255) & ~(uint64_t) 255;   // a borrowed slot (Alloc::take)
+    return (uint64_t) (ns - 1 - STAGE_GRP) * stride + (uint64_t) MAXBLOB();
+}
+
+uint64_t Prefill::layer_major_tail_bytes(int64_t s, int64_t chunk, bool r_dev) const {
+    const Impl& m = *impl_;
+    if (m.g == nullptr || chunk <= 0) return std::numeric_limits<uint64_t>::max();   // (no layout: nothing fits)
+    // lm_prepare's G and fz for this layout (a group cap only with STRATA_PF_GROUP_SCRATCH, which the fused groups decline)
+    const int64_t G = m.group_cap > 0 ? std::min<int64_t>(chunk * K, group_cap_rows((size_t) chunk, m.g->n_expert)) : chunk * K;
+    bool fz = false;
+    for (int64_t l = 0; l < m.g->n_layers && !fz; ++l) fz = lm_fused_layer(l, m.group_cap > 0, m.Xr != nullptr);
+    return lm_place(lm_arrays(s, chunk, G, r_dev, fz), layer_major_ring_room(chunk), nullptr, nullptr);
 }
 
 // A layer split: every stage gets the same super-chunk (the smallest any of them fits), re-sized until they agree.
@@ -8803,7 +9018,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-        const bool fz_l = lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0);
+        const bool fz_l = lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0, m.Xr != nullptr);
+        // (QuantLab, 11/29) a Sync layer on the fused groups: folded gate/up (its input rotated), folded down (H rotated inside experts_native),
+        // per-expert K (one launch chain per class of a group)
+        const bool lm_had_gu = fz_l && lay.native && lay.fmt[(size_t) l].had_gu;
+        const bool lm_had_d = fz_l && lay.native && lay.fmt[(size_t) l].had_d;
+        const bool lm_mixed = fz_l && lay.layer_mixed(l);
         // a layer MMQ does not take runs run_impl's FP16 path (port, 2026-10-24): each expert dequantized to FP16 once
         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path
@@ -9004,17 +9224,26 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         int dq = -1;   // FP16 path: the dequant slot of the current expert
         // fused: the open group's expert pointers and the staged slots its launch gives back; the super-chunk's rows to int8 once per layer
         const uint8_t* fz_blob[MMQ_GROUP] = {};
+        uint8_t fz_cls[MMQ_GROUP] = {};   // (QuantLab) a per-expert K layer: the K class of each of the open group's entries
         int fz_rel[MMQ_GROUP] = {};
         int fz_nrel = 0;
         fused::NativeGeom fz_geom{};
         bool lm_fp4 = false;
         if (fz_l) {
             const auto& f = lay.fmt[(size_t) l];
-            fz_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+            fz_geom = ql_native_geom(f);   // (the six fields; an R1Q2 / bih3 layer's scale tables too)
             constexpr int kTypeNvfp4Lm = (int) strata::quant::Type::NVFP4;
             lm_fp4 = !f.had_gu && !f.had_d && f.gu_type == kTypeNvfp4Lm && f.d_type == kTypeNvfp4Lm && fp4_tc::wanted();
             if (lm_fp4) fp4_tc::quantize_act(lb.mixed, Sn, N, lb.xa, cs);
-            else fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
+            else if (lm_had_gu) {
+                // (QuantLab) a folded gate/up: its input rotated as run_impl does (hadamard_rows into Xr), a chunk's rows at a time - Xr
+                // holds one chunk - and each chunk's rows to int8 at their place in the super-chunk's (the int8 is per token)
+                for (int64_t t0 = 0; t0 < Sn; t0 += m.T) {
+                    const int64_t nt = std::min<int64_t>(m.T, Sn - t0);
+                    strata::kernels::hadamard_rows(lb.mixed + (size_t) t0 * N, m.Xr, nt, N, f.had_block, m.had_sx[(size_t) l], cs);
+                    fused::quantize_act_native(m.Xr, nt, N, lb.xa + fused::act_bytes(t0, N), cs);
+                }
+            } else fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
         }
         mmq::GatherGroup gg;
         int gg_slots[MMQ_GROUP];
@@ -9093,6 +9322,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             }
             if (fz_l) {   // P4-SMALL: the group's experts where they are; its two products and SwiGLU in one launch pair at its last entry
                 fz_blob[q] = blob_dev;
+                if (lm_mixed) fz_cls[q] = lay.ecls[lay.eidx(l, e)];
                 if (j == last_ent[u] && stage_of[u] >= 0) fz_rel[fz_nrel++] = stage_of[u];
                 if (j + 1 < gp.j1) continue;
                 const int ngx = (int) (gp.j1 - gp.j0);
@@ -9103,9 +9333,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fb.e1 = ngx;
                 for (int i = 0; i < ngx; ++i) fb.blob[i] = fz_blob[i];
                 fused::want_dm_f16(false);
-                fused::p1a_input(lb.mixed_h, m.H_bytes);
+                fused::p1a_input(lm_had_gu ? nullptr : lb.mixed_h, m.H_bytes);
+                if (lm_had_d) fused::set_down_rotation(true, m.had_sh[(size_t) l]);   // (QuantLab) a folded down: H rotated inside experts_native, as run_impl
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                else if (lm_mixed)   // (QuantLab) a per-expert K layer: the group's classes side by side, as run_impl's batches
+                    (void) ql_b3_class_launches(m, fb, lay.cls_fmt[(size_t) l], [&](int i) { return (int) fz_cls[i]; }, ngx, gp.nr, m.GU, lb.xa,
+                                                d_row_tok + gp.r0, m.H, m.Dm, cs);
                 else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                if (lm_had_d) fused::set_down_rotation(false, nullptr);
                 fused::p1a_input(nullptr, 0);
                 for (int i = 0; i < fz_nrel; ++i) {   // the group's staged blobs are read: their slots are free
                     cudaEventRecord(m.used[fz_rel[i]], cs);
@@ -9479,9 +9714,54 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     normed = false;
                     if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
-                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
+                    // QuantLab (11/28, engine 3; rb 11/30): STRATA_HC_UPMIX here too (it was wired in run_impl only, so the
+                    // layer-major prompts never took it).  run_impl's conditions; STRATA_HC_UPMIX_CHECK's first reads compare it
+                    // with the default pair on this path as well, and a difference turns it off for the run (g_hc_upmix_off,
+                    // shared with run_impl)
+                    bool upmixed = false;
+                    if (!g_hc_upmix_off && wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) &&
+                        !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo && wu->kind == core::WeightKind::Bf16InF32 && wu->data &&
+                        wu->ne0 == LR && wu->ne1 == D) {
+                        static int lm_checks = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
+                        if (lm_checks > 0) {   // the default pair first, kept for the comparison
+                            --lm_checks;
+                            if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
+                            gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
+                                     m.mixed_bf_lo);
+                            std::vector<float> ref((size_t) T * N), got((size_t) T * N);
+                            cudaMemcpyAsync(ref.data(), m.mixed, ref.size() * 4, cudaMemcpyDeviceToHost, cs);
+                            upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
+                                               m.mixed, m.mixed_bf, m.mixed_h, T, cs);
+                            cudaMemcpyAsync(got.data(), m.mixed, got.size() * 4, cudaMemcpyDeviceToHost, cs);
+                            cudaStreamSynchronize(cs);
+                            double e2 = 0, r2 = 0, emax = 0;
+                            for (size_t i = 0; i < ref.size(); ++i) {
+                                const double dd = (double) got[i] - ref[i];
+                                e2 += dd * dd; r2 += (double) ref[i] * ref[i]; emax = std::max(emax, std::fabs(dd));
+                            }
+                            std::fprintf(stderr, "strata: STRATA_HC_UPMIX_CHECK (layer-major) layer %lld half %d T %lld: mixed rel RMS "
+                                         "%.3e, max |diff| %.3e (%s)\n", (long long) l, half, (long long) T,
+                                         std::sqrt(e2 / std::max(r2, 1e-30)), emax, upmixed ? "upmix" : "upmix refused");
+                            if (upmixed && emax != 0.0) {
+                                g_hc_upmix_off = true;
+                                upmixed = false;
+                                std::fprintf(stderr, "strata: STRATA_HC_UPMIX: the fused read's bits differ from the default pair's "
+                                                     "on this card (layer-major): off for this run\n");
+                            }
+                            if (!upmixed) {   // the default pair's mixed again (gr_upmix may have written part of it)
+                                gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
+                                         m.mixed_bf_lo);
+                            }
+                            upmixed = true;   // mixed holds this read's result either way
+                        } else {
+                            upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
+                                               m.mixed, m.mixed_bf, m.mixed_h, T, cs);
+                        }
+                    }
+                    if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
                     if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
-                    if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
+                    if (upmixed) {
+                    } else if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                   m.mixed_bf_lo);
                     if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
@@ -9738,12 +10018,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return false;
     }
     stats_.ms_total += ms_since(t_start);
-    std::fprintf(stderr, "strata prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (R in %s, %lld MiB VRAM free before), "
+    std::fprintf(stderr, "strata prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (R in %s, %lld MiB %s), "
                          "%lld expert blobs streamed (%.1f MB), %lld resident, %lld expert groups (%lld on the FP16 path, %lld fused); %.0f ms (host: "
                          "enqueueing the attention halves %.0f, the experts %.0f: waiting for the attention halves "
                          "%.0f, the routing tables %.0f)\n",
                  (long long) LB, (long long) LE, (long long) n, (long long) lm_supers, (long long) S,
                  lb.r_dev ? "VRAM" : "pinned RAM", (long long) lb.free_mib,
+                 lb.loan ? "of the prompt's loan, QuantLab pf-smooth" : "VRAM free before",
                  (long long) lm_streamed, (double) lm_bytes / 1e6, (long long) lm_resident, (long long) lm_groups,
                  (long long) lm_groups_f16, (long long) lm_groups_fz, ms_since(t_start), ms_attn, ms_experts, ms_wait_a, ms_host_tables);
     if (pt.on) {
@@ -9830,9 +10111,13 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #endif
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
     // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
+    // QuantLab pf-smooth (11/17; rb 11/30): or the serve path's auto walk (set_layer_major_auto: one GPU, a long prompt, its
+    // super-chunk in the request's loan); an explicit STRATA_PREFILL_LAYER_MAJOR=0 keeps it off too
+    const bool lm_auto_on = lm_auto_ && !lm_hip && next_ == nullptr && stage_lb_ == 0 &&
+                            !(lm_env_explicit() && std::atoi(lm_env_text()) == 0);
     if (hand_in_ == nullptr && impl_ &&
-        strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026())) {
-        const bool by_default = !lm_env_explicit();
+        (lm_auto_on || strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026()))) {
+        const bool by_default = !lm_env_explicit() && !lm_auto_on;
         for (Prefill* p = this; p != nullptr; p = p->next_) p->lm_by_default_ = by_default;
         std::string why;
         if (by_default) {
@@ -9869,7 +10154,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         const bool is_short = why == "a short prompt";
         if (why != said && !(by_default && is_short)) {
             said = why;
-            std::fprintf(stderr, "strata prefill: layer-major off for this prompt: %s\n", why.c_str());
+            std::fprintf(stderr, "strata prefill: layer-major off for this prompt: %s%s\n", why.c_str(),
+                         lm_auto_on ? " (QuantLab pf-smooth: the chunk walk reads it)" : "");
         }
         if (!is_short && ++off_in_row % 16 == 0) {
             std::fprintf(stderr, "strata prefill: layer-major still off, %lld long prompts in a row (now: %s)\n",

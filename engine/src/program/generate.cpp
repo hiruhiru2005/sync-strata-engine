@@ -13913,6 +13913,9 @@ int main(int argc, char** argv) {
             int32_t first_now = -1;        // where its buffers are laid out now
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
+            bool lent_lm = false;          // QuantLab pf-smooth: the loan holds a layer-major super-chunk too
+            int32_t lm_first = -1;         // ... and holds the slots [lm_first, lm_end) (an owned layout's: the super-chunk's
+            int32_t lm_end = -1;           //     alone, below the elastic K/V when it took the top slots)
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -13941,6 +13944,7 @@ int main(int argc, char** argv) {
         decide_split_ring();
         std::vector<PfPart> pf_parts;
         int64_t pf_plan_chunk = 0;   // #2824: the host-aware plan's chunk for prompts longer than o.prefill_chunk (0: none)
+        bool ql_pf_small_lm = false;  // QuantLab pf-smooth: upstream's small-card rule took the layer-major walk (it set STRATA_PREFILL_LAYER_MAJOR)
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
         int64_t pf_fit_tail = -1;     // the tail the auto scan counts (fit_out_rule.hpp): -1 today's floor - 1, 0 after a tail-0 scan
         int64_t pf_fit_small = 0;     // that scan's small_max (0.1.39's chunk): the request path's today's-cut limit after a tail-0 scan
@@ -14092,6 +14096,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                     pf_small_taken = chunk > 0;
 #endif
+                    ql_pf_small_lm = pp.layer_major && chunk > 0;   // (QuantLab pf-smooth: its walk, its own buffers)
                     if (chunk <= 0) {   // the unfused layout's buffers do not fit anywhere: keep the default path as it was
                         strata::prefill::pf_fused_override().store(-1);
                         if (pp.layer_major) {
@@ -14450,7 +14455,15 @@ int main(int argc, char** argv) {
                                  (long long) (borrowed - kept), (long long) borrowed);
             }
         } else {
-            std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
+            // QuantLab (11/18): what is free before them - they are not in the expert cache's sizing (it priced a loan), so
+            // they come out of the VRAM reserve (an RTX 3080 held to 8 GB, reserve 1024, a 1024-token chunk: 97-401 MiB
+            // left with everything loaded)
+            size_t fb_own = 0, tb_own = 0;
+            if (cudaMemGetInfo(&fb_own, &tb_own) != cudaSuccess) { (void) cudaGetLastError(); fb_own = 0; }
+            fb_own = std::min(fb_own, strata::core::device_free_bytes());
+            std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow): a "
+                                 "%lld-token chunk, %lld MiB of VRAM free before them\n",
+                         (long long) o.prefill_chunk, (long long) (fb_own >> 20));
         }
         // A GPU that shares the system RAM (cudaDevAttrIntegrated: the DGX Spark's GB10) with every expert in its cache: the
         // pages the start read from the GGUF are a second copy of the cache's bytes, and CUDA there counts only the RAM the
@@ -14668,6 +14681,97 @@ int main(int argc, char** argv) {
         };
         arm_prompt_helpers();
         mem_mark("the head and the prompt path");
+        // QuantLab pf-smooth (11/17-18; rb 11/30, off by default): a card whose long prompts wait on the experts it streams
+        // reads them layer-major (Prefill::run_layer_major: each layer's experts once per super-chunk of the prompt instead
+        // of once per chunk), the super-chunk's buffers in the request's loan (lend, below: the borrowed region past the
+        // chunk's buffers and the ring's staging slots the walk leaves unused), so the walk takes no VRAM beside the expert
+        // cache: the cache, the K/V and the reserve are sized as for the chunk walk.  On rb it is off unless a gate is set
+        // (engine 1, 11/30):
+        //   STRATA_PREFILL_LM_AUTO_SHARE=x  on when the experts the GPU caches do not hold, streamed over PCIe, take at least
+        //                                   x of one start-up chunk's time (prefill_plan.hpp price()'s estimate; 0.35 before);
+        //   STRATA_PREFILL_LM_AUTO_GIB=G    on a card of at most G GiB whatever the share (12 before);
+        //   STRATA_PREFILL_LM_AUTO_CHUNK=N  on when the start-up chunk is at most N tokens (the 11/17 rule; 0: off).
+        // One GPU with a loan, and when the walk runs this model's experts (Prefill::layer_major_supported).  An explicit
+        // STRATA_PREFILL_LAYER_MAJOR wins (1: the opt-in walk, its own VRAM; 0: off), and so does upstream's small-card rule
+        // when it took the walk (its own buffers; STRATA_PF_SMALL=0 leaves the choice to this one).  Measured on the old
+        // Sync: an RTX 3080 held to 7 GiB, Sync-S, a 19.6K prompt 381 -> 1,607 tok/s; 12 GB, Sync-S, A against B 4 times
+        // each: prefill 1k +25%, 13K +19%, 30K +10%, decode equal.
+        bool pf_lm_auto = false;
+        {
+            const char* lv = std::getenv("STRATA_PREFILL_LAYER_MAJOR");
+            const char* cv = std::getenv("STRATA_PREFILL_LM_AUTO_CHUNK");
+            const char* shv = std::getenv("STRATA_PREFILL_LM_AUTO_SHARE");
+            const char* gv = std::getenv("STRATA_PREFILL_LM_AUTO_GIB");
+            // the start-up chunk (not the host-aware plan's smaller one for a file tier the page cache cannot hold)
+            const int64_t walk_chunk = o.prefill_chunk;
+            double share = -1.0, stream_gib = 0.0, h2d = 12.0;
+            if (pf_parts.size() == 1 && walk_chunk > 0) {
+                const auto& lay = strata::kernels::cpu::expert_layout();
+                uint64_t total = 0;
+                for (int64_t l = 0; l < g.n_layers; ++l) total += lay.layer_bytes(l);
+                const uint64_t gc = (uint64_t) std::max<int64_t>(0, (int64_t) pf_parts[0].cache->bytes());
+                h2d = g_last_h2d_gbps > 0.0 ? g_last_h2d_gbps : 12.0;
+                double toks = 1200.0;   // the plan's compute rate (STRATA_PREFILL_PLAN_TOKS)
+                if (const char* e = std::getenv("STRATA_PREFILL_PLAN_TOKS"); e != nullptr && std::atof(e) > 0.0)
+                    toks = std::atof(e);
+                const double stream_b = total > gc ? (double) (total - gc) : 0.0;
+                stream_gib = stream_b / 1073741824.0;
+                const double stream_s = stream_b / (h2d * 1e9);
+                const double compute_s = (double) walk_chunk / toks;
+                share = stream_s + compute_s > 0.0 ? stream_s / (stream_s + compute_s) : 0.0;
+            }
+            const double min_share = shv != nullptr && shv[0] != '\0' ? std::atof(shv) : 0.0;   // (0: off, the rb default)
+            const double small_gib = gv != nullptr && gv[0] != '\0' ? std::atof(gv) : 0.0;     // (0: off, the rb default)
+            double card_gib = 0.0;
+            {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) card_gib = (double) tb / 1073741824.0;
+                else (void) cudaGetLastError();
+            }
+            const bool small_card = small_gib > 0.0 && card_gib > 0.0 && card_gib <= small_gib + 0.25;
+            const bool by_chunk = cv != nullptr && cv[0] != '\0';
+            const int64_t lm_max_chunk = by_chunk ? (int64_t) std::atoll(cv) : 0;
+            const bool gated = by_chunk || min_share > 0.0 || small_gib > 0.0;
+            char said[200];
+            std::snprintf(said, sizeof said, "a %lld-token chunk streams %.1f GiB at %.1f GB/s, %.0f%% of its time; the card %.1f GiB",
+                          (long long) walk_chunk, stream_gib, h2d, share >= 0.0 ? 100.0 * share : 0.0, card_gib);
+            const bool want = by_chunk ? (lm_max_chunk > 0 && o.prefill_chunk <= lm_max_chunk)
+                                       : (share >= 0.0 && ((min_share > 0.0 && share >= min_share) || small_card));
+            if (!gated) {
+                std::fprintf(stderr, "strata serve: QuantLab pf-smooth: off - prompts read on the chunk walk (%s; "
+                                     "STRATA_PREFILL_LM_AUTO_SHARE / _GIB / _CHUNK turn it on)\n", said);
+            } else if (ql_pf_small_lm) {
+                std::fprintf(stderr, "strata serve: QuantLab pf-smooth: upstream's small-card rule reads prompts layer-major here "
+                                     "(its own VRAM): it decides (%s; STRATA_PF_SMALL=0 leaves it to pf-smooth)\n", said);
+            } else if (lv != nullptr && lv[0] != '\0') {
+                std::fprintf(stderr, "strata serve: QuantLab pf-smooth: STRATA_PREFILL_LAYER_MAJOR=%s decides (%s)\n", lv, said);
+            } else if (want) {
+                std::string why;
+                if (pf_parts.size() != 1) why = "no expert cache to lend from on one GPU";
+                else if (multi_gpu || peer.valid() || !stages.empty()) why = "more than one GPU";
+                else if (o.batch > 1) why = "--batch reads a prompt between the slots' windows";
+                else if (sp.layer_major_supported(why)) pf_lm_auto = true;
+                if (pf_lm_auto && by_chunk)
+                    std::fprintf(stderr, "strata serve: QuantLab pf-smooth: prompts of 2 chunks or more read layer-major (the "
+                                         "start-up chunk is %lld tokens, STRATA_PREFILL_LM_AUTO_CHUNK %lld; %s): each layer's "
+                                         "experts once per super-chunk, its buffers in the prompt's loan (STRATA_PREFILL_LAYER_MAJOR=0: off)\n",
+                                 (long long) o.prefill_chunk, (long long) lm_max_chunk, said);
+                else if (pf_lm_auto)
+                    std::fprintf(stderr, "strata serve: QuantLab pf-smooth: prompts of 2 chunks or more read layer-major (%s; "
+                                         "on from %.0f%%, or on a card of at most %.1f GiB): each layer's experts once per "
+                                         "super-chunk, its buffers in the prompt's loan (STRATA_PREFILL_LAYER_MAJOR=0: off)\n",
+                                 said, 100.0 * min_share, small_gib);
+                else
+                    std::fprintf(stderr, "strata serve: QuantLab pf-smooth: prompts stay on the chunk walk: %s\n", why.c_str());
+            } else if (by_chunk) {
+                std::fprintf(stderr, "strata serve: QuantLab pf-smooth: prompts stay on the chunk walk (the start-up chunk is "
+                                     "%lld tokens, STRATA_PREFILL_LM_AUTO_CHUNK %lld; %s)\n",
+                             (long long) o.prefill_chunk, (long long) lm_max_chunk, said);
+            } else {
+                std::fprintf(stderr, "strata serve: QuantLab pf-smooth: prompts stay on the chunk walk (%s; layer-major "
+                                     "from %.0f%%, or on a card of at most %.1f GiB)\n", said, 100.0 * min_share, small_gib);
+            }
+        }
         // #340: STRATA_SPLIT_SMALL_OWN=S (tokens): on a layer split, every stage that borrows keeps the slots for an
         // S-token chunk's buffers for the whole session (0.1.29's own buffers, carved from the tail of its cache):
         // a request of at most S prompt tokens then lends, streams and refills nothing, a longer one lends (and
@@ -22946,7 +23050,10 @@ int main(int argc, char** argv) {
                     std::atomic<bool>& stop;
                     ~RfJoin() { if (t.joinable()) { stop.store(true); t.join(); } }
                 } rf_join{rf_thread, rf_stop};
-                if (p.cache != nullptr && p.first_now >= 0 && !p.cache->scrub_loan_boundary(p.first_now, e)) return false;
+                // (QuantLab pf-smooth: an owned layout's super-chunk loan starts at lm_first)
+                if (const int32_t scrub_at = p.first_now >= 0 ? p.first_now : p.lent_lm ? p.lm_first : -1;
+                    p.cache != nullptr && scrub_at >= 0 && !p.cache->scrub_loan_boundary(scrub_at, e))
+                    return false;
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
                     strata::core::BlobPart parts[3];
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
@@ -23005,14 +23112,24 @@ int main(int argc, char** argv) {
 #endif
                 p.lent.clear();
                 p.lent_chunk = 0;
+                if (p.lent_lm) {   // QuantLab pf-smooth: the super-chunk lived in the loan - no walk without one
+                    p.lent_lm = false;
+                    p.sp->set_layer_major_auto(false, 0);
+                }
                 return true;
             };
             auto refill_one = [&](PfPart& p, std::string& e) -> bool {
                 if (p.lent.empty()) {
-                    if (p.lent_chunk > 0 && p.cache != nullptr && p.first_now >= 0) {
+                    // (QuantLab pf-smooth: an owned layout's super-chunk loan starts at lm_first)
+                    const int32_t scrub_at = p.first_now >= 0 ? p.first_now : p.lent_lm ? p.lm_first : -1;
+                    if (p.lent_chunk > 0 && p.cache != nullptr && scrub_at >= 0) {
                         const strata::core::OnDevice on(p.dev);
-                        if (!p.cache->scrub_loan_boundary(p.first_now, e) || !p.cache->sync_queued(e)) return false;
+                        if (!p.cache->scrub_loan_boundary(scrub_at, e) || !p.cache->sync_queued(e)) return false;
                         p.lent_chunk = 0;
+                    }
+                    if (p.lent_lm) {
+                        p.lent_lm = false;
+                        p.sp->set_layer_major_auto(false, 0);
                     }
                     return true;
                 }
@@ -23024,6 +23141,9 @@ int main(int argc, char** argv) {
             static const bool refill_serial = std::getenv("STRATA_REFILL_SERIAL") != nullptr;
             auto refill = [&](std::string& e) -> bool {
                 const auto t_rf = Clock::now();
+                // (QuantLab pf-smooth: a super-chunk loan that lent no expert ends here too - no walk in its room after it)
+                for (PfPart& p : pf_parts)
+                    if (p.lent.empty() && p.lent_lm && !refill_one(p, e)) return false;
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
@@ -23104,8 +23224,129 @@ int main(int argc, char** argv) {
                 const int64_t floor_t = Prefill::stream_all_min_tokens();
                 const bool tail_ok = tail_loan_on && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
                                      !o.prefill_head_alias && o.batch <= 1;
+                // QuantLab pf-smooth (11/17; rb 11/30): with pf_lm_auto, a segment of 2 chunks or more reads layer-major.  Its loan
+                // holds the tc-token chunk's buffers and, past them, the super-chunk's (Prefill::layer_major_tail_bytes; the ring
+                // slots the walk leaves unused hold what fits there): the largest super-chunk with its rows in VRAM the lendable
+                // slots allow (fba136787), rows in pinned RAM only when not even 2 chunks fit so.  tc is the chunk walk's chunk up
+                // to 1024, or 512 when that takes fewer super-chunks.  The slots lendable are the auto scan's (at most kAutoLendPct
+                // %, g_lend_keep kept) above the elastic K/V.  Anything else (a short segment, a picture, too few slots) reads in
+                // chunks as before.  A cache too small to lend the chunk's buffers (the prompt path owns them, p.first < 0) lends
+                // slots for the super-chunk alone, at the buffers' own chunk.
+                sp.set_layer_major_auto(false, 0);
+                if (pf_lm_auto && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() && o.batch <= 1 && exact <= 0 &&
+                    !o.prefill_head_alias && req_imgs.empty()) {
+                    PfPart& p = pf_parts[0];
+                    const bool owned = p.first < 0;
+                    const int64_t slots = p.cache->slots();
+                    // the loan ends at the cache's end - or, for an owned layout beside the elastic K/V (whose cells then take the
+                    // top slots, kvg_start(slots)), where the K/V begins: the super-chunk's slots lie just below it
+                    const bool kv_q = kvg.on && kvg.ql && p.cache == &xcache && kvg.lo < kvg.top;
+                    const int64_t end = owned && kv_q ? kvg.lo : slots;
+                    auto bytes_between = [&](int64_t a, int64_t b) -> uint64_t {   // slots [a, b)
+                        return part_bytes(p, (int32_t) a) - (b < slots ? part_bytes(p, (int32_t) b) : 0);
+                    };
+                    int64_t budget = std::max<int64_t>(0, std::min<int64_t>(end - g_lend_keep, kAutoLendPct * slots / 100));
+                    if (!owned && kv_q) budget = std::min<int64_t>(budget, slots - kvg.top);
+                    const uint64_t avail = budget > 0 ? bytes_between(end - budget, end) : 0;
+                    int64_t best_T = 0, best_k = 0;
+                    uint64_t best_need = 0;
+                    bool lm_tried = false;   // a chunk of the prompt's size was priced (the prompt is long enough)
+                    const int64_t t_max = owned ? p.sp->chunk()
+                                                : std::min<int64_t>(std::min<int64_t>(want, o.prefill_chunk), 1024) / 256 * 256;
+                    for (const int64_t tc : {t_max, (int64_t) 512}) {
+                        if (tc < 256 || tc > t_max || tokens < 2 * tc || (tc == 512 && t_max == 512 && best_T == 512)) continue;
+                        if (owned && tc != t_max) continue;
+                        lm_tried = true;
+                        const uint64_t base = owned ? 0 : Prefill::bytes_needed(g, *p.ses, tc, srcp != nullptr) + (1ull << 20);
+                        if (base >= avail) continue;
+                        const uint64_t room = avail - base;
+                        const int64_t target = (tokens + tc - 1) / tc * tc;
+                        int64_t k = 0;
+                        uint64_t need = 0;
+                        // the largest super-chunk with its rows in VRAM (the auto walk's mode, lm_prepare); pinned rows only
+                        // when not even 2 chunks fit so
+                        int64_t sv = target;
+                        while (sv >= 2 * tc && p.sp->layer_major_tail_bytes(sv, tc, true) > room) sv -= tc;
+                        if (sv >= 2 * tc) {
+                            k = (tokens + sv - 1) / sv;
+                            need = base + p.sp->layer_major_tail_bytes(sv, tc, true);
+                        } else {
+                            int64_t s = target;
+                            while (s >= 2 * tc && p.sp->layer_major_tail_bytes(s, tc, false) > room) s -= tc;
+                            if (s < 2 * tc) continue;
+                            k = (tokens + s - 1) / s;
+                            need = base + p.sp->layer_major_tail_bytes(s, tc, false);
+                        }
+                        if (best_T == 0 || k < best_k) { best_T = tc; best_k = k; best_need = need; }
+                    }
+                    if (best_T > 0) {
+                        int64_t need_p = 0;   // the slots below `end` that hold best_need bytes
+                        while (need_p < budget && bytes_between(end - need_p, end) < best_need) ++need_p;
+                        if (bytes_between(end - need_p, end) < best_need) need_p = budget + 1;
+                        const int32_t first = (int32_t) (end - need_p);
+                        if (need_p > 0 && need_p <= budget) {
+                            if (!p.lent.empty() && !(p.lent_lm && p.lent_chunk == best_T && p.lm_first <= first))
+                                if (!refill_one(p, e)) return false;
+                            if (p.lent.empty()) {
+                                const strata::core::OnDevice on(p.dev);
+                                // (a layout carved for a short tail is carved again: the loan was priced at the floor's tail)
+                                if (!owned && (best_T != p.sp->chunk() || first != p.first_now || p.sp->layout_tail() >= 0)) {
+                                    if (!p.sp->relayout(best_T, p.cache->device_slot(first), part_bytes(p, first), e)) return false;
+                                    p.first_now = first;
+                                }
+                                p.lm_first = owned ? first : p.first_now;
+                                p.lm_end = (int32_t) end;
+                                for (int64_t l = p.lb; l < p.le; ++l)
+                                    for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                                        const size_t i = (size_t) (l * g.n_expert + ex);
+                                        if (host_res[i] >= p.lm_first && host_res[i] < p.lm_end) {
+                                            p.lent.emplace_back((int32_t) i, host_res[i]);
+                                            host_res[i] = strata::core::kNotResident;
+                                            any = true;
+                                        }
+                                    }
+                                p.lent_chunk = best_T;
+                                p.lent_lm = true;
+                            }
+                            p.sp->set_layer_major_auto(true, (tokens + best_T - 1) / best_T * best_T,
+                                                       owned ? p.cache->device_slot(p.lm_first) : nullptr,
+                                                       owned ? bytes_between(p.lm_first, p.lm_end) : 0);
+                            seg_lend = p.lent_chunk;
+                            if (any) res_upload();
+                            static int64_t said_T = -1, said_k = -1;
+                            if (said_T != best_T || said_k != best_k) {
+                                said_T = best_T;
+                                said_k = best_k;
+                                std::fprintf(stderr, "strata serve: QuantLab pf-smooth: a %lld-token prompt reads layer-major in "
+                                                     "%lld-token chunks, %lld super-chunk(s); the loan is %lld slots (%.2f GiB) of "
+                                                     "%lld lendable\n", (long long) tokens, (long long) best_T, (long long) best_k,
+                                             (long long) (p.lm_end - p.lm_first),
+                                             (double) bytes_between(p.lm_first, p.lm_end) / 1073741824.0, (long long) budget);
+                            }
+                            if (trace) {
+                                std::fprintf(stderr, "strata trace: lent %lld slots for %lld tokens (layer-major) in %.1f ms\n",
+                                             (long long) p.lent.size(), (long long) tokens,
+                                             std::chrono::duration<double, std::milli>(Clock::now() - t_ln).count());
+                                std::fflush(stderr);
+                            }
+                            return true;
+                        }
+                    }
+                    if (lm_tried) {   // a long prompt the loan cannot take: the chunk walk reads it (said once per figure)
+                        static int64_t said_budget = -1;
+                        if (said_budget != budget) {
+                            said_budget = budget;
+                            std::fprintf(stderr, "strata serve: QuantLab pf-smooth: a %lld-token prompt stays on the chunk walk: the "
+                                                 "%lld lendable slots (%.2f GiB) hold no super-chunk of 2 chunks beside the chunk's "
+                                                 "buffers\n", (long long) tokens, (long long) budget, (double) avail / 1073741824.0);
+                        }
+                    }
+                }
                 for (PfPart& p : pf_parts) {
-                    if (p.first < 0) continue;
+                    if (p.first < 0) {   // (QuantLab pf-smooth: an owned layout's super-chunk loan goes back first)
+                        if (p.lent_lm && !refill_one(p, e)) return false;
+                        continue;
+                    }
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
@@ -23211,6 +23452,7 @@ int main(int argc, char** argv) {
                             }
                         }
                     p.lent_chunk = want_p;
+                    p.lent_lm = false;   // (QuantLab pf-smooth: a chunk loan)
                 }
                 for (const PfPart& p : pf_parts)
                     if (p.first >= 0) seg_lend = std::max(seg_lend, p.lent_chunk);

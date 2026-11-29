@@ -54,6 +54,13 @@ struct ExpertLayout {
         return layer_mixed(layer) && !cls_fmt[(size_t) layer].empty() && cls_fmt[(size_t) layer][0].gu_type >= 182 &&
                cls_fmt[(size_t) layer][0].gu_type <= 194;
     }
+    /// QuantLab (11/29): whether the layer's experts are Sync's R1Q2 / bih3 types (182..194): one format, or the per-expert K classes
+    bool layer_sync(int64_t layer) const {
+        if (!native || layer < 0 || layer >= (int64_t) fmt.size()) return false;
+        if (layer_mixed(layer)) return layer_bih3(layer);
+        const NativeFmt& f = fmt[(size_t) layer];
+        return f.gu_type >= 182 && f.gu_type <= 194 && f.d_type >= 182 && f.d_type <= 194;
+    }
     size_t eidx(int64_t layer, int64_t expert) const { return (size_t) layer * (size_t) n_expert + (size_t) expert; }
     uint64_t blob_offset(int64_t layer, int64_t expert) const {
         if (layer_mixed(layer)) return eoff[eidx(layer, expert)];
