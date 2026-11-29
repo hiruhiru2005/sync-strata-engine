@@ -25583,7 +25583,7 @@ int main(int argc, char** argv) {
                 asw_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
                 dt_adapt_wait += asw_wait_ms;
                 if (ql_swap_timing_on()) {
-                    ql_sw_st0 = ajob ? (int) astate : -1;
+                    ql_sw_st0 = ajob ? (int) (AState) astate : -1;   // (11/30: astate is a box now - STRATA_QL_DMA_ADMIT)
                     ql_sw_busy0 = ql_sw_busy();
                 }
                 if (hist_n > 0) {
