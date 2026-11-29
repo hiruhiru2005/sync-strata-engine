@@ -1215,7 +1215,8 @@ struct SwapHome {
 // QuantLab (11/29) STRATA_QL_DYN_FLEX=1: the flexible ring is ticked from the same places as RAM_ELASTIC (FileExpertSource::ql_el_tick
 // calls dyn_flex_tick first), so a start with STRATA_QL_RAM_ELASTIC=0 still grows and shrinks its ring
 static bool ql_dyn_flex_env() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_QL_DYN_FLEX"); return e != nullptr && e[0] == '1'; }();
+    // (11/30, the person: on by default; STRATA_QL_DYN_FLEX=0 turns it off)
+    static const bool v = [] { const char* e = std::getenv("STRATA_QL_DYN_FLEX"); return e == nullptr || e[0] != '0'; }();
     return v;
 }
 static bool ql_ram_elastic_env() {
@@ -10158,7 +10159,10 @@ int main(int argc, char** argv) {
         // verify buffers, CUDA graph captures) came out of the reserve, so a card ended under the reserve it was asked
         // to keep. On Windows WDDM discrete GPUs, price kWddmLateAllocMib (384 MiB) so post-load free VRAM stays above
         // the WDDM floor after all late allocations and graph captures.
-        const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+        // QuantLab (11/30, the person: the upstream rule that shrinks the seats goes): nothing is priced for what the load allocates after
+        // the cache, as before the rebase (4a88d76d3 and 0.1.4 ran with STRATA_DEFAULTS=026, whose price is 0).  Upstream (6e45f7fbd):
+        // strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib) - 192 MiB under WDDM.
+        const int64_t late_mib = 0;
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
@@ -10415,10 +10419,11 @@ int main(int argc, char** argv) {
         // held one slot fewer than asked (--expert-cache 1: none)
         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
         uint64_t used = 0;
-        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
-                                 (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
+        // QuantLab (11/30): as before the rebase (4a88d76d3) - the reserve and the second verifier are kept, and the auto sizing's count
+        // is the cap (upstream 53f59c064 also kept the post-cache price out, and 4414c2988 let an auto cache take all the room left)
+        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first;
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
-        const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
+        const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         // QuantLab v6: a mixed layer's experts differ in size, and the profile fill puts pair i in slot i and never moves
         // it (no eviction; the adaptive swaps are off with a mixed pack), so slot i is sized for pair i's own blob - not
         // the layer's largest - and the same VRAM holds about twice the experts of a layer with K13 experts in it.
@@ -10634,12 +10639,14 @@ int main(int argc, char** argv) {
             free_b = strata::core::device_free_bytes(); (void) total_b;
             // #6128: include mtp_bind, owned prefill buffers, and unpriced late allocations (cuBLAS, verify, graph
             // capture) in `want` so shrinking stops ONLY when post-load free VRAM stays >= vram_reserve_mib!
-            const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first + post_cache_extra_b;
+            // QuantLab (11/30): as before the rebase (4a88d76d3): the reserve and the second verifier only (upstream 53f59c064 added
+            // post_cache_extra_b - the draft head, the prompt buffers and the late price - and shrank the cache to keep them free too)
+            const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first;
             // 32 MiB under WDDM (0 before 0.2.21): the slot count rounds down, so the free figure after the write is a few MiB under `want` by
             // construction (902 against 904 MiB on the RTX 5070), and a shortage of 2 MiB then took a 64 MiB margin plus a re-write of the cache
-            const int64_t slack = wddm_discrete ? (32ll << 20) : (64ll << 20);
+            const int64_t slack = 64ll << 20;   // QuantLab (11/30): 64 MiB as before the rebase (upstream: 32 under WDDM)
             g_cache_free_after_write_mib.store((int64_t) (free_b >> 20));
-            g_cache_priced_bound_mib.store((pipe_first + post_cache_extra_b - post_cache_late_b) >> 20);
+            g_cache_priced_bound_mib.store(pipe_first >> 20);   // QuantLab (11/30): what `want` keeps besides the reserve
             g_cache_priced_late_mib.store(post_cache_late_b >> 20);
             if ((int64_t) free_b >= want - slack) break;
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
@@ -10650,7 +10657,7 @@ int main(int argc, char** argv) {
             const int64_t keep_bytes = xcache.bytes() - give;
             std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (need %lld MiB: reserve %d MiB + %lld MiB post-cache); "
                                  "shrinking the expert cache\n", (long long) (free_b >> 20), (long long) (want >> 20),
-                         o.vram_reserve_mib, (long long) ((pipe_first + post_cache_extra_b) >> 20));
+                         o.vram_reserve_mib, (long long) (pipe_first >> 20));
             xcache.close();
             if (!shrink_to(keep_bytes)) break;
         }
@@ -17058,11 +17065,11 @@ int main(int argc, char** argv) {
                 left.store((int64_t) q.size(), std::memory_order_release);
             }
             void pump() {   // a step's share: up to `budget` bytes, at least one copy; a home's mark goes with the copies before it
-                // QuantLab (11/29) STRATA_QL_SWAP_PACE_PROMPT_KB=N (unset: as the decode): the share while a prompt part goes through the
+                // QuantLab (11/29) STRATA_QL_SWAP_PACE_PROMPT_KB=N (unset: 2048 since 11/30, the person; a negative N: as the decode): the share while a prompt part goes through the
                 // windows - bp8-2237: 8192 KiB a step made the 75-98 token prompts 5-11% slower (their own PCIe copies queued behind the
                 // paced ones on the one copy engine: 'queued behind' 55-76 at 2048 against 1,600-1,950 at 8192, the drains fewer, not more)
                 // while the decode after them was faster.  0: nothing goes out during the prompt's windows (it waits for the decode)
-                static const long prompt_kb = [] { const char* v = std::getenv("STRATA_QL_SWAP_PACE_PROMPT_KB"); return v != nullptr ? std::atol(v) : -1L; }();
+                static const long prompt_kb = [] { const char* v = std::getenv("STRATA_QL_SWAP_PACE_PROMPT_KB"); return v != nullptr ? std::atol(v) : 2048L; }();
                 const size_t cap = prompt_kb >= 0 && g_ql_prompt_windows.load(std::memory_order_relaxed) ? (size_t) prompt_kb * 1024 : budget;
                 std::lock_guard<std::mutex> lk(mu);
                 if (cap == 0) { ++pumps; return; }

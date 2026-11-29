@@ -2723,7 +2723,7 @@ void FileExpertSource::dyn_init() {
     const char* v = std::getenv("STRATA_QL_DYN_TIER_GIB");
     const double gib = v != nullptr ? std::atof(v) : 0.0;
     // QuantLab (11/29) STRATA_QL_DYN_FLEX=1: the ring follows the available RAM (STRATA_QL_DYN_TIER_GIB, when > 0, is its first size)
-    static const bool flex_env = [] { const char* e = std::getenv("STRATA_QL_DYN_FLEX"); return e != nullptr && e[0] == '1'; }();
+    static const bool flex_env = [] { const char* e = std::getenv("STRATA_QL_DYN_FLEX"); return e == nullptr || e[0] != '0'; }();   // (11/30: on by default, =0 off)
     if (flex_env && n_layers_ > 0 && n_expert_ > 0) {
         if (!dyn_flex_init(gib > 0.0 ? (uint64_t) (gib * 1073741824.0) : 0))
             std::fprintf(stderr, "strata: ql dyn tier flex: off (no file tier to keep, or the address range could not be reserved)\n");
@@ -3054,7 +3054,7 @@ void FileExpertSource::publish_stage(size_t v, int64_t layer, bool ok, double us
     static const bool dyn_env = [] {
         const char* e = std::getenv("STRATA_QL_DYN_TIER_GIB");
         const char* x = std::getenv("STRATA_QL_DYN_FLEX");
-        return (e != nullptr && std::atof(e) > 0) || (x != nullptr && x[0] == '1');
+        return (e != nullptr && std::atof(e) > 0) || (x == nullptr || x[0] != '0');   // (11/30: STRATA_QL_DYN_FLEX on by default)
     }();
     // QuantLab (11/29) STRATA_QL_DYN_PREFILL=0: a prompt's chunked reads (not tl_decode) do not go into the ring - they stream every expert
     // outside VRAM once a chunk and push the decode's own experts out (bext-2204: 1,000-2,500 skipped, the 390-token prompt 0.3-1.0 s
