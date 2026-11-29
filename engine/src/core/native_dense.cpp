@@ -114,6 +114,75 @@ bool hc_q8_inject_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_INJECT"); return v && v[0] == '1'; }();
     return on;
 }
+// QuantLab (11/9; complete build 11/30) STRATA_QL_HC_I8: Sync's int8 hyper-connection read (dp4a) in place of upstream's Q8_0 read
+// (STRATA_HC_Q8_TC on sm_80+).  The down / up Q8_0 copies are kept as the load makes them (ql_hc_i8_note) and, once every one is
+// loaded, repacked for the int8 read (fused_gr_q8_split) when it runs (ql_hc_i8_finish).  "1" on, "0" off (upstream's read), unset:
+// timed at the start on this card (fused_gr_hc_i8_tune: STRATA_MMVQ_TUNE's manner; the owner 11/30: the tensor cores' speed differs
+// by GPU), on CUDA and HIP alike.  Never with the Q8_0 inject rows (that read takes the bf16 ones) or another compiled geometry.
+// 0 off, 1 on, 2 timed
+static std::string g_ql_hc_i8_why;
+int ql_hc_i8_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_QL_HC_I8");
+        const bool forced = v != nullptr && v[0] == '1';
+        if (v != nullptr && v[0] == '0') { g_ql_hc_i8_why = "STRATA_QL_HC_I8=0"; return 0; }
+        const char* qi = std::getenv("STRATA_HC_Q8_INJECT");
+        if (qi != nullptr && qi[0] == '1') {
+            g_ql_hc_i8_why = "it does not take STRATA_HC_Q8_INJECT=1";
+            if (forced) std::fprintf(stderr, "strata: STRATA_QL_HC_I8 is off: it does not take STRATA_HC_Q8_INJECT=1\n");
+            return 0;
+        }
+        if (!strata::kernels::fused_gr_i8_supported()) { g_ql_hc_i8_why = "not this build's geometry"; return 0; }
+        return forced ? 1 : 2;
+    }();
+    return mode;
+}
+struct QlHcI8Item { std::string name; void* p; uint64_t bytes; };
+// a down / up copy as the load made it (the inject rows keep the Q8_0 layout: not noted)
+void ql_hc_i8_note(std::vector<QlHcI8Item>& items, const std::string& name, void* p, uint64_t bytes) {
+    if (ql_hc_i8_mode() == 0 || name.ends_with("_inject.weight")) return;
+    if (!(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) return;
+    items.push_back({name, p, bytes});
+}
+// every copy loaded: time the two reads (mode 2), and repack them all for the int8 read when it runs.  `report` gets the start-up line.
+bool ql_hc_i8_finish(const std::vector<QlHcI8Item>& items, uint64_t& count, std::string& report, std::string& err) {
+    if (items.empty()) return true;
+    bool use = ql_hc_i8_mode() == 1;
+    if (ql_hc_i8_mode() == 2) {
+        // the (down, up) pairs: the same name but for "down" / "up" (blk.N.hc_attn_, blk.N.hc_ffn_, output_hc_)
+        std::map<std::string, std::pair<const uint8_t*, const uint8_t*>> pr;
+        for (const QlHcI8Item& it : items) {
+            const bool down = it.name.ends_with("_down.weight");
+            const std::string key = it.name.substr(0, it.name.size() - (down ? 11 : 9));
+            (down ? pr[key].first : pr[key].second) = (const uint8_t*) it.p;
+        }
+        std::vector<const uint8_t*> ds, us;
+        for (const auto& [key, pq] : pr)
+            if (pq.first != nullptr && pq.second != nullptr) { ds.push_back(pq.first); us.push_back(pq.second); }
+        char line[768] = {};
+        use = strata::kernels::fused_gr_hc_i8_tune(ds.data(), us.data(), (int) ds.size(), line, (int) sizeof line);
+        report = line;
+    }
+    if (!use) {
+        if (report.empty()) report = "strata: QuantLab: HC: upstream's Q8_0 read (" + g_ql_hc_i8_why + ")\n";
+        return true;
+    }
+    for (const QlHcI8Item& it : items) {
+        if (!strata::kernels::fused_gr_q8_split((uint8_t*) it.p, (int64_t) (it.bytes / 34), nullptr)) {
+            err = "native dense (STRATA_QL_HC_I8): repacking " + it.name + " failed";
+            return false;
+        }
+        ++count;
+    }
+    strata::kernels::fused_gr_set_q8_i8(1);
+    if (report.empty()) {
+        char line[256];
+        std::snprintf(line, sizeof line, "strata: QuantLab: HC: Sync's int8 read (STRATA_QL_HC_I8=1, dp4a, STRATA_QL_HC_BW=%d; not timed)\n",
+                      strata::kernels::fused_gr_hc_bw_mode());
+        report = line;
+    }
+    return true;
+}
 bool hc_q8_name(const std::string& name) {
     if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;   // S25: the final mixer too
     if (name.rfind("blk.", 0) != 0) return false;
@@ -491,6 +560,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
+        uint64_t ql_i8_count = 0;   // QuantLab STRATA_QL_HC_I8: down / up copies repacked
+        std::vector<QlHcI8Item> ql_i8_items;   // ... and the copies as the load makes them (repacked at the end, when the int8 read runs)
         std::vector<uint64_t> per_layer;
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
@@ -715,6 +786,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     hc_q8_bytes += bytes;
                     allocated += alloc_bytes(bytes);
                     strata::core::manifest::instance().tensors("dense_hc_q8_copy", f32_inject ? "F32->Q8_0" : "Q8_0", 1, bytes);
+                    ql_hc_i8_note(ql_i8_items, tensor.name, p, bytes);
                 }
         }
         if (hc_q8_env()) {
@@ -745,6 +817,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 } else {
                     strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) ref.data, (uint8_t*) p, (int64_t) nb, nullptr);
                 }
+                ql_hc_i8_note(ql_i8_items, name, p, bytes);
                 ref.hc_q8 = p;
                 hc_q8_bytes += bytes;
                 allocated += alloc_bytes(bytes);
@@ -754,6 +827,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
             }
         }
+        std::string ql_i8_report;   // QuantLab (complete build, 11/30) STRATA_QL_HC_I8: timed (unset) and repacked here
+        if (!ql_hc_i8_finish(ql_i8_items, ql_i8_count, ql_i8_report, err)) return false;
         if (hc_q8_env()) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use
             uint64_t elems = 0;
             for (const auto& [name, ref] : table.table_)
@@ -822,6 +897,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (hc_q8_env())
             std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
                          (double) hc_q8_bytes / 1073741824.0);
+        // QuantLab (complete build, 11/30): which hyper-connection Q8_0 read runs ("HC: <the read> - timed ...")
+        if (!ql_i8_report.empty()) std::fputs(ql_i8_report.c_str(), stderr);
+        if (ql_i8_count > 0)
+            std::fprintf(stderr, "strata: QuantLab: HC: %llu down / up projections repacked for the int8 read\n", (unsigned long long) ql_i8_count);
         return true;
     } catch (const std::exception& error) {
         err = std::string("native dense: ") + error.what();

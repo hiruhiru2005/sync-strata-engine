@@ -118,6 +118,9 @@ bool card_free(size_t& out);
 #define cudaMemsetAsync hipMemsetAsync
 // QuantLab (11/29): iq_kernels.cu's TQ decode kernels size their grids by the resident blocks (HIP has the same template form)
 #define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
+// QuantLab (11/16): STRATA_QL_HC_BW_INFO's register / shared-memory report (src/kernels/cuda/fused_gr.cu)
+#define cudaFuncAttributes hipFuncAttributes
+#define cudaFuncGetAttributes hipFuncGetAttributes
 #define cudaPeekAtLastError hipPeekAtLastError
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
 #define cudaSetDevice hipSetDevice

@@ -62,6 +62,27 @@ void fused_gr_read(const FusedGrArgs& a, void* stream);
 /// The inverse for a path with no Q8 kernel: bf16 (round to nearest even) of d * q for `n_blocks` Q8_0 blocks.
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream);
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream);
+/// QuantLab (11/9) STRATA_QL_HC_I8: the Q8_0 read with int8 activations (dp4a; output-changing).  fused_gr_q8_split
+/// repacks one Q8_0 matrix in place (every block's 32 codes, then every fp16 scale: the same bytes); once every hc_q8
+/// down / up matrix is repacked, fused_gr_set_q8_i8(1) makes fused_gr_read_multi's Q8_0 read and fused_gr_dequant_q8_0
+/// take that layout.  The inject rows stay bf16 (not with STRATA_HC_Q8_INJECT); the read writes no q8_1 image.
+/// (complete build, 11/30) The default on a CUDA card of compute capability 8.0 or newer (native_dense.cpp ql_hc_i8_env:
+/// faster than upstream's STRATA_HC_Q8_TC read in the kernel-only comparison); false from fused_gr_q8_split when
+/// fused_gr_i8_supported() is (another compiled geometry).
+bool fused_gr_q8_split(uint8_t* q8, int64_t n_blocks, void* stream);
+void fused_gr_set_q8_i8(int on);
+int fused_gr_q8_i8();
+bool fused_gr_i8_supported();
+/// (complete build, 11/30) STRATA_QL_HC_I8 unset: times Sync's int8 read against upstream's Q8_0 read on the current device
+/// over `n` (down, up) pairs in the Q8_0 layout (STRATA_MMVQ_TUNE's manner: cold reads, T 1 / 2 / 4 / 8, upstream's kept
+/// unless the int8 one is 3% and 0.3 us faster); true = take the int8 read.  One report line into `report`.  Before
+/// any graph capture; it does not repack the pairs (the caller does, when it returns true).
+bool fused_gr_hc_i8_tune(const uint8_t* const* downs, const uint8_t* const* ups, int n, char* report, int report_cap);
+/// QuantLab (11/13) STRATA_QL_HC_BW=1..6 (CUDA; HIP builds them too): the int8 read above, bitwise the same outputs for
+/// =1 / =2 (loads hoisted; down and up as one kernel), =4 the down kernel prefetching the up weights (unset = 4 since
+/// 11/30), =0 the plain int8 kernels.  The bench's switch: mode -1 = the environment, up_warps 0 = STRATA_QL_HC_BW_UPW.
+void fused_gr_set_hc_bw(int mode, int up_warps = 0);
+int fused_gr_hc_bw_mode();
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
