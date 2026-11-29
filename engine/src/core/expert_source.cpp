@@ -8676,17 +8676,22 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const uint8_t* ec = mixed ? lay.ecls.data() + lay.eidx(d.layers, 0) : nullptr;
             int32_t vtaken[64];
             int nvt = 0;
+            // the seats that may be given, least-routed first, listed once a layer (engine 2, 03:4x): resident, not routed in this
+            // window, not pinned, with a RAM place (E1).  A split window plans its group A before its group B at each layer
+            // (record_window, verify.cpp): B then reads the given seat's expert and the admitted one as misses.
+            thread_local std::vector<int32_t> vicv;
+            vicv.clear();
+            for (int32_t c = 0; c < (int32_t) d.n_expert; ++c)
+                if (d.res_mut[lb + (size_t) c] >= 0 && d.fetch_mark[(size_t) c] == 0 &&
+                    !(d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) c] != 0) && d.src->in_ram(d.layers, c))
+                    vicv.push_back(c);
+            std::stable_sort(vicv.begin(), vicv.end(), [&](int32_t a, int32_t b) { return use[a] < use[b]; });
             for (int j = 0; j < nc; ++j) {
                 const int q = cq[j];
                 const int32_t e = ids[pcie_i0[q]];
                 int32_t v = -1;
-                for (int32_t c = 0; c < (int32_t) d.n_expert; ++c) {
-                    if (d.res_mut[lb + (size_t) c] < 0 || d.fetch_mark[(size_t) c] != 0 || (ec != nullptr && ec[c] != ec[e]) ||
-                        (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) c] != 0)) continue;
-                    if (v >= 0 && use[c] >= use[v]) continue;
-                    if (!d.src->in_ram(d.layers, c)) continue;   // E1
-                    v = c;
-                }
+                for (const int32_t c : vicv)
+                    if (d.fetch_mark[(size_t) c] == 0 && (ec == nullptr || ec[c] == ec[e])) { v = c; break; }
                 if (v < 0) continue;
                 if (use[e] < use[v] + d.fetch_margin) {
                     if (mixed) continue;   // (the victims are per class, not sorted against the list)
