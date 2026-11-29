@@ -156,6 +156,26 @@ endmacro()
 
 # the prompt kernels' tests: the fused experts' (linked to ${_strata_pf_tests_lib})
 macro(strata_cuda_prompt_tests)
+    # QuantLab (C2, 11/29): Sync's R1Q2 / bih3 classes on the fused experts against the CPU reference written from the formats - the same
+    # source as HIP's hip_b3_fused_parity (cmake/backends/hip.cmake has the cases).  With STRATA_BUILD_TESTS it is part of the suite (built
+    # with ALL, so ctest finds it).  Without (the distribution build keeps the tests off) it is not in ALL: built on demand
+    # (--target b3_fused_parity) after a change to the bih3 kernels; run it with STRATA_PF_FUSED=1 STRATA_PF_FUSED_TQ=1
+    if(NOT _strata_cuda_below75)
+      if(STRATA_BUILD_TESTS)
+        add_executable(b3_fused_parity tests/cuda/b3_fused_parity.cu)
+      else()
+        add_executable(b3_fused_parity EXCLUDE_FROM_ALL tests/cuda/b3_fused_parity.cu)
+      endif()
+      target_link_libraries(b3_fused_parity PRIVATE ${_strata_pf_tests_lib} ${_strata_gpu_runtime_target})
+      if(STRATA_BUILD_TESTS)
+        foreach(_b3 "6 7 12 14 1 300" "2 3 11 13 1 300" "8 8 14 14 1 300" "6 7 12 14 0 300" "4 5 9 10 1 2048")
+          string(REPLACE " " "_" _b3n "${_b3}")
+          separate_arguments(_b3a NATIVE_COMMAND "${_b3}")
+          add_test(NAME b3_fused_parity_${_b3n} COMMAND b3_fused_parity ${_b3a})
+          set_tests_properties(b3_fused_parity_${_b3n} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "STRATA_PF_FUSED=1;STRATA_PF_FUSED_TQ=1")
+        endforeach()
+      endif()
+    endif()
     if(STRATA_BUILD_TESTS)
       # P4-SPLIT: the engine and Strata's prompt library hold none of llama.cpp's MMQ (names in the bytes, nm, cuobjdump; tools/check_no_mmq.py)
       # The cuobjdump look is named, so a device look that did not run fails the test (exit 3, "NOT RUN (<why>)" in its output).  Each tool
