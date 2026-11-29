@@ -67,14 +67,6 @@ bool h11p_takes_pair(int gu_type, int d_type);
 /// sqrt(128) per 128 features; signs nullptr = identity, else n_ff values on the device) and quantized into `ha` before the down product
 /// rewrites the row.  Off by default; set_down_rotation(false, nullptr) after the layer.
 void set_down_rotation(bool on, const float* signs);
-/// (QuantLab, F2) a per-expert K layer's batch in three steps, so that a folded down's H rows are rotated once a batch and not once per K
-/// class: set_b3_step(1) - a class's experts_native launches its gate/up only; rot_quant_h_batch - the rows of the batch's experts that
-/// have a blob in `b` (every class's), rotated and quantized into `ha` as experts_native does; set_b3_step(2) - a class's experts_native
-/// launches its down only; set_b3_step(0) after the batch (the default: one call does gate/up, its own rows' rotation and the down).
-/// b3_steps_ok(): the launches of this device read the step (not the WideBatch ones).  The same bits as one call a class.
-void set_b3_step(int step);
-bool b3_steps_ok();
-void rot_quant_h_batch(const Batch& b, int n_expert, int64_t n, const void* scratch, void* ha, float* dm, void* stream);
 /// (CUDA) the same rotation in place on `rows` FP32 rows of `cols` values (a multiple of 128), on `stream`: a folded gate/up's input before
 /// quantize_act_native, or (tests) MMQ's H.
 void hadamard128_rows(float* x, int64_t rows, int64_t cols, const float* signs, void* stream);

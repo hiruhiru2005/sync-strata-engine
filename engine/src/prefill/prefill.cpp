@@ -206,9 +206,6 @@ bool dm_f16_used() { return false; }
 void experts_native(const WideBatch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
 void set_down_rotation(bool, const float*) {}
-void set_b3_step(int) {}
-bool b3_steps_ok() { return false; }
-void rot_quant_h_batch(const Batch&, int, int64_t, const void*, void*, float*, void*) {}
 bool p1a_wanted() { return false; }
 void p1a_input(const void*, size_t) {}
 bool p1a_used() { return false; }
@@ -1709,6 +1706,11 @@ struct Prefill::Impl {
     int32_t* ident_table = nullptr;
     cudaStream_t kv_copy = nullptr;
     cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
+    // QuantLab ((2b), 11/29): a per-expert K layer's class launches side by side - three streams beside cs (cs is lane 0), the event
+    // they start behind and one join event a stream.  Made at the first batch that holds two classes, kept for the module's life.
+    cudaStream_t b3_lane[3] = {};
+    cudaEvent_t b3_fork = nullptr, b3_join[3] = {};
+    bool b3_lanes_tried = false, b3_lanes_ok = false;
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
     float* hand[2] = {};
@@ -1866,6 +1868,11 @@ void Prefill::release() {
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
+    for (int i = 0; i < 3; ++i) {   // ((2b)) the class lanes
+        if (impl_->b3_lane[i]) { (void) cudaStreamSynchronize(impl_->b3_lane[i]); (void) cudaStreamDestroy(impl_->b3_lane[i]); }
+        if (impl_->b3_join[i]) (void) cudaEventDestroy(impl_->b3_join[i]);
+    }
+    if (impl_->b3_fork) (void) cudaEventDestroy(impl_->b3_fork);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
@@ -5870,31 +5877,67 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     // tables, the int8 rows, H and Dm are the layer's, as for one format.
                                     const auto& cls = lay.cls_fmt[(size_t) l];
                                     const uint8_t* ecls = lay.ecls.data() + lay.eidx(l, 0);
-                                    // (F2) a folded down: the batch in three steps - every class's gate/up (step 1), the batch's H rows rotated
-                                    // once, every class's down (step 2).  One call a class rotated through the whole batch's rows once per class
-                                    // (about seven launches a batch on Sync-S against upstream's one: +1.7 s on a 32K prompt, RTX 3080).  The
-                                    // same kernels on the same rows: the same bits.  No folded down, or WideBatch launches: one call a class.
-                                    const bool steps = had_d && fused::b3_steps_ok();
-                                    for (int step = steps ? 1 : 0; step <= (steps ? 2 : 0); ++step) {
-                                        if (steps) fused::set_b3_step(step);
-                                        if (step == 2) fused::rot_quant_h_batch(b, (int) m.g->n_expert, T * K, m.GU, m.H, m.Dm, m.cs);
-                                        for (size_t c = 0; c < cls.size(); ++c) {
-                                            fused::Batch bc;
-                                            bc.e0 = b.e0;
-                                            bc.e1 = b.e1;
-                                            bool any = false;
-                                            for (int32_t x = b.e0; x < b.e1; ++x)
-                                                if ((size_t) ecls[x] == c && b.blob[x - b.e0] != nullptr) {
-                                                    bc.blob[x - b.e0] = b.blob[x - b.e0];
-                                                    any = true;
-                                                }
-                                            if (!any) continue;
-                                            fused::experts_native(bc, ql_native_geom(cls[c]), (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
-                                                                  m.Dm, m.cs);
-                                            dm16_used = fused::dm_f16_used();
-                                        }
+                                    // ((2b), 11/29) the classes' chains (gate/up, the class's own rows' rotation, down) side by side: on cs and
+                                    // three streams beside it, the classes dealt round.  A class's launch has few items a block, so its time
+                                    // is its longest block's (two or three items where one launch of the whole batch runs its blocks full);
+                                    // one after another the classes cost about seven such tails a batch.  Side by side a class's idle blocks'
+                                    // places go to another class's items.  A 32K prompt on the RTX 3080 (Sync-S, the phase clocks): the gemm
+                                    // phase 5.90 s against 8.59 s one after another (upstream's one launch a batch on Gyro-S: 3.74 s); three
+                                    // streams and seven gave the same, one 6.44 s.  Every class reads and writes its own experts' rows only
+                                    // (H / Dm), so the order between classes does not change a bit.  cs waits for every lane before anything
+                                    // after the batch's experts: its results are read and its blobs' slots released (the `used` events below)
+                                    // behind the joins.  STRATA_QL_B3_LANES=0 (a research switch): one after another on cs.
+                                    static const bool b3_lanes_on = [] { const char* v = std::getenv("STRATA_QL_B3_LANES"); return v == nullptr || std::atoi(v) != 0; }();
+                                    int n_cls_b = 0;   // the classes this batch holds
+                                    for (size_t c = 0; c < cls.size(); ++c)
+                                        for (int32_t x = b.e0; x < b.e1; ++x)
+                                            if ((size_t) ecls[x] == c && b.blob[x - b.e0] != nullptr) { ++n_cls_b; break; }
+                                    bool lanes = b3_lanes_on && n_cls_b > 1;
+                                    if (lanes && !m.b3_lanes_tried) {
+                                        m.b3_lanes_tried = true;
+                                        bool ok = cudaEventCreateWithFlags(&m.b3_fork, cudaEventDisableTiming) == cudaSuccess;
+                                        for (int i = 0; ok && i < 3; ++i)
+                                            ok = cudaStreamCreateWithFlags(&m.b3_lane[i], cudaStreamNonBlocking) == cudaSuccess &&
+                                                 cudaEventCreateWithFlags(&m.b3_join[i], cudaEventDisableTiming) == cudaSuccess;
+                                        if (!ok) (void) cudaGetLastError();   // (no lanes: one after another on cs, as before)
+                                        m.b3_lanes_ok = ok;
                                     }
-                                    if (steps) fused::set_b3_step(0);
+                                    lanes = lanes && m.b3_lanes_ok;
+                                    if (lanes && cudaEventRecord(m.b3_fork, m.cs) != cudaSuccess) { (void) cudaGetLastError(); lanes = false; }   // (what the classes read is behind it)
+                                    unsigned lane_used = 0;
+                                    int n_put = 0;
+                                    for (size_t c = 0; c < cls.size(); ++c) {
+                                        fused::Batch bc;
+                                        bc.e0 = b.e0;
+                                        bc.e1 = b.e1;
+                                        bool any = false;
+                                        for (int32_t x = b.e0; x < b.e1; ++x)
+                                            if ((size_t) ecls[x] == c && b.blob[x - b.e0] != nullptr) {
+                                                bc.blob[x - b.e0] = b.blob[x - b.e0];
+                                                any = true;
+                                            }
+                                        if (!any) continue;
+                                        cudaStream_t st = m.cs;
+                                        const int lane = lanes ? n_put++ % 4 : 0;   // lane 0: cs itself
+                                        if (lane > 0) {
+                                            st = m.b3_lane[lane - 1];
+                                            if (((lane_used >> lane) & 1u) == 0) {
+                                                if (cudaStreamWaitEvent(st, m.b3_fork, 0) != cudaSuccess) { (void) cudaGetLastError(); st = m.cs; }
+                                                else lane_used |= 1u << lane;
+                                            }
+                                        }
+                                        fused::experts_native(bc, ql_native_geom(cls[c]), (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                              m.Dm, st);
+                                        dm16_used = fused::dm_f16_used();
+                                    }
+                                    for (int lane = 1; lane < 4; ++lane)   // cs goes on behind every lane's launches
+                                        if ((lane_used >> lane) & 1u) {
+                                            if (cudaEventRecord(m.b3_join[lane - 1], m.b3_lane[lane - 1]) != cudaSuccess ||
+                                                cudaStreamWaitEvent(m.cs, m.b3_join[lane - 1], 0) != cudaSuccess) {
+                                                (void) cudaGetLastError();
+                                                (void) cudaStreamSynchronize(m.b3_lane[lane - 1]);   // (the join could not be queued: wait here)
+                                            }
+                                        }
                                 } else if (wb) {
                                     wb->e0 = b.e0;
                                     wb->e1 = b.e1;

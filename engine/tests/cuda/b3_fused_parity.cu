@@ -5,13 +5,11 @@
 // states (step t = the 16 stream bits from bit (31 - t) K, circular), the bih3 points (round_half_even(sum / 4) - 96, scale d / 32), the
 // kernels' int8 activations (round to nearest even of v 127 / amax, d = amax / 127), SwiGLU, the folded down's rotation (H_128 signs, 1 /
 // sqrt(128)) and H's int8.  The int32 dots are exact on both sides; the sums are taken in double here.
-//   STRATA_PF_FUSED_TQ=1 b3_fused_parity [kgA kdA kgB kdB [rotate [tokens [steps]]]]      exit 0 = within tolerance, 77 = not set up here
-// steps 1 (F2): the batch as prefill.cpp runs a folded layer's - both classes' gate/up, the batch's H rows rotated once, both classes' down
-// (fused::set_b3_step / rot_quant_h_batch); 0 (the default): one call a class.  The same numbers either way.
-// merge 1 (a ninth argument; only when both classes have the same K pair): all four experts in one call, as one class - its time a layer
-// against the two-call run of the same K pair is what splitting a batch into class launches costs.
-// par 1 (a tenth argument): each class's launches on a stream of its own, forked from the run's stream and joined into it by events (with
-// steps: the gate/ups side by side, the rotation on the run's stream after the join, the downs side by side) - (2b)'s form.  Same numbers.
+//   STRATA_PF_FUSED_TQ=1 b3_fused_parity [kgA kdA kgB kdB [rotate [tokens [merge [par]]]]]      exit 0 = within tolerance, 77 = not set up here
+// merge 1 (only when both classes have the same K pair): all four experts in one call, as one class - its time a layer against the
+// two-call run of the same K pair is what splitting a batch into class launches costs.
+// par 1: each class's launches on a stream of its own, forked from the run's stream and joined into it by events - the form prefill.cpp
+// runs a per-expert K layer's batch in ((2b)).  The same numbers as one call after another.
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 
@@ -93,9 +91,8 @@ int main(int argc, char** argv) {
     const int kgB = argc > 3 ? std::atoi(argv[3]) : 12, kdB = argc > 4 ? std::atoi(argv[4]) : 14;
     const bool rotate = argc > 5 ? std::atoi(argv[5]) != 0 : true;
     const int T = argc > 6 ? std::atoi(argv[6]) : 300;
-    const bool steps = argc > 7 && std::atoi(argv[7]) != 0 && rotate && fused::b3_steps_ok();
-    const bool merge = argc > 8 && std::atoi(argv[8]) != 0 && kgA == kgB && kdA == kdB;
-    const bool par = argc > 9 && std::atoi(argv[9]) != 0 && !merge;
+    const bool merge = argc > 7 && std::atoi(argv[7]) != 0 && kgA == kgB && kdA == kdB;
+    const bool par = argc > 8 && std::atoi(argv[8]) != 0 && !merge;
     const int KTOP = 2, NX = 4;   // experts 0, 1: class A; 2, 3: class B
     if (!fused::native_supported(180 + kgA, 180 + kdA) || !fused::native_supported(180 + kgB, 180 + kdB)) {
         std::fprintf(stderr, "b3_fused_parity: the bih3 classes are not set up here (STRATA_PF_FUSED=1 STRATA_PF_FUSED_TQ=1, sm_80+)\n");
@@ -255,26 +252,16 @@ int main(int argc, char** argv) {
         fused::quantize_act_native(dx, T, NE, dxa, s_main);
         fused::group(dids, n, KTOP, NX, dscr, dslot, dsrc, s_main);
         fused::set_down_rotation(rotate, rotate ? dsg : nullptr);
-        for (int step = steps ? 1 : 0; step <= (steps ? 2 : 0); ++step) {   // (F2) steps: gate/up of both classes, one rotation, the downs
-            if (steps) fused::set_b3_step(step);
-            if (step == 2) {
-                fused::Batch all;
-                all.e0 = 0; all.e1 = NX;
-                for (int e = 0; e < NX; ++e) all.blob[e] = dblob[e];
-                fused::rot_quant_h_batch(all, NX, n, dscr, dha, ddm, s_main);
-            }
-            if (par) ck(cudaEventRecord(ev_fork, s_main), "fork");
-            for (int c = 0; c < (merge ? 1 : 2); ++c) {   // one call per K class, the other class's blobs nullptr (merge: one class, one call)
-                fused::Batch b;
-                b.e0 = 0; b.e1 = NX;
-                for (int e = 0; e < NX; ++e) b.blob[e] = merge || e / 2 == c ? dblob[e] : nullptr;
-                if (par) ck(cudaStreamWaitEvent(s_cls[c], ev_fork, 0), "fork wait");
-                fused::experts_native(b, geo[c], NX, n, dscr, dxa, dsrc, dha, ddm, par ? s_cls[c] : s_main);
-                if (par) ck(cudaEventRecord(ev_done[c], s_cls[c]), "done");
-            }
-            if (par) for (int c = 0; c < 2; ++c) ck(cudaStreamWaitEvent(s_main, ev_done[c], 0), "join");
+        if (par) ck(cudaEventRecord(ev_fork, s_main), "fork");
+        for (int c = 0; c < (merge ? 1 : 2); ++c) {   // one call per K class, the other class's blobs nullptr (merge: one class, one call)
+            fused::Batch b;
+            b.e0 = 0; b.e1 = NX;
+            for (int e = 0; e < NX; ++e) b.blob[e] = merge || e / 2 == c ? dblob[e] : nullptr;
+            if (par) ck(cudaStreamWaitEvent(s_cls[c], ev_fork, 0), "fork wait");
+            fused::experts_native(b, geo[c], NX, n, dscr, dxa, dsrc, dha, ddm, par ? s_cls[c] : s_main);
+            if (par) ck(cudaEventRecord(ev_done[c], s_cls[c]), "done");
         }
-        if (steps) fused::set_b3_step(0);
+        if (par) for (int c = 0; c < 2; ++c) ck(cudaStreamWaitEvent(s_main, ev_done[c], 0), "join");
         fused::set_down_rotation(false, nullptr);
     };
     run();
@@ -310,8 +297,7 @@ int main(int argc, char** argv) {
     const double rms = sr > 0 ? std::sqrt(se / sr) : 0.0;
     const bool ok = bad == 0 && rms < 2e-3 && rows_off * 100 <= n;
     std::printf("b3_fused_parity: classes K %d/%d and %d/%d, rotate %d, %d tokens x %d%s, %.3f ms a layer\n", kgA, kdA, kgB, kdB, (int) rotate, T, KTOP,
-                steps ? (merge ? ", three steps, one call" : par ? ", three steps, side by side" : ", three steps") : merge ? ", one call" : par ? ", side by side" : "",
-                ms / 10.0f);
+                merge ? ", one call" : par ? ", side by side" : "", ms / 10.0f);
     std::printf("  down rows: max |diff| %.3e of max |ref| %.3e, rms rel %.3e, rows off by > 1e-2 of their max %d of %d, non-finite %zu: %s\n", md, mx, rms,
                 rows_off, n, bad, ok ? "ok" : "FAIL");
     return ok ? 0 : 1;
