@@ -14,6 +14,8 @@
 // of EPC experts each (class c: K kg + c / kd + c, kept in 2..14), KTOP experts a token, T tokens - as class launches one after another
 // (form 0), side by side as the engine deals them (form 1: the run's stream and three beside it, the classes dealt round), or every
 // expert in one call (form 2: one class of K kg / kd - the least a single launch of the batch could cost).  Three timings of ten layers.
+// form 3 (11/29): upstream's Gyro-S pair, TQK6 gate/up + TQK7 down (types 145 / 146, {fp16 d; qs[4 K]} a 128-value block), every expert
+// in one call, the same rows and tokens - random codes (timing only; kg / kd are not read).  Upstream's per-row cost beside form 2's.
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 
@@ -101,7 +103,9 @@ int bench(int argc, char** argv) {
     std::mt19937 rng(1129);
     std::uniform_real_distribution<float> U(-1.0f, 1.0f), P(0.5f, 1.5f);
     std::vector<fused::NativeGeom> geo((size_t) NC);
-    for (int c = 0; c < NC; ++c) {
+    const bool tqk = form == 3;   // (11/29) upstream's TQK6 / TQK7 pair
+    if (tqk && !fused::native_supported(145, 146)) { std::fprintf(stderr, "b3_fused_parity bench: the TQK6 / TQK7 pair is not set up here (STRATA_PF_FUSED_TQ=1)\n"); return 77; }
+    for (int c = 0; c < NC && !tqk; ++c) {
         const int kg = form == 2 ? kk(kg0) : kk(kg0 + c), kd = form == 2 ? kk(kd0) : kk(kd0 + c);
         if (!fused::native_supported(180 + kg, 180 + kd)) { std::fprintf(stderr, "b3_fused_parity bench: the bih3 classes are not set up here\n"); return 77; }
         fused::NativeGeom& g = geo[(size_t) c];
@@ -114,7 +118,23 @@ int bench(int argc, char** argv) {
     }
     const size_t g_sc = (size_t) NF * 2 + NBE * 2 + (size_t) NF * QGE;
     std::vector<uint8_t*> dblob((size_t) NX);
-    for (int e = 0; e < NX; ++e) {
+    if (tqk) {   // (11/29) TQK6 gate/up, TQK7 down: 2 + 4 K bytes a 128-value block, d first; every block's d a small fp16, the codes random
+        fused::NativeGeom& g = geo[0];
+        g.gu_type = 145; g.d_type = 146;
+        g.gu_row = (size_t) NBE * (2 + 4 * 6); g.d_row = (size_t) NBF * (2 + 4 * 7);
+        g.up_off = (size_t) NF * g.gu_row; g.down_off = 2 * g.up_off;
+        for (int c = 1; c < NC; ++c) geo[(size_t) c] = g;
+        for (int e = 0; e < NX; ++e) {
+            std::vector<uint8_t> b(g.down_off + (size_t) NE * g.d_row + 16);
+            for (auto& v : b) v = (uint8_t) rng();
+            const uint16_t h = f2h(0.01f);
+            for (size_t o = 0; o < g.down_off; o += 2 + 4 * 6) std::memcpy(&b[o], &h, 2);
+            for (size_t o = g.down_off; o + 2 + 4 * 7 <= g.down_off + (size_t) NE * g.d_row; o += 2 + 4 * 7) std::memcpy(&b[o], &h, 2);
+            ck(cudaMalloc(&dblob[(size_t) e], b.size()), "blob");
+            ck(cudaMemcpy(dblob[(size_t) e], b.data(), b.size(), cudaMemcpyHostToDevice), "blob copy");
+        }
+    }
+    for (int e = 0; e < NX && !tqk; ++e) {
         const fused::NativeGeom& g = geo[(size_t) (e / EPC)];
         std::vector<uint8_t> b(g.sc_off + 2 * g_sc + (size_t) NE * 2 + NBF * 2 + (size_t) NE * QDF + 16);
         for (size_t i = 0; i < g.sc_off; ++i) b[i] = (uint8_t) rng();
@@ -169,7 +189,7 @@ int bench(int argc, char** argv) {
         fused::quantize_act_native(dx, T, NE, dxa, s_main);
         fused::group(dids, n, KTOP, NX, dscr, dslot, dsrc, s_main);
         fused::set_down_rotation(rotate, rotate ? dsg : nullptr);
-        if (form == 2) {
+        if (form == 2 || tqk) {
             fused::Batch b;
             b.e0 = 0; b.e1 = NX;
             for (int e = 0; e < NX; ++e) b.blob[e] = dblob[(size_t) e];
@@ -210,6 +230,10 @@ int bench(int argc, char** argv) {
         ck(cudaEventSynchronize(e1), "timing");
         cudaEventElapsedTime(&ms3[r], e0, e1);
     }
+    if (tqk)
+        std::printf("b3_fused_parity bench: TQK6 / TQK7 (upstream's Gyro-S pair), %d experts in one call, top-%d, %d tokens = %d rows, rotate %d: ms a layer %.3f %.3f %.3f\n",
+                    NX, KTOP, T, n, (int) rotate, ms3[0] / 10.0f, ms3[1] / 10.0f, ms3[2] / 10.0f);
+    else
     std::printf("b3_fused_parity bench: %d classes x %d experts, top-%d of %d, %d tokens = %d rows, rotate %d, %s (K %d/%d%s): ms a layer %.3f %.3f %.3f\n",
                 NC, EPC, KTOP, NX, T, n, (int) rotate, form == 2 ? "one call" : form == 1 ? "side by side" : "one after another", kk(kg0), kk(kd0),
                 form == 2 ? "" : " upward by class", ms3[0] / 10.0f, ms3[1] / 10.0f, ms3[2] / 10.0f);
