@@ -4556,7 +4556,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
             if (pf_n > 0) pf_pending_ = true;   // QuantLab (11/23) STRATA_QL_PF_HOSTFLAG: fetch_dma raises flag B behind them
             if (pf_n > 0 && h_pfland_ != nullptr && ql_pf_land()) {   // QuantLab (11/23) STRATA_QL_PF_LAND: its own flag behind them
-                FlagSet& fs = pf_land_sets_[want % (sizeof pf_land_sets_ / sizeof pf_land_sets_[0])];
+                FlagSet& fs = pf_land_sets_[want % pf_land_sets_.size()];
                 fs.flag = h_pfland_;
                 fs.value = want;
                 cudaLaunchHostFunc(copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
@@ -5222,7 +5222,7 @@ void Verifier::ql_pfq_submit(const QlPfqJob& j) {
         }
     }
     if (h_pfland_ != nullptr) {
-        FlagSet& fs = pfq_land_sets_[j.want % (sizeof pfq_land_sets_ / sizeof pfq_land_sets_[0])];
+        FlagSet& fs = pfq_land_sets_[j.want % pfq_land_sets_.size()];
         fs.flag = h_pfland_;
         fs.value = j.want;
         cudaLaunchHostFunc(copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
@@ -5371,7 +5371,7 @@ void Verifier::ql_dma_submit(const QlDmaJob& j) {
         // (the record outlives the call: one per step; the copy stream runs the functions in order, a step's soon after).
         // QuantLab (11/26, review #1): the Verifier's own records - a function-local static was shared by every Verifier (a
         // layer split, --pipeline-windows 2: one's raise could take another's flag), and held 64 steps where a window has 96
-        FlagSet& fs = dma_flag_sets_[j.want % (sizeof dma_flag_sets_ / sizeof dma_flag_sets_[0])];
+        FlagSet& fs = dma_flag_sets_[j.want % dma_flag_sets_.size()];
         fs.flag = h_flagB_;
         fs.value = j.want;
         cudaLaunchHostFunc(copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);

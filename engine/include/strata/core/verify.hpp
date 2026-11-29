@@ -791,8 +791,12 @@ private:
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
     FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
-    FlagSet dma_flag_sets_[2 * 64 * 2] = {};                      // QuantLab (11/26, review #1): ql_dma_submit's (THREAD0), per Verifier
-    FlagSet pf_land_sets_[2 * 64 * 2] = {};                       // QuantLab (11/23) STRATA_QL_PF_LAND: the prefetch flag's
+    // QuantLab (11/29): Sync's flag sets and job rings live on the heap, not in the Verifier - main holds two Verifiers as locals, and
+    // these arrays (about 90 KB a Verifier, the DMA ring alone 74 KB) took main's 1 MiB stack that much closer to its end than
+    // upstream's (the engine overflowed it at start-up under compute-sanitizer).  Sized once here and never resized: an element's
+    // address, handed to a host function, stays valid for the Verifier's life.
+    std::vector<FlagSet> dma_flag_sets_ = std::vector<FlagSet>(2 * 64 * 2);   // QuantLab (11/26, review #1): ql_dma_submit's (THREAD0), per Verifier
+    std::vector<FlagSet> pf_land_sets_ = std::vector<FlagSet>(2 * 64 * 2);    // QuantLab (11/23) STRATA_QL_PF_LAND: the prefetch flag's
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// QuantLab (11/23) STRATA_QL_PF_LAND: the prefetch flag to 0, once the window and the copy stream are synced
@@ -815,7 +819,7 @@ private:
         uint32_t want = 0;
     };
     static constexpr uint32_t kQlDmaRing = 256;
-    QlDmaJob ql_dma_jobs_[kQlDmaRing];
+    std::vector<QlDmaJob> ql_dma_jobs_ = std::vector<QlDmaJob>(kQlDmaRing);   // (11/29: on the heap, see dma_flag_sets_)
     std::atomic<uint32_t> ql_dma_head_{0};   ///< jobs pushed (the pool's thread)
     std::atomic<uint32_t> ql_dma_done_{0};   ///< jobs submitted (the DMA thread)
     std::atomic<bool> ql_dma_quit_{false};
@@ -839,7 +843,7 @@ private:
         uint32_t slot = 0;       ///< its event
     };
     static constexpr uint32_t kQlPfRing = 8;
-    QlPfJob ql_pf_jobs_[kQlPfRing];
+    std::vector<QlPfJob> ql_pf_jobs_ = std::vector<QlPfJob>(kQlPfRing);   // (11/29: on the heap, see dma_flag_sets_)
     std::atomic<uint32_t> ql_pf_head_{0};
     std::atomic<uint32_t> ql_pf_done_{0};
     std::atomic<bool> ql_pf_quit_{false};
@@ -867,11 +871,11 @@ private:
         uint32_t want = 0;       ///< PF_LAND's value once they have landed
     };
     static constexpr uint32_t kQlPfqRing = 16;
-    QlPfqJob ql_pfq_jobs_[kQlPfqRing];
+    std::vector<QlPfqJob> ql_pfq_jobs_ = std::vector<QlPfqJob>(kQlPfqRing);   // (11/29: on the heap, see dma_flag_sets_)
     std::atomic<uint32_t> ql_pfq_head_{0};   ///< P1 jobs pushed (the verifier's thread)
     std::atomic<uint32_t> ql_pfq_done_{0};   ///< P1 jobs issued (the DMA thread)
     std::atomic<uint32_t> ql_dma_kick_{0};   ///< bumped by both pushes and the stop: the queue loop's wake
-    FlagSet pfq_land_sets_[2 * 64 * 2] = {};   // QuantLab (11/26, review #11): one per step, as flag_sets_ (was 64)
+    std::vector<FlagSet> pfq_land_sets_ = std::vector<FlagSet>(2 * 64 * 2);   // QuantLab (11/26, review #11): one per step, as flag_sets_ (was 64); (11/29: on the heap)
     bool pfq_step_live_ = false;             ///< this step queued prefetch copies (fetch_dma decides PF_LAND's raise)
     int ql_cur_G_ = 1;                       ///< this window's token groups
     void ql_pfq_push(const QlPfqJob& j);
