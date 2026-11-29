@@ -3845,6 +3845,33 @@ bool p1a_takes_pair(int, int) { return false; }   // (namespace p1a, moe_p1a.hpp
 static thread_local const float* g_rot_signs = nullptr;
 static thread_local bool g_rot_on = false;
 void set_down_rotation(bool on, const float* signs) { g_rot_on = on; g_rot_signs = on ? signs : nullptr; }
+// (QuantLab, F2) a per-expert K layer's batch in three steps (prefill.cpp), so that a folded down's H rows are rotated once a batch and not
+// once per class: each class's launch walked the whole batch's rows for its own experts (rot_quant_h_kernel's mask), about seven launches a
+// batch on Sync-S against upstream's one (nsys, a 32K prompt on the RTX 3080: 21,108 launches of 0.095 ms against 3,032 of 0.111 ms,
+// +1.7 s).  set_b3_step(1): a class's experts_native launches its gate/up only; rot_quant_h_batch: the batch's rows, once; set_b3_step(2):
+// a class's experts_native launches its down only; set_b3_step(0) after the batch - the default, a call does gate/up, its own rows'
+// rotation and the down, as before.  The same kernels on the same rows in the same order per row: the same bits.  Only Sync's R1Q2 / bih3
+// classes read the step.  Per host thread, as the rotation's state above.
+static thread_local int g_b3_step = 0;
+void set_b3_step(int step) { g_b3_step = step; }
+bool b3_steps_ok() {
+#if defined(__HIPCC__)
+    return true;
+#else
+    const DevInfo& d = dev_info();
+    return !(d.occ_nt > 0 || d.ws);   // (the NT = 256 / warp-specialized launches take a WideBatch: one call a class there, as before)
+#endif
+}
+void rot_quant_h_batch(const Batch& b, int n_expert, int64_t n, const void* scratch, void* ha, float* dm, void* stream) {
+    if (!g_rot_on || b.e1 <= b.e0 || n <= 0) return;
+    const Tables tb = tables(const_cast<void*>(scratch), n_expert);
+    const int64_t nw = n * (D_ROWS_K / 128);
+    uint64_t mk[2] = {~0ull, ~0ull};   // the batch's experts that have a blob (every class's; all of them = no mask, upstream's launch)
+    for (int e = b.e0; e < b.e1 && e - b.e0 < 128; ++e)
+        if (b.blob[e - b.e0] == nullptr) mk[(e - b.e0) >> 6] &= ~(1ull << ((e - b.e0) & 63));
+    rot_quant_h_kernel<<<blocks(nw, 8), 256, 0, (cudaStream_t) stream>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, (uint8_t*) ha, mk[0], mk[1]);
+    ck(cudaGetLastError(), "rot_quant_h_batch");
+}
 void hadamard128_rows(float* x, int64_t rows, int64_t cols, const float* signs, void* stream) {
     if (rows <= 0) return;
     if (cols % 128 != 0) { std::fprintf(stderr, "hadamard128_rows: %lld columns are not whole 128-value blocks\n", (long long) cols); std::exit(1); }
@@ -3994,7 +4021,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             case T_TQK6: native_w11_kernel<T_TQK6, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, g_rot_on ? dm : nullptr); break;
             case T_TQ2_T: native_w11_kernel<T_TQ2_T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, g_rot_on ? dm : nullptr); break;
             // (QuantLab, C2-HIP) Sync's R1Q2 / bih3 gate/up of one K class (the other classes' blobs nullptr in b): as the trellis gate/ups
-#define STRATA_B3_HGU(K) case 180 + K: native_w11_kernel<180 + K, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, g_rot_on ? dm : nullptr); break;
+#define STRATA_B3_HGU(K) case 180 + K: if (g_b3_step != 2) native_w11_kernel<180 + K, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, g_rot_on ? dm : nullptr); break;   // ((F2) not in the down step)
             STRATA_B3_HGU(2) STRATA_B3_HGU(3) STRATA_B3_HGU(4) STRATA_B3_HGU(5) STRATA_B3_HGU(6) STRATA_B3_HGU(7) STRATA_B3_HGU(8)
             STRATA_B3_HGU(9) STRATA_B3_HGU(10) STRATA_B3_HGU(11) STRATA_B3_HGU(12) STRATA_B3_HGU(13) STRATA_B3_HGU(14)
 #undef STRATA_B3_HGU
@@ -4010,14 +4037,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else STRATA_F16_LAUNCH(T_IQ4_NL, false, f16::D_NFB, ha8, nullptr, dm);
         }
         else if (is_b3(g.d_type)) {   // (QuantLab, C2-HIP) Sync's R1Q2 / bih3 down of the class: as the trellis downs
-            if (g_rot_on) {   // a folded down: the class's experts' FP32 H rows only (the other classes' blobs are nullptr)
+            if (g_rot_on && g_b3_step == 0) {   // a folded down: the class's experts' FP32 H rows only (the other classes' blobs are nullptr); (F2) the three-step form rotates the batch's rows once (rot_quant_h_batch)
                 const int64_t nw = n * (D_ROWS_K / 128);
                 uint64_t mk[2] = {~0ull, ~0ull};
                 for (int e = b.e0; e < b.e1 && e - b.e0 < 128; ++e)
                     if (b.blob[e - b.e0] == nullptr) mk[(e - b.e0) >> 6] &= ~(1ull << ((e - b.e0) & 63));
                 rot_quant_h_kernel<<<blocks(nw, 8), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, ha8, mk[0], mk[1]);
             }
-            switch (g.d_type) {
+            if (g_b3_step != 1) switch (g.d_type) {   // ((F2) not in the gate/up step)
 #define STRATA_B3_HD(K) case 180 + K: native_w11_kernel<180 + K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); break;
                 STRATA_B3_HD(2) STRATA_B3_HD(3) STRATA_B3_HD(4) STRATA_B3_HD(5) STRATA_B3_HD(6) STRATA_B3_HD(7) STRATA_B3_HD(8)
                 STRATA_B3_HD(9) STRATA_B3_HD(10) STRATA_B3_HD(11) STRATA_B3_HD(12) STRATA_B3_HD(13) STRATA_B3_HD(14)
@@ -4120,8 +4147,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             launch<T_TQ2_T, true>(ww, (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_tq_gu), b, g, tb,
                                   xa, src, ha, g_rot_on ? dm : nullptr, s);
             break;
-#define STRATA_B3_GU(K) case 180 + K: launch<180 + K, true>(ww, (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_b3_gu_k[K]), \
-                                                     b, g, tb, xa, src, ha, g_rot_on ? dm : nullptr, s); break;
+#define STRATA_B3_GU(K) case 180 + K: if (g_b3_step != 2) launch<180 + K, true>(ww, (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_b3_gu_k[K]), \
+                                                     b, g, tb, xa, src, ha, g_rot_on ? dm : nullptr, s); break;   /* (F2) not in the down step */
         // (QuantLab) Sync's R1Q2 / bih3 gate/up of one K class (the other classes' blobs nullptr in b): as the trellis pairs
         STRATA_B3_GU(2) STRATA_B3_GU(3) STRATA_B3_GU(4) STRATA_B3_GU(5) STRATA_B3_GU(6) STRATA_B3_GU(7) STRATA_B3_GU(8) STRATA_B3_GU(9) STRATA_B3_GU(10)
         STRATA_B3_GU(11) STRATA_B3_GU(12) STRATA_B3_GU(13) STRATA_B3_GU(14)
@@ -4146,14 +4173,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         if (g.d_type == T_TQK7) launch<T_TQK7, false>(ww, gt, b, g, tb, ha, src, nullptr, dm, s);
         else launch<T_TQ2_T, false>(ww, gt, b, g, tb, ha, src, nullptr, dm, s);
     } else if (is_b3(g.d_type)) {   // (QuantLab) Sync's R1Q2 / bih3 down of the class: as the trellis downs
-        if (g_rot_on) {
+        if (g_rot_on && g_b3_step == 0) {   // ((F2) the three-step form rotates the batch's rows once: rot_quant_h_batch)
             const int64_t nw = n * (D_ROWS_K / 128);
             uint64_t mk[2] = {~0ull, ~0ull};   // the class's experts (the other classes' blobs are nullptr)
             for (int e = b.e0; e < b.e1 && e - b.e0 < 128; ++e)
                 if (b.blob[e - b.e0] == nullptr) mk[(e - b.e0) >> 6] &= ~(1ull << ((e - b.e0) & 63));
             rot_quant_h_kernel<<<blocks(nw, 8), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, (uint8_t*) ha, mk[0], mk[1]);
         }
-        switch (g.d_type) {   // (F3) the class's own occupancy
+        if (g_b3_step != 1) switch (g.d_type) {   // (F3) the class's own occupancy; (F2) not in the gate/up step
 #define STRATA_B3_D(K) case 180 + K: launch<180 + K, false>(ww, (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_b3_d_k[K]), \
                                                      b, g, tb, ha, src, nullptr, dm, s); break;
             STRATA_B3_D(2) STRATA_B3_D(3) STRATA_B3_D(4) STRATA_B3_D(5) STRATA_B3_D(6) STRATA_B3_D(7) STRATA_B3_D(8) STRATA_B3_D(9) STRATA_B3_D(10)

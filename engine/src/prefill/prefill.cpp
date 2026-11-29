@@ -206,6 +206,9 @@ bool dm_f16_used() { return false; }
 void experts_native(const WideBatch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
 void set_down_rotation(bool, const float*) {}
+void set_b3_step(int) {}
+bool b3_steps_ok() { return false; }
+void rot_quant_h_batch(const Batch&, int, int64_t, const void*, void*, float*, void*) {}
 bool p1a_wanted() { return false; }
 void p1a_input(const void*, size_t) {}
 bool p1a_used() { return false; }
@@ -5867,21 +5870,31 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     // tables, the int8 rows, H and Dm are the layer's, as for one format.
                                     const auto& cls = lay.cls_fmt[(size_t) l];
                                     const uint8_t* ecls = lay.ecls.data() + lay.eidx(l, 0);
-                                    for (size_t c = 0; c < cls.size(); ++c) {
-                                        fused::Batch bc;
-                                        bc.e0 = b.e0;
-                                        bc.e1 = b.e1;
-                                        bool any = false;
-                                        for (int32_t x = b.e0; x < b.e1; ++x)
-                                            if ((size_t) ecls[x] == c && b.blob[x - b.e0] != nullptr) {
-                                                bc.blob[x - b.e0] = b.blob[x - b.e0];
-                                                any = true;
-                                            }
-                                        if (!any) continue;
-                                        fused::experts_native(bc, ql_native_geom(cls[c]), (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
-                                                              m.Dm, m.cs);
-                                        dm16_used = fused::dm_f16_used();
+                                    // (F2) a folded down: the batch in three steps - every class's gate/up (step 1), the batch's H rows rotated
+                                    // once, every class's down (step 2).  One call a class rotated through the whole batch's rows once per class
+                                    // (about seven launches a batch on Sync-S against upstream's one: +1.7 s on a 32K prompt, RTX 3080).  The
+                                    // same kernels on the same rows: the same bits.  No folded down, or WideBatch launches: one call a class.
+                                    const bool steps = had_d && fused::b3_steps_ok();
+                                    for (int step = steps ? 1 : 0; step <= (steps ? 2 : 0); ++step) {
+                                        if (steps) fused::set_b3_step(step);
+                                        if (step == 2) fused::rot_quant_h_batch(b, (int) m.g->n_expert, T * K, m.GU, m.H, m.Dm, m.cs);
+                                        for (size_t c = 0; c < cls.size(); ++c) {
+                                            fused::Batch bc;
+                                            bc.e0 = b.e0;
+                                            bc.e1 = b.e1;
+                                            bool any = false;
+                                            for (int32_t x = b.e0; x < b.e1; ++x)
+                                                if ((size_t) ecls[x] == c && b.blob[x - b.e0] != nullptr) {
+                                                    bc.blob[x - b.e0] = b.blob[x - b.e0];
+                                                    any = true;
+                                                }
+                                            if (!any) continue;
+                                            fused::experts_native(bc, ql_native_geom(cls[c]), (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                                  m.Dm, m.cs);
+                                            dm16_used = fused::dm_f16_used();
+                                        }
                                     }
+                                    if (steps) fused::set_b3_step(0);
                                 } else if (wb) {
                                     wb->e0 = b.e0;
                                     wb->e1 = b.e1;
