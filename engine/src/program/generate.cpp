@@ -16406,6 +16406,8 @@ int main(int argc, char** argv) {
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
                               : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch"
                               : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
+        if (const char* v = std::getenv("STRATA_QL_PCIE_LIMITS"))   // QuantLab (11/29): the "strata ql pcie limits" counting, off by default
+            drive.d.ql_limits = std::atoi(v) != 0;
         if (fetch_off == nullptr && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
@@ -17017,7 +17019,7 @@ int main(int argc, char** argv) {
         // on the one copy engine of a WDDM card (flag B waited +2.2 ms a window during the copies back, +1.2 during the copies
         // in).  They wait in `sp_q` and the verify step's end (ql_set_step_hook: the step's CPU rows are out, its own copies
         // are past, the GPU runs the combine and the next layer's dense part, ~130+ us with the copy engine idle) issues
-        // STRATA_QL_SWAP_PACE_KB (default 2048, at least one copy) of them, in order; a home's event is recorded after its
+        // STRATA_QL_SWAP_PACE_KB (default 8192 since 11/29, 2048 before; at least one copy) of them, in order; a home's event is recorded after its
         // last copy.  a_ready sees the round busy while copies wait; a waiting a_ready (a drain: between requests, before a
         // prompt lends slots) issues the rest itself.  The serial loop only (not --pipeline-windows 2, not the arena).
         // QuantLab (11/24) STRATA_QL_SWAP_PACE=2: the share goes out right after a step's own copies and its flag-B raise
@@ -17030,7 +17032,7 @@ int main(int argc, char** argv) {
             std::mutex mu;
             std::deque<SpItem> q;
             std::atomic<int64_t> left{0};
-            size_t budget = 2048 * 1024;
+            size_t budget = 8192 * 1024;   // QuantLab (11/29): 2048 -> 8192 KiB (the faster side by the numbers; 16384 added nothing)
             std::function<void(const SpItem&)> issue;
             std::function<void()> after;   // the event after a share (QuantLab 11/24)
             int64_t pumps = 0, copies = 0, flushes = 0, flushed = 0;
@@ -23570,6 +23572,7 @@ int main(int argc, char** argv) {
                     strata::core::ql_mem_marks_begin(true);
                     strata::core::ql_mem_mark("the prompt's start (before its loan)");
                 }
+                if (!win) src.ql_dyn_before_prompt(to - at);   // QuantLab (11/29) STRATA_QL_DYN_FLEX: the ring's RAM to the prompt first
                 if (!win && !lend(to - at, err, plan_lend)) {
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     return 1;
@@ -25775,9 +25778,11 @@ int main(int argc, char** argv) {
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
                                  dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
                 }
-                // QuantLab (11/29): where the misses left to the CPU were, and why the PCIe share did not take them
+                // QuantLab (11/29) STRATA_QL_PCIE_LIMITS=1: where the misses left to the CPU were, and why the PCIe share did not
+                // take them.  "in the file tier": no RAM copy - read from the files, or held by the ring (STRATA_QL_DYN_TIER_GIB)
+                if (drive.d.ql_limits)
                 std::fprintf(stderr, "strata ql pcie limits (per layer-window): CPU misses in page-locked RAM %.2f, in RAM outside "
-                                     "the page-locked part %.2f, read from the files %.2f; misses not in the share's count %.2f, "
+                                     "the page-locked part %.2f, in the file tier (no RAM copy; the ring may hold them) %.2f; misses not in the share's count %.2f, "
                                      "chosen for PCIe with no staging slot left %.2f\n",
                              (double) (drive.d.ql_cpu_pinned - qlm_pin0) / (w * L), (double) (drive.d.ql_cpu_unpinned - qlm_unpin0) / (w * L),
                              (double) (drive.d.ql_cpu_file - qlm_file0) / (w * L), (double) (drive.d.ql_miss_share - qlm_share0) / (w * L),

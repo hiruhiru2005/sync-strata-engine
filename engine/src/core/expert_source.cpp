@@ -2722,6 +2722,13 @@ void FileExpertSource::dyn_init() {
     dyn_tried_ = true;
     const char* v = std::getenv("STRATA_QL_DYN_TIER_GIB");
     const double gib = v != nullptr ? std::atof(v) : 0.0;
+    // QuantLab (11/29) STRATA_QL_DYN_FLEX=1: the ring follows the available RAM (STRATA_QL_DYN_TIER_GIB, when > 0, is its first size)
+    static const bool flex_env = [] { const char* e = std::getenv("STRATA_QL_DYN_FLEX"); return e != nullptr && e[0] == '1'; }();
+    if (flex_env && n_layers_ > 0 && n_expert_ > 0) {
+        if (!dyn_flex_init(gib > 0.0 ? (uint64_t) (gib * 1073741824.0) : 0))
+            std::fprintf(stderr, "strata: ql dyn tier flex: off (no file tier to keep, or the address range could not be reserved)\n");
+        return;
+    }
     if (gib <= 0.0 || n_layers_ <= 0 || n_expert_ <= 0) return;
     const uint64_t cap = (uint64_t) (gib * 1073741824.0) / 65536 * 65536;
 #if defined(_WIN32)
@@ -3043,13 +3050,22 @@ void FileExpertSource::publish_stage(size_t v, int64_t layer, bool ok, double us
         if (dboff >= 0) dyn_cancel(didx);
     }
     // QuantLab 11/8 STRATA_QL_DYN_TIER_GIB: a blob read from the file (after the RAM copy is built) is kept in the ring
-    static const bool dyn_env = [] { const char* e = std::getenv("STRATA_QL_DYN_TIER_GIB"); return e != nullptr && std::atof(e) > 0; }();
+    // (QuantLab 11/29: or STRATA_QL_DYN_FLEX=1, whose ring may start empty - STRATA_QL_DYN_TIER_GIB 0 - and grow)
+    static const bool dyn_env = [] {
+        const char* e = std::getenv("STRATA_QL_DYN_TIER_GIB");
+        const char* x = std::getenv("STRATA_QL_DYN_FLEX");
+        return (e != nullptr && std::atof(e) > 0) || (x != nullptr && x[0] == '1');
+    }();
+    // QuantLab (11/29) STRATA_QL_DYN_PREFILL=0: a prompt's chunked reads (not tl_decode) do not go into the ring - they stream every expert
+    // outside VRAM once a chunk and push the decode's own experts out (bext-2204: 1,000-2,500 skipped, the 390-token prompt 0.3-1.0 s
+    // slower with a ring).  Unset (1): as before, the prompt fills the ring too (its later chunks may hit it).
+    static const bool dyn_prefill = [] { const char* e = std::getenv("STRATA_QL_DYN_PREFILL"); return e == nullptr || e[0] != '0'; }();
     // QuantLab 11/8 STRATA_QL_DYN_LATE=1: the copy into the ring after the publish below, so the layer waiting for this
     // blob wakes first (the stage buffer is not reused for another 3 layers / 256 claims, far longer than the copy)
     static const bool dyn_late = [] { const char* e = std::getenv("STRATA_QL_DYN_LATE"); return e != nullptr && std::atoi(e) != 0; }();
     int64_t late_key = -1;
     const uint8_t* late_src = nullptr;
-    if (dyn_env && ok && complement_ready_ && !direct_.empty()) {
+    if (dyn_env && ok && complement_ready_ && !direct_.empty() && (dyn_prefill || tl_decode)) {
         int64_t key = -1;
         const uint8_t* src = nullptr;
         {   // QuantLab 11/8 STRATA_QL_DYN_DIRECT: read straight into its ring slot - publish it, nothing to copy
@@ -3259,7 +3275,8 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
                 uint8_t* qdst = stage_buf_[v].get();
                 uint8_t* qwb = nullptr;
                 const int8_t dv = (int8_t) ql_drive_for(tl_decode);   // 11/10: this claim's reader (decode or prefill)
-                if (dyn_direct && complement_ready_ && !direct_.empty() && role_ptr_.empty()) {
+                static const bool dyn_prefill_r = [] { const char* e2 = std::getenv("STRATA_QL_DYN_PREFILL"); return e2 == nullptr || e2[0] != '0'; }();
+                if (dyn_direct && complement_ready_ && !direct_.empty() && role_ptr_.empty() && (dyn_prefill_r || tl_decode)) {
                     int64_t boff = -1;
                     const uint64_t skip = ql_file_off(layer, e, dv) & 4095;
                     if (uint8_t* base = dyn_reserve(index, blob_len(layer, e), skip, boff)) {
@@ -6130,6 +6147,199 @@ void el_lock(uint64_t addr, uint64_t n) {   // as the start-up locked the pageab
 }
 }  // namespace
 
+// ---- QuantLab (11/29) STRATA_QL_DYN_FLEX=1: the ring follows the available RAM (see the header).  The thresholds are RAM_ELASTIC's
+// (STRATA_QL_RAM_ELASTIC_LOW/TARGET/HIGH_GIB; the launcher sets RAM/16, x1.5, x2: 2 / 3 / 4 GiB on 32 GB), so the floor is the one the
+// 11/28 test measured: below about 2 GiB available Windows cut the engine's working set 7.12 -> 5.09 GiB (86,025 hard faults,
+// 0.567 s between two tokens).  The ring gives back first: it is a cache of the file tier, each entry is read again on its next use.
+bool FileExpertSource::dyn_flex_init(uint64_t first_bytes) {
+    const uint64_t tier = expert_bytes() > complement_bytes_ ? expert_bytes() - complement_bytes_ : 0;
+    static const double max_gib = [] { const char* e = std::getenv("STRATA_QL_DYN_FLEX_MAX_GIB"); return e != nullptr ? std::atof(e) : 8.0; }();
+    dyn_max_ = std::min<uint64_t>(tier, (uint64_t) (std::max(0.0, max_gib) * 1073741824.0)) / kDynChunk * kDynChunk;
+    if (dyn_max_ < 4 * kDynChunk) return false;
+#if defined(_WIN32)
+    void* p = VirtualAlloc(nullptr, (SIZE_T) dyn_max_, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    void* p = mmap(nullptr, (size_t) dyn_max_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) p = nullptr;
+#endif
+    if (p == nullptr) return false;
+    const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
+    dyn_off_.reset(new std::atomic<int64_t>[n]);
+    dyn_last_.reset(new std::atomic<uint64_t>[n]);
+    dyn_resv_.reset(new std::atomic<uint8_t>[n]);
+    for (size_t i = 0; i < n; ++i) {
+        dyn_resv_[i].store(0, std::memory_order_relaxed);
+        dyn_off_[i].store(-1, std::memory_order_relaxed);
+        dyn_last_[i].store(0, std::memory_order_relaxed);
+    }
+    dyn_base_ = (uint8_t*) p;
+    dyn_cap_ = 0;
+    dyn_head_ = 0;
+    dyn_flex_ = true;
+    const uint64_t want = std::min<uint64_t>(first_bytes / kDynChunk * kDynChunk, dyn_max_);
+    while (dyn_cap_ < want && dyn_flex_commit(dyn_cap_, kDynChunk)) dyn_cap_ += kDynChunk;
+    dyn_ready_.store(true, std::memory_order_release);
+    std::fprintf(stderr, "strata: ql dyn tier flex: a ring of up to %.2f GiB (the file tier %.2f GiB; STRATA_QL_DYN_FLEX_MAX_GIB %.1f) for the experts "
+                         "read from the file, %.2f GiB now; it grows between requests above the RAM_ELASTIC high mark and gives back first below "
+                         "the low mark\n", (double) dyn_max_ / 1073741824.0, (double) tier / 1073741824.0, max_gib, (double) dyn_cap_ / 1073741824.0);
+    return true;
+}
+
+bool FileExpertSource::dyn_flex_commit(uint64_t at, uint64_t n) {
+    uint8_t* p = dyn_base_ + at;
+#if defined(_WIN32)
+    if (VirtualAlloc(p, (SIZE_T) n, MEM_COMMIT, PAGE_READWRITE) == nullptr) return false;
+    for (uint64_t o = 0; o < n; o += 4096) ((volatile uint8_t*) p)[o] = 0;
+    // the working-set minimum grows by exactly this chunk (not lock_resident: it adds a 512 MiB margin every call and never takes it
+    // back - growing and shrinking the ring would raise the minimum without end); dyn_flex_release lowers it by the same amount
+    HANDLE self = GetCurrentProcess();
+    SIZE_T mn = 0, mx = 0;
+    DWORD fl = 0;
+    bool locked = GetProcessWorkingSetSizeEx(self, &mn, &mx, &fl) &&
+                  SetProcessWorkingSetSizeEx(self, mn + (SIZE_T) n, mx > mn + (SIZE_T) n ? mx : mn + (SIZE_T) n + ((SIZE_T) 512 << 20),
+                                             QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    if (locked && !VirtualLock(p, (SIZE_T) n)) {
+        (void) SetProcessWorkingSetSizeEx(self, mn, mx, QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+        locked = false;
+    }
+    if (!locked) {
+        (void) VirtualFree(p, (SIZE_T) n, MEM_DECOMMIT);
+        dyn_flex_fail_ms_ = el_now_ms();   // no further growth for a minute (each tick would try again)
+        return false;
+    }
+#else
+    if (mprotect(p, (size_t) n, PROT_READ | PROT_WRITE) != 0) return false;
+    for (uint64_t o = 0; o < n; o += 4096) ((volatile uint8_t*) p)[o] = 0;
+    // page-locked by the driver: never swapped (11/12: an unlocked 3 GiB ring went to swap), and no RLIMIT_MEMLOCK as mlock would need
+    // (the tick runs on the decode thread, whose CUDA device is current; a failure - no context, a driver refusal - leaves the chunk out)
+    if (cudaHostRegister(p, (size_t) n, cudaHostRegisterDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) madvise(p, (size_t) n, MADV_DONTNEED);
+        (void) mprotect(p, (size_t) n, PROT_NONE);
+        dyn_flex_fail_ms_ = el_now_ms();   // no further growth for a minute
+        return false;
+    }
+#endif
+    return true;
+}
+
+void FileExpertSource::dyn_flex_release(uint64_t at, uint64_t n) {
+    uint8_t* p = dyn_base_ + at;
+#if defined(_WIN32)
+    (void) VirtualUnlock(p, (SIZE_T) n);
+    (void) VirtualFree(p, (SIZE_T) n, MEM_DECOMMIT);
+    HANDLE self = GetCurrentProcess();   // the minimum back down by the chunk dyn_flex_commit added
+    SIZE_T mn = 0, mx = 0;
+    DWORD fl = 0;
+    if (GetProcessWorkingSetSizeEx(self, &mn, &mx, &fl) && mn > (SIZE_T) n)
+        (void) SetProcessWorkingSetSizeEx(self, mn - (SIZE_T) n, mx, QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+#else
+    (void) cudaHostUnregister(p);
+    (void) cudaGetLastError();
+    (void) madvise(p, (size_t) n, MADV_DONTNEED);
+    (void) mprotect(p, (size_t) n, PROT_NONE);
+#endif
+}
+
+// dyn_mu_ held.  The last chunk goes when none of its entries is in use (the eviction's own rule: not used in this layer or the one
+// before, no direct read in flight); an entry in use stops the shrink there - the next tick tries again.  Returns the bytes given back.
+uint64_t FileExpertSource::dyn_flex_shrink(uint64_t bytes, uint64_t now) {
+    uint64_t freed = 0;
+    while (dyn_flex_ && freed < bytes && dyn_cap_ >= kDynChunk) {
+        const uint64_t cut = dyn_cap_ - kDynChunk;
+        bool busy = false;
+        std::deque<DynEntry> keep;
+        for (const DynEntry& d : dyn_fifo_) {
+            if (d.off + d.bytes <= cut) { keep.push_back(d); continue; }
+            const int64_t was = dyn_off_[d.index].exchange(-1, std::memory_order_seq_cst);
+            if (dyn_resv_[d.index].load(std::memory_order_relaxed) || dyn_last_[d.index].load(std::memory_order_seq_cst) + 2 > now) {
+                if (was >= 0) dyn_off_[d.index].store(was, std::memory_order_seq_cst);
+                busy = true;
+                keep.push_back(d);
+                continue;
+            }
+            dyn_evict_.fetch_add(1, std::memory_order_relaxed);
+        }
+        dyn_fifo_.swap(keep);
+        if (busy) break;
+        if (dyn_head_ > cut) dyn_head_ = cut;   // the next insert wraps (dyn_place)
+        dyn_cap_ = cut;
+        dyn_flex_release(cut, kDynChunk);
+        freed += kDynChunk;
+    }
+    dyn_flex_shrunk_ += freed;
+    return freed;
+}
+
+void FileExpertSource::dyn_flex_tick(bool idle) {
+    if (!dyn_flex_) return;
+    const int64_t now = el_now_ms();
+    if (now - dyn_flex_last_ms_ < 250) return;
+    dyn_flex_last_ms_ = now;
+    uint64_t phys = 0, commit = std::numeric_limits<uint64_t>::max();
+    if (!available_memory_bytes(phys, &commit)) return;
+    const double g = (double) std::min(phys, commit) / 1073741824.0;
+    const ElCfg& c = el_cfg();
+    if (g < c.low_gib) {   // at once (RAM_ELASTIC waits LOW_S before it gives the copy's experts back; the ring goes before that)
+        dyn_flex_high_since_ = 0;
+        uint64_t freed = 0, cap = 0;
+        {
+            std::lock_guard<std::mutex> lk(dyn_mu_);
+            freed = dyn_flex_shrink((uint64_t) ((c.target_gib - g) * 1073741824.0) + kDynChunk, io_epoch_.load(std::memory_order_relaxed));
+            cap = dyn_cap_;
+        }
+        if (freed > 0)
+            std::fprintf(stderr, "strata: ql dyn tier flex: %s available %.2f GiB: the ring gave %.2f GiB back (%.2f GiB now)\n",
+                         el_clock().c_str(), g, (double) freed / 1073741824.0, (double) cap / 1073741824.0);
+        return;
+    }
+    // STRATA_QL_DYN_FLEX_HIGH_GIB: the mark above which the ring grows (default RAM_ELASTIC's HIGH; e.g. LOW + 1 lets it use the RAM
+    // down to about a GiB over the floor - for the diagnosis of how far to go)
+    static const double flex_high = [] { const char* e = std::getenv("STRATA_QL_DYN_FLEX_HIGH_GIB"); return e != nullptr ? std::atof(e) : -1.0; }();
+    const double high = flex_high > 0.0 ? flex_high : c.high_gib;
+    if (!idle || g <= high) { dyn_flex_high_since_ = 0; return; }
+    if (dyn_flex_fail_ms_ != 0 && now - dyn_flex_fail_ms_ < 60000) return;   // a chunk was refused lately (commit, lock or register)
+    if (dyn_flex_high_since_ == 0) dyn_flex_high_since_ = now;
+    if (now - dyn_flex_high_since_ < c.high_ms) return;
+    // between requests, above the high mark long enough: grow by what keeps the high mark (half a GiB under it, as RAM_ELASTIC's take-back),
+    // at most GROW_GIB a tick; each chunk is committed and locked outside the ring's lock, then counted in
+    uint64_t room = (uint64_t) (std::min(c.grow_gib, g - (high - 0.5)) * 1073741824.0);
+    uint64_t grown = 0;
+    const auto t_grow = std::chrono::steady_clock::now();   // the tick's time (a request arriving meanwhile waits for it)
+    while (room >= kDynChunk && dyn_cap_ + kDynChunk <= dyn_max_) {
+        const uint64_t at = dyn_cap_;
+        if (!dyn_flex_commit(at, kDynChunk)) break;
+        {
+            std::lock_guard<std::mutex> lk(dyn_mu_);
+            dyn_cap_ = at + kDynChunk;
+        }
+        room -= kDynChunk;
+        grown += kDynChunk;
+    }
+    dyn_flex_grown_ += grown;
+    dyn_flex_high_since_ = now;   // another HIGH_S before the next growth
+    if (grown > 0)
+        std::fprintf(stderr, "strata: ql dyn tier flex: %s between requests, available %.2f GiB: the ring grew %.2f GiB in %.0f ms (%.2f of %.2f GiB)\n",
+                     el_clock().c_str(), g, (double) grown / 1073741824.0,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_grow).count(), (double) dyn_cap_ / 1073741824.0, (double) dyn_max_ / 1073741824.0);
+}
+
+void FileExpertSource::ql_dyn_before_prompt(int64_t tokens) {
+    if (!dyn_flex_) return;
+    static const int64_t min_tok = [] { const char* e = std::getenv("STRATA_QL_DYN_FLEX_PROMPT"); return e != nullptr ? std::atoll(e) : 8192LL; }();
+    if (tokens < min_tok) return;
+    uint64_t freed = 0, cap = 0;
+    {
+        std::lock_guard<std::mutex> lk(dyn_mu_);
+        freed = dyn_flex_shrink(dyn_cap_, io_epoch_.load(std::memory_order_relaxed) + 2);   // (+2: every decode layer of the last request is past)
+        cap = dyn_cap_;
+    }
+    dyn_flex_high_since_ = 0;
+    if (freed > 0)
+        std::fprintf(stderr, "strata: ql dyn tier flex: a prompt part of %lld tokens: the ring gave %.2f GiB back first (%.2f GiB left)\n",
+                     (long long) tokens, (double) freed / 1073741824.0, (double) cap / 1073741824.0);
+}
+
 void FileExpertSource::el_start() {
     el_tried_ = true;
     const char* v = std::getenv("STRATA_QL_RAM_ELASTIC");
@@ -6372,6 +6582,7 @@ bool FileExpertSource::el_verify(size_t index) {
 }
 
 bool FileExpertSource::ql_el_tick(const float* usage, const int32_t* host_res, bool idle) {
+    dyn_flex_tick(idle);   // QuantLab (11/29) STRATA_QL_DYN_FLEX: the ring first (it needs no RAM_ELASTIC)
     if (!el_tried_) el_start();
     if (!el_on_) return false;
     const ElCfg& c = el_cfg();
@@ -8273,12 +8484,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                             if (pf_here) pf_slot_of_q[fetches] = pf_find(e);
                             ++fetches;
                         }
-                    } else if (to_pcie) {
-                        ++d.ql_miss_nocap;       // QuantLab (11/29): chosen, no staging slot left
-                    } else {
-                        ++d.ql_miss_share;       // QuantLab (11/29): not in the share's count
+                    } else if (d.ql_limits) {   // QuantLab (11/29) STRATA_QL_PCIE_LIMITS=1 only: why the share did not take it
+                        if (to_pcie) ++d.ql_miss_nocap;       // chosen, no staging slot left
+                        else ++d.ql_miss_share;               // not in the share's count
                     }
-                    if (kd == -1) {   // QuantLab (11/29): where a miss left to the CPU is
+                    if (d.ql_limits && kd == -1) {   // QuantLab (11/29) STRATA_QL_PCIE_LIMITS=1 only: where a miss left to the CPU is
                         if (d.src->pinned(d.layers, e)) ++d.ql_cpu_pinned;
                         else if (d.src->in_ram(d.layers, e)) ++d.ql_cpu_unpinned;
                         else ++d.ql_cpu_file;

@@ -667,6 +667,9 @@ struct ExpertDispatch {
     /// take a miss: not in the share's count (not among the last m), or chosen with no staging slot left (kStagingBlobs a
     /// layer-window, half each with two groups)
     int64_t ql_cpu_pinned = 0, ql_cpu_unpinned = 0, ql_cpu_file = 0, ql_miss_share = 0, ql_miss_nocap = 0;
+    /// QuantLab (11/29) STRATA_QL_PCIE_LIMITS=1 turns that counting (and its line) on; off by default - the shipped form
+    /// does not count (its speed with the counting was not compared)
+    bool ql_limits = false;
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     /// QuantLab (11/12) STRATA_QL_LAYER_CPU=1: per layer the pool's wall time (ms, the cold batches included), the jobs
     /// (distinct CPU experts) and the dispatches; over all layers the jobs by token count (1..7, 8 = 8 or more; the
@@ -1023,6 +1026,10 @@ public:
     /// `usage`: the decayed routing count (n_layers x n_expert; null: the copy's order), `host_res`: >= 0 = in VRAM.
     /// `idle`: between requests.  Returns whether the table changed.
     bool ql_el_tick(const float* usage, const int32_t* host_res, bool idle);
+    /// QuantLab (11/29) STRATA_QL_DYN_FLEX=1: before a prompt that lends the prompt path its slots (a chunked read of
+    /// STRATA_QL_DYN_FLEX_PROMPT tokens or more, default 8192), the ring gives its RAM back first, so the prompt's buffers
+    /// find it; it grows again between requests.  Nothing when off.
+    void ql_dyn_before_prompt(int64_t tokens);
     bool ql_el_on() const { return el_on_; }
     uint64_t ql_el_live_bytes() const { return el_live_; }   ///< the bytes of the copy's places that hold an expert
     /// The bytes an expert's place in the copy holds (its own size when packed by size, else the layer's largest).
@@ -1508,6 +1515,20 @@ private:
     std::atomic<uint64_t> dyn_ins_{0}, dyn_skip_{0}, dyn_evict_{0};
     uint64_t dyn_prev_[5] = {0, 0, 0, 0, 0};
     void dyn_init();
+    /// QuantLab (11/29) STRATA_QL_DYN_FLEX=1: the ring is an address range reserved up to dyn_max_ whose first dyn_cap_ bytes are
+    /// committed and kept resident (Windows: VirtualLock through lock_resident; Linux: cudaHostRegister, so it is never swapped
+    /// out - the 11/12 swap) in chunks of kDynChunk.  It grows between requests while the available RAM stays above the
+    /// RAM_ELASTIC high mark, and shrinks first (before the RAM copy gives anything back) below the low mark.
+    static constexpr uint64_t kDynChunk = 64ull << 20;
+    bool dyn_flex_ = false;
+    uint64_t dyn_max_ = 0;
+    int64_t dyn_flex_last_ms_ = 0, dyn_flex_high_since_ = 0, dyn_flex_fail_ms_ = 0;
+    uint64_t dyn_flex_grown_ = 0, dyn_flex_shrunk_ = 0;   ///< bytes, since the start (the stats line)
+    bool dyn_flex_init(uint64_t first_bytes);
+    bool dyn_flex_commit(uint64_t at, uint64_t n);        ///< [at, at + n) committed and resident; false: left as it was
+    void dyn_flex_release(uint64_t at, uint64_t n);       ///< [at, at + n) back to the OS
+    uint64_t dyn_flex_shrink(uint64_t bytes, uint64_t now);   ///< dyn_mu_ held: the ring's end given back, chunk by chunk
+    void dyn_flex_tick(bool idle);                        ///< the available RAM, every 250 ms at most: shrink or grow
     /// QuantLab 11/8 STRATA_QL_SPLIT=<index>: a copy of some experts on a second drive (index: "file <path>", then
     /// "layer expert offset" lines); read_direct reads those from it, the rest from experts.v2.bin, both in one batch.
     /// Checked at open: the first listed expert must read the same from both drives.  STRATA_QL_DUMP_BLOBS=<file>
