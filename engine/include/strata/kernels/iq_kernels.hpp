@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>   // (R5: iq_kernels_open_for_start)
 
 #include "strata/kernels/tq_mix.hpp"   // QuantLab: per-expert trellis K (kTqMixedType, tq_mix_tag)
 

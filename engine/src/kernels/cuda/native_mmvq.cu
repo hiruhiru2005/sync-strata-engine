@@ -3162,7 +3162,7 @@ bool native_q8_0_inplace_enabled() {
 }
 
 bool native_q8_0_inplace_eligible(int n_in, int n_out) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(STRATA_MMVQX_LIB)   // (R5: Q8_0 is the engine's type - strata_mmvqx has no q8sm60)
     (void) n_in; (void) n_out;
     return false;
 #else
