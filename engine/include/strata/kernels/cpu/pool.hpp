@@ -318,7 +318,7 @@ private:
     /// per_worker: one task per worker, task j on worker j (the static slices), none on the host
     void run_phase(int mode, int n_tasks, bool per_worker = false);
     void prefetch_task(int j);
-    void native_rows(int e, int r0, int r1);
+    void native_rows(int e, int r0, int r1, int m = 0);   // m: the task's phase (5 / 6; 0 = mode_) - Sync's mode 10 passes its own
     bool static_slices_ = false;
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
@@ -403,6 +403,11 @@ private:
     ExpertJobMulti* mjobs_ = nullptr;
     int64_t mrows_ = 0;     // rows of the current multi phase across all its experts (n * FF, then n * H)
     int mtasks_ = 1;        // equal row ranges the phase is cut into
+    // QuantLab (11/13) STRATA_QL_POOL_ONEPHASE (mode 10 here: upstream's dep_task is 7, its prefetch 9): the gate/up tasks
+    // (0 .. t5_ - 1, over mrows5_ rows) and the down tasks (t5_ .. t5_ + t6_ - 1, over mrows6_) in ONE batch; a down task
+    // waits for its expert's intermediate (fq_rows_[e] > n_ff: rows done and quantized by fq_tail).  (complete build, 11/30)
+    int64_t mrows5_ = 0, mrows6_ = 0;
+    int t5_ = 0, t6_ = 0;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][FF];
         ActQ a2[MAXT];
@@ -411,6 +416,13 @@ private:
     const NativeFmt* nfmt_ = nullptr;
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
     std::vector<SplitBufMulti> split_multi_;
+    // QuantLab (11/13, mode 10): the intermediate's Hadamard + Q8 (native_quant_h) is done by the gate/up task that finishes an
+    // expert's last rows, inside the batch, instead of on the host between the phases (the same function on the same inputs:
+    // bit-identical).  fq_rows_[e]: the rows of expert e done in this batch.
+    bool fq_on_ = false;
+    std::unique_ptr<std::atomic<int32_t>[]> fq_rows_{new std::atomic<int32_t>[kMaxSplitMulti]};
+    void fq_tail(int e, int rows);
+    void wait_intermediate(int e);
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own

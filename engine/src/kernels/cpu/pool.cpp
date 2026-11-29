@@ -1276,11 +1276,13 @@ void ExpertPool::wait_done(int n) {
     }
 }
 
-void ExpertPool::native_rows(int e, int r0, int r1) {
+void ExpertPool::native_rows(int e, int r0, int r1, int m) {
     // the native row phases' work for expert `e` of the batch, rows [r0, r1) of its gate/up (mode 5) or down (mode 6)
+    const int ph = m != 0 ? m : mode_;   // QuantLab (complete build, 11/30): Sync's mode 10 passes the task's own phase
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
-    if (mode_ == 5 && q2_native_kernels(nfmt->gu_type)) {
+    if (mode_ == 10 && ph == 6) wait_intermediate(e);   // QuantLab (11/13): its intermediate first
+    if (ph == 5 && q2_native_kernels(nfmt->gu_type)) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
         thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
         float* gp[MAXT];
@@ -1292,13 +1294,15 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
         for (int t = 0; t < mjobs_[e].nt; ++t)
             for (int r = r0; r < r1; ++r)
                 sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
-    } else if (mode_ == 5) {
+        if (fq_on_) fq_tail(e, r1 - r0);
+    } else if (ph == 5) {
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
             native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         else
             native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+        if (fq_on_) fq_tail(e, r1 - r0);
     } else if (q2_native_kernels(nfmt->d_type)) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
         const ActQ* a2[MAXT];
@@ -1369,8 +1373,14 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             // Task j of T over R rows of `h` per expert from matrix row `row0`: the whole phase (R = mrows_, h = per,
             // row0 = 0) or, under the NUMA split, this thread's slice (slice-local row g -> expert g / h, matrix row
             // row0 + g % h)
-            const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
+            // QuantLab (11/13) mode 10 (STRATA_QL_POOL_ONEPHASE): both phases in one batch, `m` the task's own phase
+            int m = mode_;
             int64_t R = mrows_, T = mtasks_, j = i;
+            if (mode_ == 10) {
+                if ((int) i < t5_) { m = 5; R = mrows5_; T = t5_; }
+                else { m = 6; R = mrows6_; T = t6_; j = (int64_t) i - t5_; }
+            }
+            const int per = m == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
             int h = per, row0 = 0;
             if (sliced) {
                 const NodeSync& ns = nsync_[(size_t) s];
@@ -1381,7 +1391,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const int e = (int) (g / h), l0 = (int) (g % h);
                 const int l1 = (int) std::min<int64_t>(h, l0 + (g1 - g));
                 const int r0 = row0 + l0, r1 = row0 + l1;
-                native_rows(e, r0, r1);
+                native_rows(e, r0, r1, m);
                 g += l1 - l0;
             }
         } else {
@@ -1410,7 +1420,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             w.tasks.fetch_add(1, std::memory_order_relaxed);
         }
         if (ql_busy_on && mode_ >= 5)
-            (mode_ == 5 || (mode_ == 7 && (int) i < dep_nb_ * dep_k_gu_) ? ql_busy_gu_ns : ql_busy_down_ns).fetch_add((long long) (now_ns() - ql_t0), std::memory_order_relaxed);
+            (mode_ == 5 || (mode_ == 7 && (int) i < dep_nb_ * dep_k_gu_) || (mode_ == 10 && (int) i < t5_) ? ql_busy_gu_ns : ql_busy_down_ns).fetch_add((long long) (now_ns() - ql_t0), std::memory_order_relaxed);
         if (sliced) {
             NodeSync& ns = nsync_[(size_t) s];
             const uint32_t t = (uint32_t) ns.tasks;
@@ -1569,6 +1579,42 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+// the same call the host makes between the phases.  QuantLab (11/26, review bug 4): in the expert's own format (its job's
+// fmt, as its gate/up and down rows use; the batch's only without one) - a mixed layer's expert whose down differs from the
+// layer's representative had its intermediate made for the other format.  (complete build, 11/30: from 4a88d76d3)
+void ExpertPool::fq_tail(int e, int rows) {
+    const NativeFmt& fe = mjobs_[e].fmt != nullptr ? *mjobs_[e].fmt : *nfmt_;
+    const int n_ff = (int) fe.n_ff;
+    if (fq_rows_[(size_t) e].fetch_add(rows, std::memory_order_acq_rel) + rows != n_ff) return;
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    for (int t = 0; t < mjobs_[e].nt; ++t)
+        if (q2_native_kernels(fe.d_type)) act_quant_any(sb.ff[t], FF, sb.a2[t]);
+        else native_quant_h(fe, sb.ff[t], sb.hq[t]);
+    // QuantLab (11/13) mode 10: the intermediate is there - n_ff + 1 releases the expert's down tasks
+    fq_rows_[(size_t) e].store(n_ff + 1, std::memory_order_release);
+}
+
+// QuantLab (11/13) mode 10: a down task's expert still being computed (its gate/up tasks were all claimed before this
+// task - the claims go in index order - so they are running and finish): spin until fq_tail has released it
+void ExpertPool::wait_intermediate(int e) {
+    const int32_t n_ff = (int32_t) (mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_)->n_ff;   // fq_tail's (review bug 4)
+    uint32_t spins = 0;
+    std::chrono::steady_clock::time_point t0{};
+    while (fq_rows_[(size_t) e].load(std::memory_order_acquire) <= n_ff) {
+        strata_cpu_pause();
+        if ((++spins & 1023u) != 0) continue;
+        const auto now = std::chrono::steady_clock::now();
+        if (spins == 1024u) t0 = now;
+        else if (now - t0 > kStall) {
+            std::fprintf(stderr, "strata: the CPU expert pool stalled: a down task waited for expert %d's intermediate - "
+                                 "stopping the engine (issue #29)\n", e);
+            strata::core::release_gpu_waits(stderr);
+            std::fflush(stderr);
+            std::abort();
+        }
+    }
+}
+
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1578,6 +1624,33 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         narithmetic_ = arithmetic;
+        // QuantLab (11/13) STRATA_QL_POOL_ONEPHASE (default on since the complete build, 11/30, the person; =0: upstream's
+        // STRATA_POOL_DEP below): gate/up and down in one batch (mode 10) - no barrier and no serial quantization between them:
+        // each expert's intermediate is quantized by the task that completes its gate/up rows (the same native_quant_h call as
+        // the host's), and its down tasks start as soon as that is done.  The same rows from the same inputs: the same bits.
+        // Not under the NUMA split (its slices keep their phases) nor upstream's static slices.
+        static const bool one_phase = [] {
+            const char* v = std::getenv("STRATA_QL_POOL_ONEPHASE");
+            const bool on = v == nullptr || std::atoi(v) != 0;
+            std::fprintf(stderr, "strata: CPU expert pool: %s\n", on ? "Sync's one-batch layer call (STRATA_QL_POOL_ONEPHASE; 0: upstream's STRATA_POOL_DEP)"
+                                                                 : "upstream's STRATA_POOL_DEP (STRATA_QL_POOL_ONEPHASE=0)");
+            return on;
+        }();
+        if (one_phase && numa_n_ == 0 && !static_slices_ && n_ > 1) {
+            for (int e = 0; e < nb; ++e) fq_rows_[(size_t) e].store(0, std::memory_order_relaxed);
+            fq_on_ = true;
+            mrows5_ = (int64_t) nb * f.n_ff;
+            mrows6_ = (int64_t) nb * f.n_embd;
+            t5_ = phase_tasks(mrows5_);
+            t6_ = phase_tasks(mrows6_);
+            const auto a = std::chrono::steady_clock::now();
+            run_phase(10, t5_ + t6_);
+            const auto d = std::chrono::steady_clock::now();
+            fq_on_ = false;
+            ms_multi_gu += std::chrono::duration<double, std::milli>(d - a).count();   // both phases: the down wall stays 0
+            if (diag_pool_on()) ++dg_batches_;
+            continue;
+        }
         if (dep_on_ && !static_slices_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
