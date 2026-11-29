@@ -114,6 +114,12 @@ option(STRATA_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1100, gf
 # 1,865-1,889 without, a 4K one 2,865-2,963 against 2,548-2,638; the group buffers lend 205 more seats): OFF in the shipped builds -
 # no MMQ in the exe, upstream's no_mmq_symbols holds.  The code stays; ON builds it for a check.
 option(STRATA_QL_MMQ_SHORT "QuantLab: MMQ for Sync's mixed layers in short prompt chunks (CUDA; llama.cpp's MMQ from third_party/strata-llama)" OFF)
+# QuantLab (11/27, R5; 11/30 on 0.2.23): the decode kernels of the formats a Sync pack does not use - iq_kernels.cu's grouped experts of the
+# GGUF formats and its i-quant / trellis dense MMVQ (strata_iqx), native_mmvq.cu's dense MMVQ of Q4_0 / Q5_0 / IQ4_NL / Q6_K / IQ4_XS /
+# Q2_0 (strata_mmvqx) - as libraries next to the CUDA engine, opened at start for a model that has such a layer or matrix: the engine
+# loads every kernel of its own binary at start (CUDA_MODULE_LOADING=EAGER), so these took VRAM from every model.  CUDA only (HIP,
+# gfx906: as before).  OFF: everything in the engine (the same commit's A/B).
+option(STRATA_KERNEL_SPLIT "Decode kernels of the formats a model does not use as libraries next to the CUDA engine" ON)
 # The community-made AMD changes (include/strata/core/amd_community.hpp): on by default.  This option is the build half of the one
 # switch STRATA_AMD_COMMUNITY_TUNING: OFF compiles the portable signed-byte dot for gfx1010 again (the SDWA sequence of #4855).
 # The rocBLAS tables are switched at run time (STRATA_AMD_COMMUNITY_TUNING=0).

@@ -105,6 +105,11 @@ public:
         return o;
     }
     void write_report() {
+#if defined(STRATA_IQX_LIB) || defined(STRATA_MMVQX_LIB)
+        // QuantLab (11/30, R5 on rb): a decode library next to the engine (strata_iqx, strata_mmvqx) holds a singleton of its own;
+        // the engine's report is the one written (the moved formats' own counts are not in it: a Sync pack has none of them)
+        return;
+#endif
         const char* p = std::getenv("STRATA_DISPATCH_REPORT");
         if (!on_ || p == nullptr || p[0] == '\0') return;
         const std::string j = json();

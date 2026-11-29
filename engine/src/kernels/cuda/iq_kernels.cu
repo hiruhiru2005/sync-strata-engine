@@ -7,6 +7,11 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/kernels/iqx_lib.hpp"   // QuantLab (11/27, R5): STRATA_IQX_FWD forwards the GGUF formats' kernels to strata_iqx
+// the engine's copy forwards; strata_iqx's copy (built with strata_kernels' definitions and STRATA_IQX_LIB) is the real one
+#if defined(STRATA_IQX_FWD) && !defined(STRATA_IQX_LIB)
+#define STRATA_IQX_ENGINE 1
+#endif
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -4357,6 +4362,7 @@ __global__ void dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* 
     }
 }
 // gate/up: superblock i of a role matrix (n_embd/256 per row) -> interleaved row 2r + parity
+#if !defined(STRATA_IQX_LIB)   // QuantLab (11/27, R5): the engine's (its launcher stops in strata_iqx): a non-template kernel is built wherever it is defined
 __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const void* __restrict__ up, int64_t per_row,
                                   __half* __restrict__ y, const float* __restrict__ tail) {
     const int64_t i = blockIdx.x;
@@ -4373,6 +4379,7 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
         }
     }
 }
+#endif   // !STRATA_IQX_LIB (dequant_gu_kernel)
 
 // QuantLab (10/31): R1Q2 blocks (4K code bytes, the scales apart) to FP16.  One 32-thread block per 256 values (two
 // 128-blocks, global block g = 2 i + blk of the row-major matrix), lanes as dq_tq; the scale of block g (row g / nb,
@@ -5937,6 +5944,7 @@ static bool tq_mma_cc_ok() {
     return ok;
 #endif
 }
+#if !defined(STRATA_IQX_ENGINE)   // QuantLab (11/27, R5): strata_iqx's (its kernels are not the engine's)
 void launch_tq_bih3(int t, const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
                     cudaStream_t s) {
     if (ncols < 1 || ncols > 8 || n_in % 128 != 0) {
@@ -5968,6 +5976,7 @@ void launch_tq_bih3(int t, const uint8_t* W, size_t rb, const block_q8_1* X, flo
         default: launch_tq_bih3_ty<194>(W, rb, X, y, n_in, n_out, ncols, s); break;
     }
 }
+#endif   // !STRATA_IQX_ENGINE (launch_tq_bih3)
 
 // False (nothing launched) outside the scratch's limits: the caller runs mmvq_multi_kernel then.
 template<int TY>
@@ -6670,6 +6679,7 @@ void expdec_note(const NativeExpertLayout& L, bool gu, bool taken, cudaStream_t 
 }
 
 // false: EXPDEC is off or does not take this layout (the caller launches the default kernels)
+#if !defined(STRATA_IQX_ENGINE)   // QuantLab (11/27, R5): strata_iqx's (its kernels are not the engine's)
 bool expdec_gu(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, float* gate,
                float* up) {
@@ -6685,6 +6695,7 @@ bool expdec_gu(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cuda
     }
     return true;
 }
+#endif   // !STRATA_IQX_ENGINE (expdec_gu)
 template<int TD, int R>
 void expdec_down_r(int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                    const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
@@ -6703,6 +6714,7 @@ void expdec_down_t(int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigne
         default: expdec_down_r<TD, 4>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
     }
 }
+#if !defined(STRATA_IQX_ENGINE)   // QuantLab (11/27, R5): strata_iqx's (its kernels are not the engine's)
 bool expdec_down(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, float* out) {
     if (!expdec_mode() || g_old_kernels) return false;
@@ -6712,6 +6724,7 @@ bool expdec_down(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cu
     else expdec_down_t<42>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     return true;
 }
+#endif   // !STRATA_IQX_ENGINE (expdec_down)
 
 // STRATA_SM86_DOWN_WS (opt-in, default 0 = off): bit-exact sm_86 down kernels for n_ff=640:
 //   =1 or =6: IQ4_NL (20) -> sm86_down_iq4nl_clean_kernel (rb=32, 0 stack spill); Q2_0 (42) -> expdec_down_kernel<42,2> (rb=64)
@@ -7148,6 +7161,7 @@ bool down_ws_on(const NativeExpertLayout& L) {
     return per_dev[dev] == 2;
 }
 
+#if !defined(STRATA_IQX_ENGINE)   // QuantLab (11/27, R5): strata_iqx's (its kernels are not the engine's)
 void launch_down_ws(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                     const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, float* out) {
     const int rb = L.d_type == 20 ? 32 : 64;
@@ -7161,6 +7175,7 @@ void launch_down_ws(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups,
         else native_down_ws_kernel<42, 4><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
 }
+#endif   // !STRATA_IQX_ENGINE (launch_down_ws)
 #endif  // STRATA_DOWN_WS_BUILT
 
 
@@ -7494,6 +7509,7 @@ int nib_gu_proto_env() {
 }
 
 // The gate/up of a converted layer's VRAM groups: native_gu_multi_kernel's grid and outputs.
+#if !defined(STRATA_IQX_ENGINE)   // QuantLab (11/27, R5): strata_iqx's (its kernels are not the engine's)
 void launch_gu_nib(const NativeExpertLayout& L, dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr,
                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
                    float* gate, float* up) {
@@ -7529,6 +7545,7 @@ void launch_gu_nib(const NativeExpertLayout& L, dim3 grid, cudaStream_t s, const
     }
 #undef STRATA_NIB_GU
 }
+#endif   // !STRATA_IQX_ENGINE (launch_gu_nib)
 
 // ---- the load-time transcoder (expert_nibble.hpp's transcode)
 template<int TG>
@@ -7864,7 +7881,12 @@ constexpr bool nib_layout(const NativeExpertLayout& L) {
 
 }  // namespace
 
-void iq_set_old_kernels(bool old) { g_old_kernels = old; }
+void iq_set_old_kernels(bool old) {
+    g_old_kernels = old;
+#if defined(STRATA_IQX_ENGINE)
+    iqx_lib::set_int(iqx_lib::kOldKernels, old ? 1 : 0, 0);
+#endif
+}
 bool iq_old_kernels() { return g_old_kernels; }
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
@@ -7921,7 +7943,21 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
     check("quantize_q8_1_rows");
 }
 
+bool iq_mmvq_type(int t) noexcept {
+    if (t >= 182 && t <= 194) return true;   // bih3
+    switch (t) {
+#define STRATA_MMVQ_T(T) case T: return true;
+        STRATA_MMVQ_FMTS(STRATA_MMVQ_T)
+#undef STRATA_MMVQ_T
+        default: return false;
+    }
+}
+
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_IQX_ENGINE)
+    iqx_lib::mmvq(t, w, x_q8_1, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_iqx's kernels
+}
+#else
     const size_t rb = iq_row_bytes(t, n_in);
     cudaStream_t s = (cudaStream_t) stream;
     const auto* W = (const uint8_t*) w;
@@ -7939,14 +7975,21 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     }
     check("iq_mmvq");
 }
+#endif   // !STRATA_IQX_ENGINE
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
+#if defined(STRATA_IQX_LIB)   // QuantLab (11/27, R5): the engine's (prompt path / embeddings): strata_iqx holds none of its kernels
+    std::fprintf(stderr, "strata_iqx: iq_dequant_f16 is the engine's, not this library's\n");
+    std::abort();
+#else
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
+#endif
 }
 
 namespace {
+#if !defined(STRATA_IQX_LIB)   // QuantLab (11/27, R5): the engine's (its launcher stops in strata_iqx): a non-template kernel is built wherever it is defined
 __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, size_t row_bytes,
                                   const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ y) {
     const int t = blockIdx.y;
@@ -7954,26 +7997,41 @@ __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, siz
     const uint8_t* row = table + (size_t) tokens[t] * row_bytes;
     dq_dispatch<float>(ty, row, b, y + (size_t) t * n_embd + b * QK_K, threadIdx.x);
 }
+#endif   // !STRATA_IQX_LIB (embed_rows_kernel)
 }  // namespace
 
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
+#if defined(STRATA_IQX_LIB)   // QuantLab (11/27, R5): the engine's (prompt path / embeddings): strata_iqx holds none of its kernels
+    std::fprintf(stderr, "strata_iqx: iq_embed_rows is the engine's, not this library's\n");
+    std::abort();
+#else
     if (n_tok <= 0) return;
     if (n_embd % 256 != 0 || !embed_type_supported(t)) { std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1); }
     embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
         t, (const uint8_t*) table, row_bytes, tokens, n_embd, out);
     check("iq_embed_rows");
+#endif
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
+#if defined(STRATA_IQX_LIB)   // QuantLab (11/27, R5): the engine's (prompt path / embeddings): strata_iqx holds none of its kernels
+    std::fprintf(stderr, "strata_iqx: iq_dequant_f32 is the engine's, not this library's\n");
+    std::abort();
+#else
     if (n % 256 != 0 || !embed_type_supported(t)) { std::fprintf(stderr, "iq_dequant_f32: bad arguments\n"); std::exit(1); }
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst, nullptr);
     check("iq_dequant_f32");
+#endif
 }
 
 void iq_dequant_expert_r1q2_f16(int gu_type, int d_type, const uint8_t* blob, int64_t n_ff, int64_t n_embd, size_t up_off,
                                 size_t down_off, size_t sc_off, const float (&p2)[3][4], uint16_t* dst_gu, uint16_t* dst_d,
                                 void* stream) {
+#if defined(STRATA_IQX_LIB)   // QuantLab (11/27, R5): the engine's (prompt path / embeddings): strata_iqx holds none of its kernels
+    std::fprintf(stderr, "strata_iqx: iq_dequant_expert_r1q2_f16 is the engine's, not this library's\n");
+    std::abort();
+#else
     if (n_embd % 256 != 0 || (n_embd * n_ff) % 256 != 0 || n_ff % 128 != 0) {
         std::fprintf(stderr, "iq_dequant_expert_r1q2_f16: widths %lld / %lld\n", (long long) n_embd, (long long) n_ff);
         std::exit(1);
@@ -8014,16 +8072,22 @@ void iq_dequant_expert_r1q2_f16(int gu_type, int d_type, const uint8_t* blob, in
         std::exit(1);
     }
     check("iq_dequant_expert_r1q2_f16");
+#endif
 }
 
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* tail) {
+#if defined(STRATA_IQX_LIB)   // QuantLab (11/27, R5): the engine's (prompt path / embeddings): strata_iqx holds none of its kernels
+    std::fprintf(stderr, "strata_iqx: iq_dequant_gu_f16 is the engine's, not this library's\n");
+    std::abort();
+#else
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
     if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
     check("iq_dequant_gu_f16");
+#endif
 }
 
 // A bad block is a pack or caller error (expert_layout_load already refuses a block that does not divide the expert
@@ -8162,10 +8226,15 @@ void native_expert_nib_set_variant(int v) {
 #else
     (void) v;
 #endif
+#if defined(STRATA_IQX_ENGINE)
+    iqx_lib::set_int(iqx_lib::kNibVariant, v, 0);
+#endif
 }
 
 bool native_expert_nib_variant_attr(int v, int gu_type, int* regs, int* local_bytes, int* blocks_per_sm) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if defined(STRATA_IQX_ENGINE)
+    return iqx_lib::nib_variant_attr(v, gu_type, regs, local_bytes, blocks_per_sm);   // QuantLab (11/27, R5): its kernels
+#elif STRATA_EXPERT_NIBBLE_BUILT
     cudaFuncAttributes a{};
     if (!nibx_launch(gu_type, v, dim3(80, 1), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &a)) return false;
     *regs = a.numRegs;
@@ -9130,10 +9199,14 @@ void native_expert_set_mode(int mode, int phase) {
     (void) mode;
 #endif
     g_exp_phase = phase;
+#if defined(STRATA_IQX_ENGINE)
+    iqx_lib::set_int(iqx_lib::kMode, mode, phase);
+#endif
 }
 
 namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
+#if !defined(STRATA_IQX_LIB)   // QuantLab (11/30, R5 on rb): OWN-I8 is the engine's (native_expert_i8 below)
 #include "i8_expert.cuh"   // OWN-I8: our own int8 dot-product kernels (native_expert_i8 below)
 // OWN-I8: STRATA_EXPERT_I8, read once: 1 = on, 0 = off, -1 = not set (then the card class decides: i8_expert_rule.hpp)
 std::atomic<bool> g_i8_mmq_free{false};   // set before main by a build without MMQ (native_expert_i8_set_mmq_free)
@@ -9190,10 +9263,18 @@ I8Volta i8_volta() {
     return per[dev];
 #endif
 }
+#endif   // !STRATA_IQX_LIB (OWN-I8's helpers)
 }  // namespace
 
-void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
+void native_grouped_set_v1(bool v1) {
+    g_grouped_v1 = v1;
+#if defined(STRATA_IQX_ENGINE)
+    iqx_lib::set_int(iqx_lib::kGroupedV1, v1 ? 1 : 0, 0);
+#endif
+}
 
+#if !defined(STRATA_IQX_LIB)   // QuantLab (11/30, R5 on rb): OWN-I8 is the engine's prompt path's (prefill.cpp, q36):
+                                // strata_iqx holds none of its kernels
 size_t native_expert_i8_smem_limit() noexcept { return i8_smem_limit(); }
 
 NativeExpertI8Launch native_expert_i8_last_launch() noexcept {
@@ -9355,8 +9436,14 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else i8_launch<42, false>(tm, a, s);
     check("native_expert_i8/down");
 }
+#endif   // !STRATA_IQX_LIB (native_expert_i8)
 
-void native_expert_set_expdec(int on) { g_expdec = on < 0 ? -1 : (on ? 1 : 0); }
+void native_expert_set_expdec(int on) {
+    g_expdec = on < 0 ? -1 : (on ? 1 : 0);   // rb: -1 = the card's default (expdec_mode)
+#if defined(STRATA_IQX_ENGINE)
+    iqx_lib::set_int(iqx_lib::kExpdec, on, 0);   // QuantLab (11/27, R5): forwarded as given, -1 included
+#endif
+}
 int native_expert_expdec() { return expdec_mode(); }
 void native_expert_set_expdec_params(const NativeExpertExpdecParams& p) {
     if (p.gu_rows_per_lane > 0) g_expdec_r = p.gu_rows_per_lane;
@@ -9367,6 +9454,9 @@ void native_expert_set_expdec_params(const NativeExpertExpdecParams& p) {
     if (p.gu_rows_per_block >= 0) g_expdec_rb = p.gu_rows_per_block;
     if (p.down_rows_per_block >= 0) g_expdec_drb = p.down_rows_per_block;
     if (p.min_blocks > 0) g_expdec_minblk = p.min_blocks;
+#if defined(STRATA_IQX_ENGINE)
+    iqx_lib::set_expdec_params(p);
+#endif
 }
 NativeExpertExpdecParams native_expert_expdec_params() {
     NativeExpertExpdecParams p;
@@ -9422,6 +9512,46 @@ void ql_bw_probe(const unsigned long long* d_ptrs, const unsigned long long* d_s
     else ql_bw_probe_kernel<1><<<g, 256, 0, s>>>(d_ptrs, d_sizes, n, d_out);
 }
 
+// QuantLab (11/27, R5): the values the namespace-scope initializers of this file took from the environment (and the
+// setters since), as text; strata_iqx's copy of the file must hold the same ones (iqx_loader.cpp)
+bool iq_kernels_open_for_start(bool needed, std::string& err) {
+#if defined(STRATA_IQX_ENGINE)
+    return iqx_lib::open_for_start(needed, err);
+#else
+    (void) needed;
+    (void) err;
+    return true;
+#endif
+}
+
+std::string iq_static_state() {
+    std::string s;
+    auto add = [&](const char* k, long long v) { s += k; s += '='; s += std::to_string(v); s += ' '; };
+    add("kq_split", g_kq_split ? 1 : 0);
+    add("old", g_old_kernels ? 1 : 0);
+    add("no_sub16", g_no_sub16_gu ? 1 : 0);
+    add("stage", g_stage_grid ? 1 : 0);
+    add("stage_mmvq", g_stage_grid_mmvq ? 1 : 0);
+    add("v1", g_grouped_v1 ? 1 : 0);
+    add("expdec", g_expdec);
+    add("ed_r", g_expdec_r);
+    add("ed_dr", g_expdec_dr);
+    add("ed_minb", g_expdec_minb);
+    add("ed_d20", g_expdec_d20);
+    add("ed_down", g_expdec_down);
+    add("ed_rb", g_expdec_rb);
+    add("ed_drb", g_expdec_drb);
+    add("ed_minblk", g_expdec_minblk);
+    add("phase", g_exp_phase);
+#if STRATA_EXP_LAYOUTS
+    add("mode", g_exp_mode);
+#endif
+#if STRATA_EXPERT_NIBBLE_BUILT
+    add("nib", g_nib_variant);
+#endif
+    return s;
+}
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -9429,6 +9559,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
+#if !defined(STRATA_IQX_LIB)   // QuantLab (11/30, R5 on rb): the engine's (above the forward): strata_iqx links no nvfp4_decode_sm120
     // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
     // single-token T=1 (cap_entries <= 10) stays on sub-warp row_dot_20_sub8 to avoid m16n8k16 N=8 padding.
     if (!g_grouped_v1 && cap_entries > 10 && L.gu_type == 40 && L.d_type == 40 && !L.gu_nib && L.had_block == 0 && g_exp_phase == 0 &&
@@ -9441,6 +9572,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             return;
         }
     }
+#endif
     // (OWN-I8: this fallback no longer hands its calls to native_expert_i8: that kernel reads its own activation image, native_expert_i8_quantize's, and this call's rows are q8_1
     //  blocks.  The prompt path's MMQ groups, where the kernel was measured, quantize the image themselves.)
     cudaStream_t s = (cudaStream_t) stream;
@@ -9457,6 +9589,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
     if (L.gu_type == kTqMixedType) {   // QuantLab: a layer of per-expert trellis K (tq_mix.hpp), its own three passes
+#if defined(STRATA_IQX_LIB)   // QuantLab (11/27, R5): the per-expert trellis layers are the engine's (above the forward)
+        std::fprintf(stderr, "strata_iqx: a per-expert trellis layer reached the library (the engine runs it)\n");
+        std::abort();
+#else
         const int64_t gyq = (grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
         // QuantLab (11/12) GUT: gate/up and the SwiGLU by native_gut_tqmix_kernel (one thread a block) - since the rebase onto
         // 0.2.23 the only gate/up of a per-expert K layer (the load refuses a mixed layer without R1Q2 blocks: expert_layout.cpp)
@@ -9501,7 +9637,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         }
         check("native_expert_grouped/down (per-expert K)");
         return;
+#endif
     }
+#if defined(STRATA_IQX_ENGINE)
+    // QuantLab (11/27, R5): every other layout's kernels (the GGUF formats' gate/up, SwiGLU and down variants) are
+    // strata_iqx's, the same code built there; the per-expert trellis layers above stay in the engine
+    (void) f; (void) gate; (void) up; (void) h; (void) hq; (void) X;
+    iqx_lib::grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch, out, stream,
+                     grid_groups);
+#else
     // STRATA_EXPERT_NIBBLE (nib_layout): only the gate/up step below takes another kernel (launch_gu_nib, in place of
     // launch_gu); SwiGLU, the q8_1 quantization and the down rows (GGUF, at L.down_off) are the layout's own
     static const bool v2 = [] { const char* v = std::getenv("STRATA_EXPERT_V2"); return v && v[0] == '1'; }();
@@ -9793,6 +9937,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
+#endif   // !STRATA_IQX_ENGINE
 }
 
 }  // namespace strata::kernels
@@ -10306,6 +10451,10 @@ bool w2_on() {
 
 bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, int K, const void* X, int ldx,
                          const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream) {
+#if defined(STRATA_IQX_LIB)   // QuantLab (11/27, R5): the engine's (prompt path / embeddings): strata_iqx holds none of its kernels
+    std::fprintf(stderr, "strata_iqx: gemm_iq_f16_grouped is the engine's, not this library's\n");
+    std::abort();
+#else
     if (n_out % WG_BN != 0 || n_experts <= 0 || max_rows <= 0 || ldy % 4 != 0) return false;
     {   // the tiles are tensor-core kernels: a pre-Volta card has no body for them (the sm_60 pass compiles them empty)
         int cur = 0, major = 0;
@@ -10357,6 +10506,7 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
         gemm_iq_f16_grouped_kernel<256, false><<<grid, WG_THREADS, smem(256), s>>>(ty, (const uint8_t*) W, expert_bytes, row_bytes, K,
                                                                                   (const __half*) X, ldx, bounds, mt, Y, ldy);
     return cudaGetLastError() == cudaSuccess;
+#endif
 }
 }  // namespace strata::kernels
 #else

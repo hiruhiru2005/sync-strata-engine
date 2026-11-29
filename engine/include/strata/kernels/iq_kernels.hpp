@@ -212,6 +212,13 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
 /// Y FP32 (ldy).  FP16 tensor cores, FP32 sums.  false: not launched (shape or type not covered).  CUDA only.
 bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, int K, const void* X, int ldx,
                          const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream);
+/// QuantLab (11/27, R5): with STRATA_KERNEL_SPLIT (CUDA) the GGUF formats' grouped expert kernels and the i-quant / trellis
+/// dense MMVQ are strata_iqx's (iqx_lib.hpp).  At start (generate.cpp, before the expert cache) the engine opens it when
+/// `needed` - the model has a layer of such experts or such a dense matrix - and never after.  false: missing or unusable
+/// (err).  Without the split: true, nothing done.
+bool iq_kernels_open_for_start(bool needed, std::string& err);
+/// the dense types iq_mmvq takes
+bool iq_mmvq_type(int ggml_type) noexcept;
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
 

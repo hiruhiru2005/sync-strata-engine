@@ -22,6 +22,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/mmvqx_lib.hpp"   // QuantLab (11/27, R5): mmvqx_type, native_mmvq_open_for_start
 #include "strata/kernels/native_moe.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -5462,6 +5463,30 @@ int strata::qwen35::run(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
+    }
+    // QuantLab (11/27, R5): with STRATA_KERNEL_SPLIT (CUDA) the decode kernels of the formats a Sync pack never meets are
+    // libraries next to the engine: strata_iqx (the GGUF formats' grouped experts, the i-quant / trellis dense MMVQ) and
+    // strata_mmvqx (the dense MMVQ of Q4_0 / Q5_0 / IQ4_NL / Q6_K / IQ4_XS / Q2_0).  Decided here from the file's tensor
+    // types, before the free VRAM is measured for the prompt chunk and the experts' placement (with EAGER loading a library's
+    // kernels take their VRAM when it opens), and sealed: strata_iqx for a file with experts (this family's are GGUF-format
+    // ones, native_expert_grouped) or a matrix native_mmvq hands to iq_mmvq (iqx_dense_type: Q5_1, an i-quant, a trellis
+    // type), strata_mmvqx for a matrix of its types (the embeddings
+    // read rows, not these kernels).  Without the split nothing happens here.
+    {
+        bool need_iqx = false, need_mmvqx = false;
+        for (size_t s = 0; s < m.file->size(); ++s)
+            for (const auto& ti : m.file->shard(s).tensors()) {
+                if (ti.name == "token_embd.weight" || ti.name == "per_layer_token_embd.weight") continue;
+                if (ti.name.find("_exps.") != std::string::npos) { need_iqx = true; continue; }
+                need_iqx = need_iqx || strata::kernels::iqx_dense_type((int) ti.type);   // (not iq_mmvq_type: mmvqx_lib.hpp)
+                need_mmvqx = need_mmvqx || strata::kernels::mmvqx_type((int) ti.type);
+            }
+        std::string kerr;
+        if (!strata::kernels::iq_kernels_open_for_start(need_iqx, kerr) ||
+            !strata::kernels::native_mmvq_open_for_start(need_mmvqx, kerr)) {
+            std::fprintf(stderr, "strata-q36: the decode kernels: %s\n", kerr.c_str());
+            return 1;
+        }
     }
     Engine E;
     E.kv_mode = kv_mode;

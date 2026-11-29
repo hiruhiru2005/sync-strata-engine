@@ -120,6 +120,60 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  # QuantLab (11/27, R5; 11/30 on 0.2.23): the decode kernels of the formats a Sync pack does not use as libraries next to the CUDA
+  # engine (STRATA_KERNEL_SPLIT, CMakeLists.txt), each a source of strata_kernels compiled again with strata_kernels' own
+  # definitions, options and include directories (the source files' own properties - native_mmvq.cu's --use_fast_math - are the
+  # directory's, so they hold for both) and opened at start by the engine (src/kernels/iqx_loader.cpp, mmvqx_loader.cpp).
+  if(STRATA_KERNEL_SPLIT AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+    # the identity of this build tree (mmqf_build_id.h, R4's form: a library from another tree is refused at start).  Written when
+    # the tree has none, so a reconfigure (build scripts configure every time) leaves it and the files that include it as they are.
+    set(_strata_mmqf_dir ${CMAKE_BINARY_DIR}/mmqf)
+    if(NOT EXISTS ${_strata_mmqf_dir}/mmqf_build_id.h)
+      string(TIMESTAMP _strata_mmqf_stamp "%Y%m%dT%H%M%S" UTC)
+      string(RANDOM LENGTH 8 _strata_mmqf_rand)
+      file(WRITE ${_strata_mmqf_dir}/mmqf_build_id.h
+           "#pragma once\n#define STRATA_MMQF_BUILD_ID \"${PROJECT_VERSION}-${_strata_mmqf_stamp}-${_strata_mmqf_rand}\"\n")
+    endif()
+    if(NOT WIN32)
+      target_link_libraries(strata_kernels PUBLIC ${CMAKE_DL_LIBS})   # lib_open.hpp: dlopen
+    endif()
+    # strata_iqx (include/strata/kernels/iqx_lib.hpp): iq_kernels.cu again (STRATA_IQX_LIB) with every GGUF-format layout's grouped
+    # expert kernels and the i-quant / trellis dense MMVQ; the engine's copy (STRATA_IQX_FWD) keeps the per-expert trellis layers,
+    # NVFP4's Tensor Core branch, OWN-I8 (the prompt path's int8 experts), the SwiGLU / q8_1 / Hadamard steps and the run-time-type
+    # kernels, and forwards the rest
+    target_compile_definitions(strata_kernels PRIVATE STRATA_IQX_FWD=1)
+    target_sources(strata_kernels PRIVATE src/kernels/iqx_loader.cpp)
+    target_include_directories(strata_kernels PRIVATE ${_strata_mmqf_dir})
+    add_library(strata_iqx SHARED src/kernels/cuda/iqx_lib.cu src/kernels/cuda/iq_kernels.cu)
+    target_compile_definitions(strata_iqx PRIVATE $<TARGET_PROPERTY:strata_kernels,COMPILE_DEFINITIONS> STRATA_IQX_LIB=1)
+    target_compile_options(strata_iqx PRIVATE $<TARGET_PROPERTY:strata_kernels,COMPILE_OPTIONS>)
+    target_include_directories(strata_iqx PRIVATE $<TARGET_PROPERTY:strata_kernels,INCLUDE_DIRECTORIES>
+                               ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${_strata_mmqf_dir})
+    set_target_properties(strata_iqx PROPERTIES CUDA_RUNTIME_LIBRARY Static POSITION_INDEPENDENT_CODE ON
+                          CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden)
+    if(TARGET CUDA::cuda_driver)
+      target_link_libraries(strata_iqx PRIVATE CUDA::cuda_driver)
+    endif()
+    add_dependencies(strata_kernels strata_iqx)
+    # strata_mmvqx (include/strata/kernels/mmvqx_lib.hpp): native_mmvq.cu again (STRATA_MMVQX_LIB) with the dense MMVQ of Q4_0 / Q5_0 /
+    # IQ4_NL / Q6_K / IQ4_XS / Q2_0 and dense_i8_tc.cu (its native_mmvq, which the engine hands those types whole, times and takes the
+    # INT8 Tensor Core GEMV with its own start-up tune picks) and rdna_mmvq.cu (0.2.23's RDNA hooks of native_mmvq.cu: on CUDA the
+    # stubs that answer false); the engine's copy (STRATA_MMVQX_FWD) keeps Q3_K / Q4_K / Q5_K / Q8_0
+    target_compile_definitions(strata_kernels PRIVATE STRATA_MMVQX_FWD=1)
+    target_sources(strata_kernels PRIVATE src/kernels/mmvqx_loader.cpp)
+    add_library(strata_mmvqx SHARED src/kernels/cuda/mmvqx_lib.cu src/kernels/cuda/native_mmvq.cu src/kernels/cuda/dense_i8_tc.cu
+                                    src/kernels/cuda/rdna_mmvq.cu)
+    target_compile_definitions(strata_mmvqx PRIVATE $<TARGET_PROPERTY:strata_kernels,COMPILE_DEFINITIONS> STRATA_MMVQX_LIB=1)
+    target_compile_options(strata_mmvqx PRIVATE $<TARGET_PROPERTY:strata_kernels,COMPILE_OPTIONS>)
+    target_include_directories(strata_mmvqx PRIVATE $<TARGET_PROPERTY:strata_kernels,INCLUDE_DIRECTORIES>
+                               ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${_strata_mmqf_dir})
+    set_target_properties(strata_mmvqx PROPERTIES CUDA_RUNTIME_LIBRARY Static POSITION_INDEPENDENT_CODE ON
+                          CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden)
+    if(TARGET CUDA::cuda_driver)
+      target_link_libraries(strata_mmvqx PRIVATE CUDA::cuda_driver)
+    endif()
+    add_dependencies(strata_kernels strata_mmvqx)
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)

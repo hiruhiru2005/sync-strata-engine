@@ -254,6 +254,7 @@ static QlPcieAuto& ql_pcie_auto() {
 #include "strata/prefill/moe_mmq.hpp"
 #endif
 #include "strata/core/native_dense.hpp"
+#include "strata/kernels/mmvqx_lib.hpp"   // QuantLab (11/27, R5)
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -9396,6 +9397,36 @@ int main(int argc, char** argv) {
         }
         return bytes;
     };
+    // QuantLab (11/27, R5): with STRATA_KERNEL_SPLIT (CUDA) the decode kernels of the formats a Sync pack never meets are
+    // libraries next to the engine: strata_iqx (the GGUF formats' grouped experts, the i-quant / trellis dense MMVQ) and
+    // strata_mmvqx (the dense MMVQ of Q4_0 / Q5_0 / IQ4_NL / Q6_K / IQ4_XS / Q2_0).  Decided here: every dense matrix, the
+    // heads and the drafters are loaded (a load that packs a head of such a type opened strata_mmvqx already), the expert
+    // cache has not taken the free VRAM yet.  strata_iqx for a layer of GGUF-format experts (any layer that is not a
+    // per-expert trellis one, or no native layout), the remote / peer expert caches, or a dense matrix native_mmvq hands
+    // to iq_mmvq (iqx_dense_type); strata_mmvqx for a dense matrix of its types
+    // (the embeddings read rows, not these kernels), a head of them or --mtp-q4 (Q4_0).  After this no library opens: a
+    // call that needed one ends the engine with the reason.  Without the split nothing happens here.
+    {
+        const auto& xl = strata::kernels::cpu::expert_layout();
+        bool need_iqx = !xl.native || std::getenv("STRATA_QL_DENSE_TQ") != nullptr;
+        for (int64_t l = 0; !need_iqx && l < (int64_t) xl.fmt.size(); ++l) need_iqx = !xl.layer_mixed(l);
+        // the remote and peer expert caches compute a layer with its fmt[] format (a mixed layer's largest) through
+        // native_expert_grouped, not the mixed kernels
+        need_iqx = need_iqx || o.peer_device >= 1 ||
+                   std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](auto v) { return v > 0; });
+        bool need_mmvqx = !o.mtp_q4.empty() || (native_head.loaded() && strata::kernels::mmvqx_type(native_head.type()));
+        for (const auto& [name, w] : wt.all()) {
+            if (w.native_type < 0 || name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
+            need_iqx = need_iqx || strata::kernels::iqx_dense_type(w.native_type);   // (not iq_mmvq_type: see mmvqx_lib.hpp)
+            need_mmvqx = need_mmvqx || strata::kernels::mmvqx_type(w.native_type);
+        }
+        std::string kerr;
+        if (!strata::kernels::iq_kernels_open_for_start(need_iqx, kerr) ||
+            !strata::kernels::native_mmvq_open_for_start(need_mmvqx, kerr)) {
+            std::fprintf(stderr, "strata generate: QuantLab: the decode kernels: %s\n", kerr.c_str());
+            return 1;
+        }
+    }
     float* d_logits = nullptr;
     if (cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
         (void) cudaGetLastError();

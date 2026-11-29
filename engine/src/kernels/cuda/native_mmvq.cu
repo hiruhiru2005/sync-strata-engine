@@ -25,6 +25,11 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/kernels/mmvqx_lib.hpp"   // QuantLab (11/27, R5): the moved types' kernels (strata_mmvqx)
+// the engine's copy forwards them; strata_mmvqx's copy (strata_kernels' definitions and STRATA_MMVQX_LIB) is the real one
+#if defined(STRATA_MMVQX_FWD) && !defined(STRATA_MMVQX_LIB)
+#define STRATA_MMVQX_ENGINE 1
+#endif
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -2802,7 +2807,9 @@ int q8_inplace_min_out() {
     return v;
 }
 #if !defined(__HIPCC__)
+#if !defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the packed Q8_0 (the engine's type); its inline launch builds the kernels
 #include "q8_sm60.cuh"
+#endif
 #endif
 
 // ============================ STRATA_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
@@ -2910,6 +2917,10 @@ bool q8_packed_shape(int n_in, int n_out) {   // the shapes native_q8_0_packed_k
 }
 
 bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: q8_packed_mmvq is the engine's, not this library's\n");
+    std::abort();
+#else
     auto& registry = q8_packed_registry();
 #if !defined(__HIPCC__)
     if ((q8_sm60_on() || q8_inplace_on()) && !registry.empty()) {
@@ -2975,6 +2986,7 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     }
     launch_check();
     return true;
+#endif
 }
 
 
@@ -3086,6 +3098,7 @@ void q6_packed_launch(const Q6Packed& w, const Q81Block* x, float* y, cudaStream
                                                                                     w.n_out, grid);
 }
 
+#if !defined(STRATA_MMVQX_ENGINE)   // QuantLab (11/27, R5): strata_mmvqx's
 bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     auto& registry = q6_packed_registry();
     if (registry.empty() || g_q6_bypass || (ncols > 1 && !g_multi_exact)) return false;
@@ -3123,6 +3136,7 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     launch_check();
     return true;
 }
+#endif   // !STRATA_MMVQX_ENGINE (q6_packed_mmvq)
 } // namespace
 
 bool native_q8_0_packed_enabled() {
@@ -3188,6 +3202,10 @@ bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const
 
 namespace {
 bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* what, bool quiet) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: q8_sm60_pack_impl is the engine's, not this library's\n");
+    std::abort();
+#else
 #if defined(__HIPCC__)
     (void) weights; (void) n_in; (void) n_out; (void) what; (void) quiet;
     return false;
@@ -3218,6 +3236,7 @@ bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* wha
         std::fprintf(stderr, "strata q8 sm60: packed %s (%d x %d, %.0f MiB more VRAM)\n", what, n_out, n_in,
                      double(bytes) / 1048576.0);
     return true;
+#endif
 #endif
 }
 } // namespace
@@ -3254,6 +3273,10 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
 void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
 
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: native_q8_0_sm60_pack_in_place is the engine's, not this library's\n");
+    std::abort();
+#else
 #if defined(__HIPCC__)
     (void) weights; (void) n_in; (void) n_out; (void) what;
     return false;
@@ -3285,6 +3308,7 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
     q8_sm60_owned()[weights] = nullptr;
     return true;   // the caller says what it packed
 #endif
+#endif
 }
 
 bool native_q6_k_packed_enabled() {
@@ -3296,6 +3320,10 @@ bool native_q6_k_packed_enabled() {
 }
 
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what) {
+#if defined(STRATA_MMVQX_ENGINE)
+    return mmvqx_lib::q6_pack(weights, n_in, n_out, what);   // QuantLab (11/27, R5): strata_mmvqx's registry and kernels
+}
+#else
     if (!weights || n_in <= 0 || n_in % 256 || n_in / 256 < WARPS * WARP / 32 || n_out < 2048) return false;
     if (q6_packed_registry().count(weights)) return true;
     const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
@@ -3405,18 +3433,34 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
     }
     return true;
 }
+#endif   // !STRATA_MMVQX_ENGINE (native_q6_k_pack)
 
 void native_q6_k_unpack(const void* weights) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::q6_unpack(weights);   // QuantLab (11/27, R5): a no-op when strata_mmvqx never opened
+#else
     auto& registry = q6_packed_registry();
     const auto found = registry.find(weights);
     if (found == registry.end()) return;
     cudaFree(found->second.base);
     registry.erase(found);
+#endif
 }
 
-void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
+void native_mmvq_set_multi_exact(bool exact) {
+    g_multi_exact = exact;
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::set_int(mmvqx_lib::kMultiExact, exact ? 1 : 0);
+#endif
+}
 bool native_mmvq_multi_exact() { return g_multi_exact; }
-void native_mmvq_set_b6_rows(int mode) { g_b6_rows = mode; g_b6_test = true; }
+void native_mmvq_set_b6_rows(int mode) {
+    g_b6_rows = mode;
+    g_b6_test = true;
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::set_int(mmvqx_lib::kB6Rows, mode);
+#endif
+}
 int native_mmvq_b6_rows() { return b6_rows_mode(); }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
@@ -3455,6 +3499,10 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: native_q5_k_mmvq is the engine's, not this library's\n");
+    std::abort();
+#else
     validate_shape(n_in, ncols, QK);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3479,10 +3527,15 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         native_q5_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
+#endif
 }
 
 void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: native_q5_k_f32 is the engine's, not this library's\n");
+    std::abort();
+#else
     // Validate all outputs before enqueueing the first operation.
     validate_shape(n_in, ncols, QK);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -3493,6 +3546,7 @@ void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     validate_stream(stream);
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q5_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+#endif
 }
 
 namespace {
@@ -3564,6 +3618,10 @@ bool q2_0_warp_rows_on() {
 
 void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kMmvq, 42, weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     validate_shape(n_in, ncols, 64);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3606,9 +3664,14 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     }
     launch_check();
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kF32, 42, weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     validate_shape(n_in, ncols, 64);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3619,9 +3682,14 @@ void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q2_0_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: native_q3_k_mmvq is the engine's, not this library's\n");
+    std::abort();
+#else
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3645,10 +3713,15 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         native_q3_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
+#endif
 }
 
 void native_q3_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: native_q3_k_f32 is the engine's, not this library's\n");
+    std::abort();
+#else
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3658,10 +3731,15 @@ void native_q3_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     validate_stream(stream);
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q3_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+#endif
 }
 
 void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kMmvq, 23, weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3687,9 +3765,14 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     }
     launch_check();
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kF32, 23, weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3700,9 +3783,14 @@ void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_iq4_xs_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: native_q4_k_mmvq is the engine's, not this library's\n");
+    std::abort();
+#else
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3727,10 +3815,15 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
+#endif
 }
 
 void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: native_q4_k_f32 is the engine's, not this library's\n");
+    std::abort();
+#else
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3740,10 +3833,15 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     validate_stream(stream);
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q4_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+#endif
 }
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kMmvq, 14, weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -3770,9 +3868,14 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     }
     launch_check();
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kF32, 14, weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3783,26 +3886,47 @@ void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q6_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kMmvq, 2, weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     small_mmvq<Q40Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 void native_q4_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kF32, 2, weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     small_f32<Q40Block, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 void native_q5_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kMmvq, 6, weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     small_mmvq<Q50Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kF32, 6, weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     small_f32<Q50Block, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 template<int NCOLS>
 void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, float* y1, float* y2, int n_in, int n_out,
@@ -3841,6 +3965,10 @@ void kq_pair_n(const void* w1, const void* w2, const Q81Block* x, float* y1, flo
 }
 bool native_mmvq_pair_kq(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                          int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: native_mmvq_pair_kq is the engine's, not this library's\n");
+    std::abort();
+#else
     if ((ggml_type != 12 && ggml_type != 13) || !g_multi_exact || s26_tsum_on() || ncols < 1 || ncols > 8 ||
         n_out <= 0 || n_in <= 0 || n_in % QK != 0 || n_in / QK < Q5KTraits::BPI || !w1 || !w2 || !x_q8_1 || !y1 ||
         !y2 || !stream)
@@ -3851,10 +3979,15 @@ bool native_mmvq_pair_kq(int ggml_type, const void* w1, const void* w2, const vo
     else kq_pair_n<Q4KTraits>(w1, w2, x, y1, y2, n_in, n_out, ncols, s);
     launch_check();
     return true;
+#endif
 }
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: native_mmvq_pair is the engine's, not this library's\n");
+    std::abort();
+#else
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
@@ -3877,17 +4010,27 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     }
     launch_check();
     return true;
+#endif
 }
 
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: native_q8_0_mmvq is the engine's, not this library's\n");
+    std::abort();
+#else
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+#endif
 }
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): the engine's type: strata_mmvqx holds none of its kernels
+    std::fprintf(stderr, "strata_mmvqx: native_q8_0_f32 is the engine's, not this library's\n");
+    std::abort();
+#else
     if (!q8_packed_registry().empty() && q8_packed_registry().count(weights)) {
         validate_shape(n_in, ncols, 32);
         if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -3901,17 +4044,28 @@ void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
         return;
     }
     small_f32<Q80Block, 8>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
+#endif
 }
 
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kMmvq, 20, weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     small_mmvq<IQ4NLBlock, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::call(mmvqx_lib::kF32, 20, weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);   // QuantLab (11/27, R5): strata_mmvqx
+}
+#else
     small_f32<IQ4NLBlock, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
+#endif   // !STRATA_MMVQX_ENGINE
 
 // QuantLab (10/31, STRATA_QL_DENSE_TQ): the APR trellis types as dense matrices (Hadamard-rotated input, see native_dense)
 bool native_tq_type(int t) noexcept {
@@ -3967,6 +4121,15 @@ static int dense_i8_tc_min_t() {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    // QuantLab (11/30, R5 on rb): a moved type (mmvqx_type) runs native_mmvq whole in strata_mmvqx - the dense Tensor Core
+    // GEMV below, the MAX_NCOLS split and the type's kernels as the one-copy build runs them, with strata_mmvqx's own start-up
+    // tune picks (its native_mmvq_tune timed those shapes: this copy's tune_find does not hold them)
+    if (mmvqx_type(ggml_type)) {
+        mmvqx_lib::call(mmvqx_lib::kNative, ggml_type, weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream);
+        return;
+    }
+#endif
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
@@ -3998,6 +4161,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         return;
     }
     strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the multi-column MMVQ kernels
+    // QuantLab (11/27, R5): the types this hands to iq_mmvq are iqx_dense_type's (mmvqx_lib.hpp): keep the two in step
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -4387,8 +4551,20 @@ int il_pf_table(int type, int ncols, int n_out) {
 }
 int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
 }  // namespace
-void native_mmvq_il_tune(int rows) { g_tune_rows = rows; g_tune_rows_set = rows != 0; }
-void native_mmvq_il_pf(int pf) { g_il_pf = pf; g_tune_pf_set = pf >= 0; }
+void native_mmvq_il_tune(int rows) {
+    g_tune_rows = rows;
+    g_tune_rows_set = rows != 0;
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::set_int(mmvqx_lib::kIlTune, rows);
+#endif
+}
+void native_mmvq_il_pf(int pf) {
+    g_il_pf = pf;
+    g_tune_pf_set = pf >= 0;
+#if defined(STRATA_MMVQX_ENGINE)
+    mmvqx_lib::set_int(mmvqx_lib::kIlPf, pf);
+#endif
+}
 
 namespace {
 // sm_80 and newer (measured on sm_86 and sm_120), Volta (sm_70) and Pascal (sm_60, sm_61), each with its own table
@@ -4428,17 +4604,31 @@ bool il_eligible(int ggml_type, int ncols) {
 void il_launch_rp(int ggml_type, int r, int pf, const void* weights, const void* x_il, float* y, int n_in, int n_out,
                   int ncols, cudaStream_t s) {
     switch (ggml_type) {
+#if !defined(STRATA_MMVQX_ENGINE)   // QuantLab (11/27, R5): IQ4_XS and Q6_K are strata_mmvqx's
     case 23: launch_il_rp<IlIQ4XS>(r, pf, weights, x_il, y, n_in, n_out, ncols, s); break;
+#endif
+#if !defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): Q4_K / Q5_K / Q3_K are the engine's
     case 12: launch_il_rp<IlQ4K>(r, pf, weights, x_il, y, n_in, n_out, ncols, s); break;
+#endif
+#if !defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): Q4_K / Q5_K / Q3_K are the engine's
     case 13: launch_il_rp<IlQ5K>(r, pf, weights, x_il, y, n_in, n_out, ncols, s); break;
+#endif
+#if !defined(STRATA_MMVQX_ENGINE)
     case 14: launch_il_rp<IlQ6K>(r, pf, weights, x_il, y, n_in, n_out, ncols, s); break;
+#endif
+#if !defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): Q4_K / Q5_K / Q3_K are the engine's
     case 11: launch_il_rp<IlQ3K>(r, pf, weights, x_il, y, n_in, n_out, ncols, s); break;
+#endif
     default: throw std::invalid_argument("native_mmvq_il: no interleaved kernel for this type");
     }
 }
 }  // namespace
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
+#if defined(STRATA_MMVQX_ENGINE)
+    // QuantLab (11/27, R5): a moved type's picks are strata_mmvqx's (its own tuning)
+    if (mmvqx_type(ggml_type)) return il_eligible(ggml_type, ncols) && mmvqx_lib::il_supported(ggml_type, ncols, n_out);
+#endif
     if (!il_eligible(ggml_type, ncols)) return false;
     // QuantLab (complete build, 11/30): STRATA_MMVQ_TUNE's start-up pick first (the person: Sync's mechanism works where upstream
     // has a like one), then upstream's decline for the INT8 Tensor Core dense GEMM (the tune does not time that path)
@@ -4455,6 +4645,12 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    if (mmvqx_type(ggml_type)) {   // QuantLab (11/27, R5): the moved types' whole call, with their own picks
+        mmvqx_lib::il(ggml_type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream);
+        return;
+    }
+#endif
     // QuantLab (11/24) STRATA_MMVQ_TUNE: this shape's start-up pick (the interleaved kernel's rows and variant, or
     // native_mmvq's kernels, whose B6 mode b6_mode_for finds); without one, today's tables
     const TunePick* p = il_eligible(ggml_type, ncols) ? tune_find(ggml_type, n_in, n_out, ncols) : nullptr;
@@ -4479,11 +4675,21 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         return;
     }
     switch (ggml_type) {
+#if !defined(STRATA_MMVQX_ENGINE)
     case 23: launch_il_rows<IlIQ4XS>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
+#endif
+#if !defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): Q4_K / Q5_K / Q3_K are the engine's
     case 12: launch_il_rows<IlQ4K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
+#endif
+#if !defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): Q4_K / Q5_K / Q3_K are the engine's
     case 13: launch_il_rows<IlQ5K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
+#endif
+#if !defined(STRATA_MMVQX_ENGINE)
     case 14: launch_il_rows<IlQ6K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
+#endif
+#if !defined(STRATA_MMVQX_LIB)   // QuantLab (11/27, R5): Q4_K / Q5_K / Q3_K are the engine's
     case 11: launch_il_rows<IlQ3K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
+#endif
     }
     launch_check();
 }
@@ -4569,7 +4775,8 @@ int tune_fail_mode() {
     return m;
 }
 
-std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_cols, void* stream) {
+// QuantLab (11/27, R5): native_mmvq_tune's body, of the shapes this copy of the file runs (below)
+std::string native_mmvq_tune_own(const std::vector<MmvqTuneShape>& shapes, int max_cols, void* stream) {
     if (!native_mmvq_tune_enabled() || shapes.empty() || stream == nullptr) return std::string();
     const auto t0 = std::chrono::steady_clock::now();
     auto elapsed_ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
@@ -4593,7 +4800,15 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
     // STRATA_MMVQ_TUNE_CACHE=<file> (the launcher passes one in its home): the picks are kept there under a key - the card's name,
     // the driver's version, this engine's exe (size and time) and the shapes timed; the same key reads them back without timing,
     // another key times as before and writes them again.  Unset: timed at every start, as before.
+#if defined(STRATA_MMVQX_LIB)
+    // QuantLab (11/30, R5 on rb): strata_mmvqx keeps its picks in a file of its own beside the engine's (<file>.mmvqx): the two
+    // copies tune different shapes under different keys, and one file would be rewritten by each in turn
+    const char* cache_env = std::getenv("STRATA_MMVQ_TUNE_CACHE");
+    const std::string cache_own = cache_env != nullptr && cache_env[0] != '\0' ? std::string(cache_env) + ".mmvqx" : std::string();
+    const char* cache_path = cache_own.empty() ? nullptr : cache_own.c_str();
+#else
     const char* cache_path = std::getenv("STRATA_MMVQ_TUNE_CACHE");
+#endif
     std::string cache_key;
     if (cache_path != nullptr && cache_path[0] != '\0') {
         cudaDeviceProp prop{};
@@ -4984,6 +5199,48 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
         else std::remove(tmp.c_str());
     }
     return std::string(line) + rep;
+}
+
+std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_cols, void* stream) {
+#if defined(STRATA_MMVQX_ENGINE)
+    // QuantLab (11/27, R5): a moved type's shapes go to strata_mmvqx's own tuning (each copy tunes and reads the picks of
+    // its own types); a model without them (Sync) tunes here exactly as before
+    std::vector<MmvqTuneShape> mine, lib;
+    for (const auto& sh : shapes) (mmvqx_type(sh.type) ? lib : mine).push_back(sh);
+    std::string rep;
+    if (!lib.empty() && native_mmvq_tune_enabled() && stream != nullptr) rep = mmvqx_lib::tune(lib, max_cols, stream);
+    return rep + native_mmvq_tune_own(mine, max_cols, stream);
+#else
+    return native_mmvq_tune_own(shapes, max_cols, stream);
+#endif
+}
+
+
+// QuantLab (11/27, R5): the values this file's namespace-scope initializers took from the environment and its setters set, as
+// text; strata_mmvqx's copy of the file must hold the same ones (mmvqx_loader.cpp compares them when it opens)
+std::string native_mmvq_static_state() {
+    std::string s;
+    auto add = [&](const char* k, long long v) { s += k; s += '='; s += std::to_string(v); s += ' '; };
+    add("exact", g_multi_exact ? 1 : 0);
+    add("b6", g_b6_rows);
+    add("b6_test", g_b6_test ? 1 : 0);
+    add("rows_set", g_tune_rows_set);
+    add("pf_set", g_tune_pf_set);
+#if defined(STRATA_MMVQ_IL_BUILT)
+    add("il_pf", g_il_pf);
+    add("il_rows", g_tune_rows);
+#endif
+    return s;
+}
+
+bool native_mmvq_open_for_start(bool needed, std::string& err) {
+#if defined(STRATA_MMVQX_ENGINE)
+    return mmvqx_lib::open_for_start(needed, err);
+#else
+    (void) needed;
+    (void) err;
+    return true;
+#endif
 }
 
 } // namespace strata::kernels
