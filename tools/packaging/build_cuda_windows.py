@@ -182,15 +182,17 @@ def main(argv: list[str]) -> int:
     targets = engine_targets(cmake, build, env)
     print("engine targets: " + " ".join(targets), flush=True)
     run([cmake, "--build", str(build), "-j", jobs, "--target", *targets], env)
+    # QuantLab (11/30, R5): every library of the engine is strata_*.dll (strata_kq, strata_iqx, strata_mmvqx, ...); they ship beside strata.exe
+    names = ["strata.exe", "strata_kq.dll"] + sorted(p.name for p in build.glob("strata_*.dll") if p.is_file() and p.name != "strata_kq.dll")
     symbols = Path(os.environ.get("SYMBOLS_DIR") or src / "symbols") / ("strata-engine-%s-windows-x86_64-cuda-%s" % (version, variant))
     if keep_symbols():
         # the PDBs of the exes this package ships, copied out of the build folder before anything cleans it (never into the package)
         run([sys.executable, str(PACKAGING / "keep_symbols.py"), "pe", "--out", str(symbols), "--pdb-dir", str(build), "--require",
-             *[str(build / n) for n in ("strata.exe", "strata_kq.dll") if (build / n).is_file()]], env)
+             *[str(build / n) for n in names if (build / n).is_file()]], env)
 
     stage = Path(tempfile.mkdtemp(prefix="strata-engine-stage-"))
     try:
-        for name in ("strata.exe", "strata_kq.dll"):
+        for name in names:
             if (build / name).is_file():
                 shutil.copy2(build / name, stage / name)
             elif name in targets or name == "strata.exe":
@@ -210,7 +212,7 @@ def main(argv: list[str]) -> int:
         cmd = [py, str(PACKAGING / "package_engine.py"), "--src", str(stage), "--backend", "cuda", "--version", version, "--out", str(out),
                *[x for a in archs for x in ("--arch", "sm_%d" % a)], "--arch", "compute_%d" % archs[-1], "--min-driver", "nvidia=" + mindriver,
                "--variant", variant, "--platform", "windows-x86_64", "--build-id", "%s+cuda%s" % (commit[:12], cu),
-               "--include", "strata-vision.exe", "--include", "strata_kq.dll"]
+               "--include", "strata-vision.exe", "--include", "strata_*.dll"]
         run(cmd, env)
     finally:
         shutil.rmtree(stage, ignore_errors=True)

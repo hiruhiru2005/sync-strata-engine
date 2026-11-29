@@ -65,6 +65,8 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/strata-engine-stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 cp "$build/strata" "$stage/"
 [ -f "$build/libstrata_kq.so" ] && cp "$build/libstrata_kq.so" "$stage/"
+# every other library of the engine (R5: strata_iqx, strata_mmvqx, ...): libstrata_*.so
+for f in "$build"/libstrata_*.so; do [ -f "$f" ] && cp "$f" "$stage/"; done
 vision_json=""
 if [ -f "$vision_dir/bin/strata-vision" ]; then
   cp "$vision_dir/bin/strata-vision" "$stage/"
@@ -80,6 +82,6 @@ mkdir -p "$out"
 # shellcheck disable=SC2086
 "$py" tools/packaging/package_engine.py --src "$stage" --backend cuda --version "$ver" --out "$out" $arch_args --arch "compute_$last" \
     --min-driver nvidia=$mindriver --variant "$variant" --platform linux-x86_64 --build-id "release-${ver}-${variant}-${cudafull}" \
-    --include SYSTEM-LIBS.txt --include 'libstrata_kq*' --include 'licenses/*' $shape_pkg
+    --include SYSTEM-LIBS.txt --include 'libstrata_*' --include 'licenses/*' $shape_pkg
 for d in "$out"/*/; do "$py" tools/packaging/package_engine.py --verify "$d"; "$py" tools/packaging/binary_deps.py "$d"; done
 echo "built: $out"

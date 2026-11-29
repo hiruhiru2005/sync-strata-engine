@@ -1004,6 +1004,20 @@ HVEXE = "strata-vision-hip.exe" if WIN else "strata-vision-hip"     # AMD: the p
 # MODEL-UPDATE Phase 1: the K-quant prompt kernels (Unsloth's UD-Q4/Q5/Q6_K_XL experts) are a library next to the CUDA
 # engine, opened only for those models; an engine without it runs them on the FP16 prompt path
 KQ_LIB = "strata_kq.dll" if WIN else "libstrata_kq.so"
+# QuantLab (11/30, R5): and the decode kernels of the formats a model may not use (strata_iqx, strata_mmvqx, ...): every
+# library of the engine is strata_*.dll / libstrata_*.so, so one glob takes the ones to come as well
+ENGINE_LIB_GLOB = "strata_*.dll" if WIN else "libstrata_*.so"
+# the libraries beside the engine that a zip of another build may lack: an older one is never left beside a new engine
+ENGINE_LIBS = (KQ_LIB,)
+ENGINE_LIB_GLOBS = (ENGINE_LIB_GLOB,)
+
+
+def engine_libs_in(folder: Path) -> list:
+    """The names of the engine's libraries in `folder`: ENGINE_LIBS that are there and every ENGINE_LIB_GLOBS match."""
+    names = [n for n in ENGINE_LIBS if (folder / n).exists()]
+    for g in ENGINE_LIB_GLOBS:
+        names += sorted(p.name for p in folder.glob(g) if p.is_file() and p.name not in names)
+    return names
 
 
 # ------------------------------------------------------------------------------------------------ output
@@ -6314,8 +6328,9 @@ def install_unpacked(tmp: Path, eng: Path) -> None:
     prev = eng / PREVIOUS_ENGINE
     new = list(tmp.iterdir())
     old = [eng / p.name for p in new if p.name != PREVIOUS_ENGINE and (eng / p.name).exists()]
-    if (eng / KQ_LIB).exists() and all(p.name != KQ_LIB for p in new):   # a zip without strata_kq: an older one of
-        old.append(eng / KQ_LIB)                       # another build would only be refused (kept in .previous too)
+    for lib in engine_libs_in(eng):   # a zip without one of them: an older one of another build would only be refused
+        if all(p.name != lib for p in new):   # (kept in .previous too)
+            old.append(eng / lib)
     shutil.rmtree(prev, ignore_errors=True)
     moved, placed = [], []
     try:
@@ -7045,10 +7060,12 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
                  f"this source is {source_version()}): the installed engine and its stamp are left as they were",
                  "the build folder " + str(bdir) + " may be configured for something else: delete it and run this again")
         shutil.copy2(bdir / EXE, eng / EXE)
-        if (bdir / KQ_LIB).exists():                      # built with it (Phase 1): it goes next to the engine
-            shutil.copy2(bdir / KQ_LIB, eng / KQ_LIB)
-        elif (eng / KQ_LIB).exists():                     # an older one of another build would only be refused
-            (eng / KQ_LIB).unlink()
+        built_libs = engine_libs_in(bdir)                 # built with them (strata_kq Phase 1, R5): they go next to the engine
+        for lib in built_libs:
+            shutil.copy2(bdir / lib, eng / lib)
+        for lib in engine_libs_in(eng):                   # an older one of another build would only be refused
+            if lib not in built_libs:
+                (eng / lib).unlink()
     if not vision_ok:
         say("  Compiling the image encoder" + (" with CUDA (10-20 minutes, once) ..." if vision == "gpu" else " ..."))
         defs = [f"-DSTRATA_VISION_CUDA={'ON' if vision == 'gpu' else 'OFF'}",

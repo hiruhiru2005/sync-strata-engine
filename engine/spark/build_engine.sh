@@ -78,6 +78,8 @@ rm -rf "$out"
 mkdir -p "$out"
 cp "$build/strata" "$out/"
 [ -f "$build/libstrata_kq.so" ] && cp "$build/libstrata_kq.so" "$out/"
+# every other library of the engine (R5: strata_iqx, strata_mmvqx, ...): libstrata_*.so
+for f in "$build"/libstrata_*.so; do [ -f "$f" ] && cp "$f" "$out/"; done
 vision_json=""
 if [ "${BUILD_VISION:-1}" = 1 ] && [ -f "$vision_dir/bin/strata-vision" ]; then
   cp "$vision_dir/bin/strata-vision" "$out/"

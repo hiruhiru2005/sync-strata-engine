@@ -224,6 +224,32 @@ class KqLibrary(unittest.TestCase):
             setup.install_unpacked(tmp, eng)
             self.assertEqual((eng / setup.KQ_LIB).read_bytes(), b"new kq")
 
+    def test_every_engine_library_is_handled_like_strata_kq(self):
+        # QuantLab (11/30, R5): strata_iqx / strata_mmvqx (and any later library, by the engine's glob) the same way: replaced by
+        # a zip that has one, moved to .previous by a zip that has none
+        self.assertIn(setup.KQ_LIB, setup.ENGINE_LIBS)
+        iqx = setup.ENGINE_LIB_GLOB.replace("*", "iqx")
+        mmvqx = setup.ENGINE_LIB_GLOB.replace("*", "mmvqx")
+        for lib in setup.ENGINE_LIBS + (iqx, mmvqx):
+            with tempfile.TemporaryDirectory() as d:
+                eng, tmp = Path(d) / "engine", Path(d) / "new"
+                eng.mkdir()
+                tmp.mkdir()
+                (eng / lib).write_bytes(b"old")
+                (tmp / setup.EXE).write_bytes(b"new")
+                setup.install_unpacked(tmp, eng)
+                self.assertFalse((eng / lib).exists(), lib)
+                self.assertEqual((eng / setup.PREVIOUS_ENGINE / lib).read_bytes(), b"old", lib)
+            with tempfile.TemporaryDirectory() as d:
+                eng, tmp = Path(d) / "engine", Path(d) / "new"
+                eng.mkdir()
+                tmp.mkdir()
+                (eng / lib).write_bytes(b"old")
+                (tmp / setup.EXE).write_bytes(b"new")
+                (tmp / lib).write_bytes(b"new lib")
+                setup.install_unpacked(tmp, eng)
+                self.assertEqual((eng / lib).read_bytes(), b"new lib", lib)
+
 
 class ImageEncoderDefault(unittest.TestCase):
     """#2406: "images: yes" gets the CPU encoder on an NVIDIA card under 24 GB (the GPU encoder cost 3-5% of text speed on
