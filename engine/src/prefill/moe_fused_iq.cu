@@ -314,16 +314,21 @@ __global__ void hadamard128_kernel(float* __restrict__ x, int64_t nblk, int cols
 // per 80 bytes), for the rows of experts e0..e1 only (tb.off on the device)
 // (QuantLab, C2) m0 / m1: bit e - e0 = expert e's rows are taken (all of them without the arguments); a per-expert K layer's class launch names its own
 // experts, so the batch's other classes' rows are not rotated once per class
+// (QuantLab, 11/29) ranged: the launch walks the batch's rows only (off[e0] .. off[e1], read here), with a grid of any size - a class's
+// launch of a per-expert K layer was a block per 8 blocks of the whole chunk's rows (about 51,200 blocks for 8,192 tokens) of which all
+// but the batch's left at once, seven times a batch.  The same arithmetic per row.
 __global__ void rot_quant_h_kernel(const float* __restrict__ hf, const int32_t* __restrict__ off, int e0, int e1, int64_t n,
-                                   const float* __restrict__ signs, uint8_t* __restrict__ ha, uint64_t m0 = ~0ull, uint64_t m1 = ~0ull) {
+                                   const float* __restrict__ signs, uint8_t* __restrict__ ha, uint64_t m0 = ~0ull, uint64_t m1 = ~0ull,
+                                   bool ranged = false) {
     constexpr int BLK = D_ROWS_K / 128;   // Hadamard blocks a row (5 for n_ff 640)
     const int lane = threadIdx.x & 31;
     const int64_t warps_per_blk = (int64_t) (blockDim.x / 32);
     const int64_t stride = (int64_t) gridDim.x * warps_per_blk;
-    const int64_t total = n * BLK;
+    const int64_t base = ranged ? (int64_t) off[e0] * BLK : 0;
+    const int64_t total = ranged ? (int64_t) (off[e1] - off[e0]) * BLK : n * BLK;
     for (int64_t w = (int64_t) blockIdx.x * warps_per_blk + threadIdx.x / 32; w < total; w += stride) {
-        const int64_t row = w / BLK;
-        const int b = (int) (w % BLK);
+        const int64_t row = (base + w) / BLK;
+        const int b = (int) ((base + w) % BLK);
         if (row < off[e0] || row >= off[e1]) continue;
         if ((m0 & m1) != ~0ull) {   // (QuantLab, C2) the row's expert: the last e with off[e] <= row
             int lo = e0, hi = e1 - 1;
@@ -4015,7 +4020,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 uint64_t mk[2] = {~0ull, ~0ull};
                 for (int e = b.e0; e < b.e1 && e - b.e0 < 128; ++e)
                     if (b.blob[e - b.e0] == nullptr) mk[(e - b.e0) >> 6] &= ~(1ull << ((e - b.e0) & 63));
-                rot_quant_h_kernel<<<blocks(nw, 8), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, ha8, mk[0], mk[1]);
+                rot_quant_h_kernel<<<(unsigned) std::min<int64_t>(blocks(nw, 8), 2048), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, ha8, mk[0], mk[1], true);   // (ranged: the batch's rows)
             }
             switch (g.d_type) {
 #define STRATA_B3_HD(K) case 180 + K: native_w11_kernel<180 + K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); break;
@@ -4151,7 +4156,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             uint64_t mk[2] = {~0ull, ~0ull};   // the class's experts (the other classes' blobs are nullptr)
             for (int e = b.e0; e < b.e1 && e - b.e0 < 128; ++e)
                 if (b.blob[e - b.e0] == nullptr) mk[(e - b.e0) >> 6] &= ~(1ull << ((e - b.e0) & 63));
-            rot_quant_h_kernel<<<blocks(nw, 8), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, (uint8_t*) ha, mk[0], mk[1]);
+            rot_quant_h_kernel<<<(unsigned) std::min<int64_t>(blocks(nw, 8), 2048), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, (uint8_t*) ha, mk[0], mk[1], true);   // (ranged: the batch's rows)
         }
         switch (g.d_type) {   // (F3) the class's own occupancy
 #define STRATA_B3_D(K) case 180 + K: launch<180 + K, false>(ww, (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_b3_d_k[K]), \
