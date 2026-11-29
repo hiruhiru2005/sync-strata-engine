@@ -24,8 +24,7 @@ void ggml_abort(const char * file, int line, const char * fmt, ...) {
     va_start(args, fmt);
     std::vfprintf(stderr, fmt, args);
     va_end(args);
-    std::fprintf(stderr, " (ggml-cuda in strata_mmq_ql)
-");
+    std::fprintf(stderr, " (ggml-cuda in strata_mmq_ql)\n");
     std::fflush(stderr);
     std::abort();
 }
