@@ -4492,6 +4492,9 @@ namespace {
 // The client-cancel flag for the prompt read (the engine half of #962/#3675): the stdin reader thread and the
 // in_shared stop flag live below where the E-9 on_chunk lambda needs the flag, so a file-scope atomic carries it.
 std::atomic<bool> g_prompt_stop_req{false};
+// QuantLab (11/29) STRATA_QL_SWAP_PACE_PROMPT_KB: set while a prompt part is read through the verify windows (read_windows), so the
+// adaptive tier's paced copies go out at the prompt's own share (the decode keeps STRATA_QL_SWAP_PACE_KB)
+std::atomic<bool> g_ql_prompt_windows{false};
 }
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -17049,12 +17052,19 @@ int main(int argc, char** argv) {
                 left.store((int64_t) q.size(), std::memory_order_release);
             }
             void pump() {   // a step's share: up to `budget` bytes, at least one copy; a home's mark goes with the copies before it
+                // QuantLab (11/29) STRATA_QL_SWAP_PACE_PROMPT_KB=N (unset: as the decode): the share while a prompt part goes through the
+                // windows - bp8-2237: 8192 KiB a step made the 75-98 token prompts 5-11% slower (their own PCIe copies queued behind the
+                // paced ones on the one copy engine: 'queued behind' 55-76 at 2048 against 1,600-1,950 at 8192, the drains fewer, not more)
+                // while the decode after them was faster.  0: nothing goes out during the prompt's windows (it waits for the decode)
+                static const long prompt_kb = [] { const char* v = std::getenv("STRATA_QL_SWAP_PACE_PROMPT_KB"); return v != nullptr ? std::atol(v) : -1L; }();
+                const size_t cap = prompt_kb >= 0 && g_ql_prompt_windows.load(std::memory_order_relaxed) ? (size_t) prompt_kb * 1024 : budget;
                 std::lock_guard<std::mutex> lk(mu);
+                if (cap == 0) { ++pumps; return; }
                 size_t used = 0;
                 bool one = false;
                 while (!q.empty()) {
                     const SpItem it = q.front();
-                    if (!it.mark && one && used + it.bytes > budget) break;
+                    if (!it.mark && one && used + it.bytes > cap) break;
                     q.pop_front();
                     issue(it);
                     if (!it.mark) { used += it.bytes; one = true; ++copies; }
@@ -22324,6 +22334,10 @@ int main(int argc, char** argv) {
                     explicit NoHeadSampling(strata::core::Verifier& x) : v(x) { v.set_head_sampling(false); }
                     ~NoHeadSampling() { v.set_head_sampling(true); }
                 } no_head_sampling(ver);
+                struct QlPromptPace {   // QuantLab (11/29) STRATA_QL_SWAP_PACE_PROMPT_KB: the paced copies' share while this part is read
+                    QlPromptPace() { g_ql_prompt_windows.store(true, std::memory_order_relaxed); }
+                    ~QlPromptPace() { g_ql_prompt_windows.store(false, std::memory_order_relaxed); }
+                } ql_prompt_pace;
                 std::vector<int32_t> win((size_t) S), outw((size_t) S), nxt((size_t) S);
                 pp_exact = true;   // between windows the session is exactly at `a`
                 for (int64_t q = a; q < b;) {
