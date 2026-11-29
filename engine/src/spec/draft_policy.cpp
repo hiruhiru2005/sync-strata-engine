@@ -21,6 +21,15 @@ constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kCalDecay = 0.995;   // the MTP probability -> acceptance table fades slowly
 constexpr double kDecay = 0.97;       // lookup counts: older windows fade
+// QuantLab (11/30, the manager 07:3x): STRATA_QL_POLICY_TRACE=<file> appends one line per lookup choice and per cost update
+// (why the first copy request of a start takes short lookup windows: the costs it guesses, or q's prior).  Unset: nothing.
+std::FILE* policy_trace() {
+    static std::FILE* const f = [] {
+        const char* e = std::getenv("STRATA_QL_POLICY_TRACE");
+        return e != nullptr && e[0] != '\0' ? std::fopen(e, "a") : nullptr;
+    }();
+    return f;
+}
 // Before a bucket has data: the longer the match, the likelier its continuation (llama.cpp's lookup decoding gates
 // on the same thing); worth 4 observations, so a few real windows override it
 constexpr double kPriorQ[DraftPolicy::kBuckets] = {0.75, 0.88, 0.93, 0.96};
@@ -610,11 +619,34 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
         if (r > best) { best = r; best_t = k + 1; }
     }
     const int t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
+    // QuantLab (11/30): STRATA_QL_POLICY_TRACE - the choice and what it saw (reads only)
+    auto trace = [&](const char* why) {
+        std::FILE* const f = policy_trace();
+        if (f == nullptr) return;
+        const int b = bucket(match);
+        std::fprintf(f, "C %p r %.0f bk %d k %d match %d qb %d q %.4f ok %.2f bad %.2f mtp_t %d mtp_e %.3f mtp_c %.2f n %.0f base %.5f |",
+                     (const void*) this, rounds_, bk_, lookup_k, match, b, q, ok_[b], bad_[b], std::clamp(t_mtp, 1, max_t_),
+                     mtp_tokens(std::clamp(t_mtp, 1, max_t_)), cost_ms(std::clamp(t_mtp, 1, max_t_)),
+                     cost_n_[bk_][std::clamp(t_mtp, 1, max_t_)], base);
+        double e2 = 1.0, q2 = 1.0;
+        for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
+            q2 *= q;
+            e2 += q2;
+            if (!allowed(k + 1)) continue;
+            std::fprintf(f, " %d:%.3f/%.2f(n%.0f%s)=%.5f", k + 1, e2, cost_ms(k + 1), cost_n_[bk_][k + 1],
+                         stale(k + 1) ? ",stale" : "", e2 / cost_ms(k + 1));
+        }
+        std::fprintf(f, " | best %d %.5f full %d tried %.0f delayed %.0f fixed %d -> %s t %d why %s\n", best_t, best, t_full,
+                     tried_[bk_][std::min(t_full, kMaxT)], delayed_n_[bk_][std::min(t_full, kMaxT)], fixed_ ? 1 : 0,
+                     p.lookup ? "lookup" : "mtp", p.t, why);
+        std::fflush(f);
+    };
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
         // a wider size whose cost has gone stale is re-measured, so one slow stretch cannot price it out for good
         if (best_t < t_full && q >= 0.85 && stale(t_full)) p.t = t_full;
+        trace(p.t == best_t ? "beat" : "beat+stale");
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
@@ -622,7 +654,10 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
     if (!fixed_ && t_full > p.t && t_full > 1 && (cost_n_[bk_][t_full] - delayed_n_[bk_][t_full] + tried_[bk_][t_full] < kProbes || stale(t_full)) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
+        trace("probe");
+        return p;
     }
+    trace("none");
     return p;
 }
 
@@ -683,12 +718,18 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     if (calib_on_ && round_ms > 0) calib_add(bk_, t, round_ms, busy_age_);
     if (round_ms > 0 && !fixed_) {
         const bool was_stale = stale(t);   // QuantLab (11/4): its old time is replaced, not blended
+        const double raw_ms = round_ms;
         round_ms = was_stale ? round_ms : clamp_sample(t, round_ms);
         const double alpha = was_stale ? 1.0
                              : robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
         cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
         cost_n_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;
+        if (std::FILE* const f = policy_trace()) {   // QuantLab (11/30): STRATA_QL_POLICY_TRACE
+            std::fprintf(f, "O %p r %.0f bk %d t %d lookup %d acc %d match %d raw %.2f used %.2f stale %d cost %.2f n %.0f\n", (const void*) this,
+                         rounds_, bk_, t, lookup ? 1 : 0, accepted, match, raw_ms, round_ms, was_stale ? 1 : 0, cost_[bk_][t], cost_n_[bk_][t]);
+            std::fflush(f);
+        }
     }
     rounds_ += 1.0;
     if (lookup) {
@@ -958,6 +999,11 @@ void DraftPolicy::apply_costs(int64_t committed) {
         cost_n_[bk_][h.t] += 1.0;
         delayed_n_[bk_][h.t] += 1.0;   // a round already counted by observe_committed
         last_[bk_][h.t] = rounds_;
+        if (std::FILE* const f = policy_trace()) {   // QuantLab (11/30): STRATA_QL_POLICY_TRACE (the deferred update)
+            std::fprintf(f, "D %p r %.0f bk %d t %d raw %.2f used %.2f stale %d cost %.2f n %.0f\n", (const void*) this, rounds_, bk_, h.t,
+                         h.ms, ms, was_stale ? 1 : 0, cost_[bk_][h.t], cost_n_[bk_][h.t]);
+            std::fflush(f);
+        }
     }
     bk_ = bucket_now;
     held_.erase(held_.begin(), held_.begin() + (std::ptrdiff_t) n);
