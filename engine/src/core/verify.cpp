@@ -5418,6 +5418,8 @@ void Verifier::ql_dma_loop_q() {
         }
         if (!did) ql_dma_kick_.wait(kick, std::memory_order_acquire);
     }
+}
+
 bool ql_window_redo_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_QL_WINDOW_REDO");
