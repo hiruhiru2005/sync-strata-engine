@@ -17,6 +17,15 @@ namespace {
 }  // namespace
 
 bool built() { return false; }
+bool ql_short_built() { return false; }   // (QuantLab 11/30: STRATA_QL_MMQ_SHORT's strata_mmq_ql is not in this build)
+bool set_bih3(bool, std::string& err) {
+    err = "this engine was built without the trellis MMQ (STRATA_QL_MMQ_SHORT)";
+    return false;
+}
+void gather_r1q2(const uint8_t*, int, int, int64_t, int64_t, size_t, size_t, size_t, const float (&)[3][4], void*, void*, void*, size_t) {
+    absent("mmq::gather_r1q2");
+}
+void gather_r1q2_batch(const R1q2Item*, int, int64_t, int64_t, void*) { absent("mmq::gather_r1q2_batch"); }
 bool supported(int) { return false; }
 bool fits(int, int64_t) { return false; }
 Nvfp4Mode nvfp4_mode() { return Nvfp4Mode::FP16; }

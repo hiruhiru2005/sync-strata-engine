@@ -105,6 +105,12 @@ endif()
 option(STRATA_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1100, gfx1201; gfx1012/gfx1030 unvalidated)" OFF)
 # llama.cpp's MMQ prompt kernels are no longer in the tree (0.2.16): every CUDA and HIP build compiles Strata's own prompt kernels (strata_pf_own)
 # and the FP16 path.  MMQ comparison builds come from the v0.2.15 tag.
+# QuantLab (11/30, strata-desktop 03:24 / 04:26 / 04:4x): the short-chunk MMQ of Sync's mixed (per-expert K) layers - upstream v0.2.15's own MMQ
+# (src/prefill/moe_mmq.cu, ggml_cuda_host.cu, cmake/strata_ggml_tq_overlay.cmake) as the library strata_mmq_ql, compiled from
+# third_party/strata-llama's pinned ggml-cuda (left untouched: the overlay is written into the build tree; no ggml-base: ggml_base_ql.cpp) for
+# the trellis types and Sync-S rates the shipped Sync packs use (K 2..14).  mmq::built() stays false (the planner and every other path keep today's answers); the prompt path asks
+# mmq::ql_short_built() for a mixed layer in a chunk under 3072 tokens.  CUDA only (HIP keeps mmq_absent.cpp).  OFF: today's engine.
+option(STRATA_QL_MMQ_SHORT "QuantLab: MMQ for Sync's mixed layers in short prompt chunks (CUDA; llama.cpp's MMQ from third_party/strata-llama)" ON)
 # The community-made AMD changes (include/strata/core/amd_community.hpp): on by default.  This option is the build half of the one
 # switch STRATA_AMD_COMMUNITY_TUNING: OFF compiles the portable signed-byte dot for gfx1010 again (the SDWA sequence of #4855).
 # The rocBLAS tables are switched at run time (STRATA_AMD_COMMUNITY_TUNING=0).

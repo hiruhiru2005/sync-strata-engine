@@ -91,6 +91,59 @@ endmacro()
 
 
 
+# QuantLab (11/30, strata-desktop 03:24 / 04:26 / 04:4x): strata_mmq_ql - upstream v0.2.15's strata_mmq (src/prefill/moe_mmq.cu, ggml_cuda_host.cu,
+# the overlay's quantize.cu) for the short-chunk MMQ of Sync's mixed layers, compiled from third_party/strata-llama's pinned ggml-cuda (the 34
+# MMQ files are byte-identical to v0.2.15's strata-ggml copy) with the trellis overlay (cmake/strata_ggml_tq_overlay.cmake) written into the
+# build tree first on the include path.  The instances: the Gyro trellis types the bih3 aliasing reaches (K 8 / 6 / 7: tq2_t tqk6 tqk7) and
+# the Sync-S rates (qlk2 qlk3 qlk4 qlk5 qlk9 .. qlk14): every K 2..14 the shipped Sync packs use (XS / S 2..11, M 3..13, L 6..14) and no other
+# type (STRATA_MMQ_QL_ONLY: moe_mmq.cu answers no MMQ for the rest).  The engine loads every kernel at start (EAGER), so these cost VRAM in
+# every run: their seats are compared at start with STRATA_QL_MMQ_SHORT ON and OFF (strata-desktop 04:4x).  Sets _strata_ql_mmq.
+macro(strata_cuda_ql_mmq)
+    set(_strata_ql_mmq OFF)
+    if(STRATA_QL_MMQ_SHORT AND NOT STRATA_HIP_GFX906)
+      if(STRATA_GGML_DIR)
+        set(_strata_ql_llama "${STRATA_GGML_DIR}")
+      else()
+        set(_strata_ql_llama "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-llama")
+      endif()
+      include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_ggml_tq_overlay.cmake)
+      set(_strata_tq_overlay_dir "${CMAKE_BINARY_DIR}/ggml-tq-overlay")
+      strata_ggml_tq_overlay("${_strata_ql_llama}" "${_strata_tq_overlay_dir}")
+      if(STRATA_TQ_OVERLAY_OK)
+        configure_file(${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/ggml-common-tq.h "${_strata_tq_overlay_dir}/ggml-common-tq.h" COPYONLY)
+        configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/tq_lut_i8.cuh "${_strata_tq_overlay_dir}/tq_lut_i8.cuh" COPYONLY)
+        configure_file(${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/tq_lut_registry.h "${_strata_tq_overlay_dir}/tq_lut_registry.h" COPYONLY)
+        set(_strata_ql_gg ${_strata_ql_llama}/ggml)
+        set(_strata_ql_cu ${_strata_ql_gg}/src/ggml-cuda)
+        # (ggml_base_ql.cpp: the few ggml-base symbols they call, from Strata's own type table - a release build configures no ggml, and
+        # with ggml-base present cmake/backends/cpu.cmake would link ggml-cpu into strata_kernels_cpu)
+        add_library(strata_mmq_ql STATIC src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu src/prefill/ggml_base_ql.cpp
+                    ${_strata_tq_overlay_dir}/quantize.cu)
+        foreach(_t tq2_t tqk6 tqk7 qlk2 qlk3 qlk4 qlk5 qlk9 qlk10 qlk11 qlk12 qlk13 qlk14)
+          target_sources(strata_mmq_ql PRIVATE ${_strata_tq_overlay_dir}/template-instances/mmq-instance-${_t}.cu)
+        endforeach()
+        # first on the include path: the patched mmq.cuh / ggml.h shadow the pinned ones for this target only
+        target_include_directories(strata_mmq_ql BEFORE PRIVATE ${_strata_tq_overlay_dir} ${_strata_tq_overlay_dir}/include)
+        target_include_directories(strata_mmq_ql PRIVATE ${_strata_ql_gg}/include ${_strata_ql_gg}/src ${_strata_ql_cu}
+                                   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_definitions(strata_mmq_ql PRIVATE STRATA_MMQ_TQ=1 STRATA_MMQ_QL_ONLY=1)
+        target_compile_options(strata_mmq_ql PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+        if(MSVC)
+          target_compile_options(strata_mmq_ql PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
+        endif()
+        # GGML's CUDA error reporting calls cuGetErrorString from the driver API (as v0.2.15's strata_mmq); strata_quant: the type table
+        target_link_libraries(strata_mmq_ql PUBLIC strata_quant ${_strata_gpu_runtime_target})
+        if(TARGET CUDA::cuda_driver)
+          target_link_libraries(strata_mmq_ql PUBLIC CUDA::cuda_driver)
+        endif()
+        set(_strata_ql_mmq ON)
+        message(STATUS "Strata: QuantLab short-chunk MMQ for Sync's mixed layers (strata_mmq_ql: trellis + Sync-S rates, K 2..14; ggml-cuda from ${_strata_ql_llama})")
+      else()
+        message(STATUS "Strata: QuantLab short-chunk MMQ off: the trellis overlay did not apply to ${_strata_ql_llama} (mmq_absent.cpp as before)")
+      endif()
+    endif()
+endmacro()
+
 # Strata's own prompt kernels (strata_pf_own, with mmq_absent.cpp for the MMQ half of moe_mmq.hpp; llama.cpp's MMQ left the tree in 0.2.16).
 # No ggml: the type ids are Strata's table (strata/quant/types.hpp),
 # the block layouts the quant header in third_party/ggml
@@ -132,14 +185,24 @@ macro(strata_cuda_pf_own)
     target_include_directories(strata_pf_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(strata_pf_fp4 PUBLIC strata_quant ${_strata_gpu_runtime_target})
     target_link_libraries(strata_kernels PUBLIC strata_pf_fp4)
-    add_library(strata_pf_own STATIC src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_helpers.cu
-                src/prefill/moe_fused_iq_q36.cu src/prefill/mmq_absent.cpp)
+    # QuantLab (11/30): with STRATA_QL_MMQ_SHORT the MMQ half of moe_mmq.hpp is strata_mmq_ql's (strata_cuda_ql_mmq below), not mmq_absent.cpp
+    strata_cuda_ql_mmq()
+    if(_strata_ql_mmq)
+      add_library(strata_pf_own STATIC src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_helpers.cu
+                  src/prefill/moe_fused_iq_q36.cu)
+    else()
+      add_library(strata_pf_own STATIC src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_helpers.cu
+                  src/prefill/moe_fused_iq_q36.cu src/prefill/mmq_absent.cpp)
+    endif()
     target_include_directories(strata_pf_own PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
     if(MSVC)
       target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
     endif()
     target_link_libraries(strata_pf_own PUBLIC strata_pf_fp4 strata_quant ${_strata_gpu_runtime_target})
+    if(_strata_ql_mmq)
+      target_link_libraries(strata_pf_own PUBLIC strata_mmq_ql)
+    endif()
     if(TARGET CUDA::cuda_driver)
       target_link_libraries(strata_pf_own PUBLIC CUDA::cuda_driver)
     endif()

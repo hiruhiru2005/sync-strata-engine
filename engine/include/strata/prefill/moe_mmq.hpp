@@ -15,6 +15,9 @@ namespace strata::prefill::mmq {
 
 /// This build has the MMQ path (the ggml sources were available to the build).
 bool built();
+/// QuantLab (11/30): the short-chunk MMQ of Sync's mixed layers is in this build (strata_mmq_ql: the trellis types and the Sync-S rates,
+/// STRATA_QL_MMQ_SHORT).  built() stays false there: the planner and every other path keep their answers.
+bool ql_short_built();
 /// MMQ covers this ggml type (the i-quants and Q2_0 the packs use, Q8_0, NVFP4 unless fp16, and with
 /// STRATA_MMQ_KQUANTS the K-quants Q4_K / Q5_K / Q5_1 / Q6_K: Unsloth's UD-Q4_K_XL experts (CUDA), and the dense GGUF
 /// projections of the mixed-quant packs through Gemm::native's STRATA_DENSE_MMQ path (HIP); IQ1_M is not covered).
@@ -26,6 +29,26 @@ bool fits(int ggml_type, int64_t w_rows);
 /// QuantLab (11/12): on, a bih3 type (180 + K) is its K's table type at every entry point here and the trellis tiles
 /// compute the bih3 points (tq_mmq_bih3); only for a pack whose every trellis matrix is bih3.  false: not this build.
 bool set_bih3(bool on, std::string& err);
+/// QuantLab (10/31): an R1Q2 expert blob (cpu::NativeFmt::r1q2: 4K code bytes a block, the scales after the codes)
+/// gathered for MMQ as the old trellis blocks: each block's fp16 d = fp16(colscale[b] * p2[m][q[r][b]] * rowbase[r])
+/// before its codes, [gate | up] to gu_dst and down to d_dst - what gather_native copies from an old-layout blob.
+/// zero_bytes are zeroed after both (the MMQ tail of a group's last expert).  (4a88d76d3's; strata_mmq_ql only.)
+void gather_r1q2(const uint8_t* blob, int kg, int kd, int64_t n_embd, int64_t n_ff, size_t up_off, size_t down_off,
+                 size_t sc_off, const float (&p2)[3][4], void* gu_dst, void* d_dst, void* stream, size_t zero_bytes = 0);
+/// QuantLab (11/9): one R1Q2 expert of a gather batch - gather_r1q2's arguments (p2: its class's [3][4])
+struct R1q2Item {
+    const uint8_t* blob = nullptr;
+    int kg = 0, kd = 0;
+    size_t up_off = 0, down_off = 0, sc_off = 0;
+    const float (*p2)[4] = nullptr;
+    void* gu_dst = nullptr;
+    void* d_dst = nullptr;
+    size_t zero_bytes = 0;
+};
+/// QuantLab (11/9): gather_r1q2 for n experts of any classes (any K) in ceil(n / 32) launches, blockIdx.y = the expert:
+/// the same words as one gather_r1q2 each (both kernels run the same per-word code), and each item's zero_bytes after
+/// its slots.  A mixed layer's prompt batch was one launch an expert (~26 us each on an RTX 3080 under WDDM).
+void gather_r1q2_batch(const R1q2Item* items, int n, int64_t n_embd, int64_t n_ff, void* stream);
 /// NVFP4 prompt precision, STRATA_PREFILL_NVFP4: w4a8 (default) - int8 tensor cores, Q8_1 activations, what decode
 /// runs at; w4a4 - Blackwell's FP4 x FP4 MMA, activations rounded to NVFP4 (faster, first-token KL up to 0.03 vs
 /// fp16); fp16 - the dequantize + FP16 GEMM path (the reference).
