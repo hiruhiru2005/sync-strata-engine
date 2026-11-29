@@ -42,6 +42,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/tq_cpu.hpp"   // QuantLab (11/29): tq_kbits for the device planners' tag table
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -1655,9 +1656,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                     }
                 }
             }
-            // QuantLab v6: the device planners write untagged blob pointers, and a per-expert K layer's groups need
-            // their tag (tq_mix.hpp) - such a pack plans on the host
-            all_resident_ = all_ok && !strata::kernels::cpu::expert_layout().any_mixed();
+            // QuantLab (11/29): a per-expert K layer's groups need their tag (tq_mix.hpp); the device planners now take it from tq_tag_d_
+            // (made below, beside slot_off_d_), so a mixed pack is no longer turned away here (v6 planned such a pack on the host: on an
+            // RTX 5090 every expert resident, it lost the zero-doorbell graph, DEVICE_HITS, DEVICE_PLAN and with them LFUSE and PDL)
+            all_resident_ = all_ok;
             if (all_resident_) strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
             else strata::dispatch::note("init: all-resident graph declined: some expert is not resident (doorbell graph with CPU / PCIe experts)");
         } else
@@ -1680,14 +1682,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
         if (v == nullptr) v = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         // (not with set_always_publish: the device table may lag the host's while windows are in flight)
-        device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && std::atoi(v) != 0) &&
-                       !strata::kernels::cpu::expert_layout().any_mixed();   // (QuantLab v6: as all_resident_)
+        device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && std::atoi(v) != 0);   // (QuantLab 11/29: a mixed pack too, tq_tag_d_)
 #if defined(STRATA_GPU_METAL)
         device_hits_ = false;
 #else
         device_hits_ = !all_resident_ && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
-                       device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS")) &&
-                       !strata::kernels::cpu::expert_layout().any_mixed();   // (QuantLab v6: the device writes untagged pointers)
+                       device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS"));   // (QuantLab 11/29: a mixed pack too, tq_tag_d_)
 #endif
         if (device_hits_) device_plan_ = false;
     }
@@ -1708,6 +1708,34 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
                   cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
                              cudaMemcpyHostToDevice) == cudaSuccess;
+        }
+        // QuantLab (11/29): a per-expert K pack - the device planners' tag table, the host plan's tag (expert_source.cpp: `mixed` =
+        // lay.native && lay.layer_mixed(layer); tq_mix_tag(tq_kbits(gu_type), tq_kbits(d_type)) of fmt_of(layer, e)), as one byte a
+        // (layer, expert): 0 for a layer that is not mixed (its pointers stay untagged, as the host leaves them).  The arena's addresses
+        // must leave the top byte free, as the host plan checks per pointer.
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        if (ok2 && lay.native && lay.any_mixed()) {
+            const uint64_t arena_end = (uint64_t) (uintptr_t) hits.cache_base +
+                                       (uint64_t) (hits.n_slots > 0 ? hits.n_slots : 1) * (uint64_t) std::max<int64_t>(hits.blob, 1) +
+                                       (hits.slot_off != nullptr && hits.n_slots > 0 ? hits.slot_off[hits.n_slots - 1] : 0);
+            if ((arena_end & ~strata::kernels::kTqAddrMask) != 0) {
+                ok2 = false;
+                strata::dispatch::note("init: device plans declined: a per-expert K pack's arena reaches the pointer's tag byte");
+            } else {
+                std::vector<uint8_t> tag((size_t) g.n_layers * (size_t) g.n_expert, 0);
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    if (!lay.layer_mixed(l)) continue;
+                    for (int64_t e = 0; e < g.n_expert; ++e) {
+                        const auto& fe = lay.fmt_of(l, e);
+                        tag[(size_t) (l * g.n_expert + e)] = (uint8_t) (strata::kernels::tq_mix_tag(strata::kernels::cpu::tq_kbits(fe.gu_type),
+                                                                                                     strata::kernels::cpu::tq_kbits(fe.d_type)) >>
+                                                                       strata::kernels::kTqTagShift);
+                    }
+                }
+                ok2 = cudaMalloc((void**) &tq_tag_d_, tag.size()) == cudaSuccess &&
+                      cudaMemcpy(tq_tag_d_, tag.data(), tag.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+                if (!ok2) strata::dispatch::note("init: device plans declined: the per-expert K tag table could not be made");
+            }
         }
         if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; }
     }
@@ -3061,17 +3089,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_,
+                          tq_tag_d_ != nullptr ? tq_tag_d_ + l * g.n_expert : nullptr);   // (QuantLab 11/29: a mixed layer's tags)
         } else {
             if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs,
+                                   tq_tag_d_ != nullptr ? tq_tag_d_ + l * g.n_expert : nullptr);   // (QuantLab 11/29)
             else if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
-                              (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                              (uint32_t) ((l - lb_) * G + grp + 1), cs, nullptr,
+                              tq_tag_d_ != nullptr ? tq_tag_d_ + l * g.n_expert : nullptr);   // (QuantLab 11/29)
 #if defined(STRATA_USE_HIP)
             if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
                 doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,

@@ -626,6 +626,10 @@ private:
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
+    /// QuantLab (11/29): a per-expert K pack's (K gate/up, K down) tag byte per (layer, expert) on the device (tq_mix_tag >> 56; 0 for a
+    /// layer that is not mixed), so the device planners tag their group pointers as the host plan does (expert_source.cpp's `mixed`).
+    /// Made once at init beside slot_off_d_; null for a pack without per-expert K layers (upstream's packs: the planners unchanged)
+    uint8_t* tq_tag_d_ = nullptr;
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     int handoff_rows_ = 0;               ///< set_handoff_rows (0: kVerifyNarrowT)
     const float* hand_in_ = nullptr;
