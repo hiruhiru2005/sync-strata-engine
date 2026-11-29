@@ -1269,7 +1269,7 @@ bool g_b6_test = false;   // native_mmvq_set_b6_rows was called (tests, benchmar
 // native_mmvq's kernels with B6 mode `b6` (2+ columns; 0 = the exact multi-column kernel); il_rows 1 / 2 / 4: the
 // interleaved kernels (CUDA) at that many rows a warp with variant `pf`.  Written before the first graph is captured,
 // read-only after; a shape without an entry keeps today's tables.
-struct TunePick { int il_rows = 0; int pf = 0; int b6 = 0; bool keep = false; };   // keep: QuantLab 11/26 - today's tables (review #10)
+struct TunePick { int il_rows = 0; int pf = 0; int b6 = 0; bool keep = false; bool dense = false; };   // keep: QuantLab 11/26 - today's tables (review #10); dense: 11/30, upstream's INT8 TC GEMV
 struct TuneEntry { int dev, type, n_in, n_out, ncols; bool il_path; TunePick pick; };   // il_path: QuantLab 11/26, review #10
 std::vector<TuneEntry>& tune_table() { static std::vector<TuneEntry> t; return t; }
 thread_local bool tl_tuning = false;   // inside native_mmvq_tune: today's tables only
@@ -3970,6 +3970,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
+    // QuantLab (11/30) STRATA_MMVQ_TUNE: a shape whose start-up pick is upstream's INT8 Tensor Core GEMV (below its T 9 too)
+    if (!tl_tuning && ncols <= 8)
+        if (const TunePick* p = tune_find(ggml_type, n_in, n_out, ncols); p != nullptr && p->dense && !p->keep &&
+            dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+            strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
+            return;
+        }
     if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
@@ -4523,6 +4530,7 @@ bool tune_pf_type(int t) { return t == 12 || t == 13 || t == 14 || t == 23; }   
 std::string tune_cand_name(const TuneCand& c, int ncols) {
     char b[48];
     if (c.kind == 1) std::snprintf(b, sizeof b, "il r%d pf%d", c.rows, c.pf);
+    else if (c.kind == 3) std::snprintf(b, sizeof b, "dense i8 tc");   // QuantLab (11/30): upstream's INT8 Tensor Core GEMV
     else if (c.kind == 2) { if (ncols == 1) std::snprintf(b, sizeof b, "native"); else std::snprintf(b, sizeof b, "b6 %d", c.b6); }
     else std::snprintf(b, sizeof b, "today");
     return b;
@@ -4530,6 +4538,7 @@ std::string tune_cand_name(const TuneCand& c, int ncols) {
 bool tune_same(const TuneCand& a, const TuneCand& b, int ncols) {
     if (a.kind != b.kind) return false;
     if (a.kind == 1) return a.rows == b.rows && a.pf == b.pf;
+    if (a.kind == 3) return true;
     return ncols == 1 || a.b6 == b.b6;
 }
 }  // namespace
@@ -4619,11 +4628,11 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
             std::string first;
             for (int ch; (ch = std::fgetc(f)) != EOF && ch != '\n';) if (ch != '\r') first.push_back((char) ch);
             std::vector<TuneEntry> got;
-            int ty = 0, ni = 0, no = 0, nc = 0, il = 0, r = 0, pf = 0, b6 = 0, kp = 0;
+            int ty = 0, ni = 0, no = 0, nc = 0, il = 0, r = 0, pf = 0, b6 = 0, kp = 0, dn = 0;
             if (first == "key " + cache_key)
-                while (std::fscanf(f, "%d %d %d %d %d %d %d %d %d", &ty, &ni, &no, &nc, &il, &r, &pf, &b6, &kp) == 9) {
+                while (std::fscanf(f, "%d %d %d %d %d %d %d %d %d %d", &ty, &ni, &no, &nc, &il, &r, &pf, &b6, &kp, &dn) == 10) {
                     TunePick pk;
-                    pk.il_rows = r; pk.pf = pf; pk.b6 = b6; pk.keep = kp != 0;
+                    pk.il_rows = r; pk.pf = pf; pk.b6 = b6; pk.keep = kp != 0; pk.dense = dn != 0;
                     got.push_back(TuneEntry{dev, ty, ni, no, nc, il != 0, pk});
                 }
             std::fclose(f);
@@ -4734,6 +4743,10 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                 cand.push_back(TuneCand{2, 0, 0, 0});
                 if (ncols >= 2 && tune_b6_type(type) && !s26_tsum_on())
                     for (int b6 : {1, 4, 8}) cand.push_back(TuneCand{2, 0, 0, b6});
+                // QuantLab (11/30, the manager 03:06): upstream's INT8 Tensor Core dense GEMV - which upstream uses from T 9 on - as a
+                // candidate at T 1..8 too (a card where it is faster there takes it).  Not bitwise today's: its output is not compared
+                // (the KL check covers it); timed and chosen as the others
+                if (n_out >= 1024 && dense_i8_tc_type_ok(type) && dense_i8_tc_decode_enabled()) cand.push_back(TuneCand{3, 0, 0, 0});
                 if ((int) cand.size() > kMaxCand) cand.resize(kMaxCand);
                 const int nc = (int) cand.size();
                 // QuantLab (11/26, review #3): a launch says whether it went out.  The interleaved candidates' launcher
@@ -4759,6 +4772,8 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
 #if !defined(__HIPCC__)
                             il_launch_rp(type, c.rows, c.pf, w, ncols == 1 ? dq : dil, y, n_in, n_out, ncols, s);
 #endif
+                        } else if (c.kind == 3) {   // QuantLab (11/30): upstream's INT8 Tensor Core GEMV
+                            if (!dense_i8_tc_mmvq(type, w, dq, y, n_in, n_out, ncols, s)) return false;
                         } else {
                             tl_b6_force = c.b6;
                             try { native_mmvq(type, w, dq, y, n_in, n_out, ncols, s); } catch (...) { tl_b6_force = -1; throw; }
@@ -4820,6 +4835,8 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                     over = failed = true;
                     break;
                 }
+                for (int c = 1; c < nc; ++c)   // QuantLab (11/30): upstream's dense TC is not bitwise today's by construction (KL-checked)
+                    if (cand[c].kind == 3) hflag[c] = hflag[kMaxCand + c] = 0;
                 int nfail = 0, nd_edge = 0;
                 for (int c = 1; c < nc; ++c) {
                     if (hfail[c]) { hflag[c] = 1; ++nfail; }   // dropped like a candidate whose output differs
@@ -4916,6 +4933,7 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                     TunePick pk;
                     if (!better) pk.keep = true;
                     else if (cand[best].kind == 1) { pk.il_rows = cand[best].rows; pk.pf = cand[best].pf; }
+                    else if (cand[best].kind == 3) pk.dense = true;
                     else pk.b6 = cand[best].b6;
                     tab.push_back(TuneEntry{dev, type, n_in, n_out, ncols, sh.il_path, pk});
                     if (better) ++changed;
@@ -4957,8 +4975,8 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
             std::fprintf(f, "key %s\n", cache_key.c_str());
             for (const TuneEntry& e : tab)
                 if (e.dev == dev)
-                    std::fprintf(f, "%d %d %d %d %d %d %d %d %d\n", e.type, e.n_in, e.n_out, e.ncols, e.il_path ? 1 : 0, e.pick.il_rows,
-                                 e.pick.pf, e.pick.b6, e.pick.keep ? 1 : 0);
+                    std::fprintf(f, "%d %d %d %d %d %d %d %d %d %d\n", e.type, e.n_in, e.n_out, e.ncols, e.il_path ? 1 : 0, e.pick.il_rows,
+                                 e.pick.pf, e.pick.b6, e.pick.keep ? 1 : 0, e.pick.dense ? 1 : 0);
             wrote = std::fclose(f) == 0;
         }
         std::remove(cache_path);
