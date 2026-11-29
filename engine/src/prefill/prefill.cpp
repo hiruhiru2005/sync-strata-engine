@@ -153,6 +153,9 @@ bool built() { return false; }
 bool supported(int) { return false; }
 bool fits(int, int64_t) { return false; }
 bool set_bih3(bool, std::string& err) { err = "built without MMQ"; return false; }
+bool ql_short_built() { return false; }   // (QuantLab 11/30: STRATA_QL_MMQ_SHORT is a CUDA build's)
+void gather_r1q2(const uint8_t*, int, int, int64_t, int64_t, size_t, size_t, size_t, const float (&)[3][4], void*, void*, void*, size_t) {}
+void gather_r1q2_batch(const R1q2Item*, int, int64_t, int64_t, void*) {}
 size_t matrix_bytes(int, int64_t, int64_t) { return 0; }
 size_t q8_bytes(int64_t, int64_t) { return 0; }
 void quantize(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*, float*) {}
@@ -1986,7 +1989,62 @@ struct MmqPlan {
     // STRATA_MMQ_GROUP_SORT=1 (without STRATA_MMQ_RESIDENT_SORT_NE): per MMQ layer, whether both products' 16-expert
     // launches run whole tiles on every visible GPU (mmq::whole_tiles), so its full groups may be taken in row-count order
     std::vector<char> group_sort;
+    // QuantLab (11/30, STRATA_QL_MMQ_SHORT; 4a88d76d3's STRATA_QL_MMQ_MIXED): per layer, a per-expert K (mixed) layer of Sync's whose
+    // classes the short-chunk MMQ all covers (the build's strata_mmq_ql: the trellis types and the Sync-S rates, the bih3 types as
+    // their K's table types).  Its staged chunks under kQlMmqShortT tokens take MMQ in groups of one class (detail::MixedGroups);
+    // its streamed chunks keep the fused kernels (fo).  classes_max is the most classes any such layer has: each class has its own
+    // group slot in grp_gu / grp_d while its group fills (ql_gu_max / ql_d_max: the largest class's matrices).
+    std::vector<char> ql_mixed;
+    bool ql_any = false;
+    int classes_max = 1;
+    size_t ql_gu_max = 0, ql_d_max = 0;
 };
+// QuantLab (4a88d76d3): the group buffers and the bounds table hold one 16-expert group per class of a mixed MMQ layer; each class's
+// region keeps its own MMQ_TAIL (a group's zeroed tail must not reach the next class's gathered experts).  Without such a layer the
+// sizes are 0.2.23's to the byte.
+inline size_t grp_gu_region(const MmqPlan& mp) { return ((MMQ_GROUP * mp.ql_gu_max + MMQ_TAIL) + 255) & ~(size_t) 255; }
+inline size_t grp_d_region(const MmqPlan& mp) { return ((MMQ_GROUP * mp.ql_d_max + MMQ_TAIL) + 255) & ~(size_t) 255; }
+inline size_t grp_gu_bytes(const MmqPlan& mp) {
+    const size_t own = MMQ_GROUP * mp.gu_max + MMQ_TAIL;
+    return mp.ql_any ? std::max(own, (size_t) mp.classes_max * grp_gu_region(mp)) : own;
+}
+inline size_t grp_d_bytes(const MmqPlan& mp) {
+    const size_t own = MMQ_GROUP * mp.d_max + MMQ_TAIL;
+    return mp.ql_any ? std::max(own, (size_t) mp.classes_max * grp_d_region(mp)) : own;
+}
+// QuantLab (11/30): the chunk below which a staged chunk takes the short-chunk MMQ (strata-desktop 03:24: 3072 tokens; with the
+// CPU share armed the stream floor is 3072 too, so every staged chunk), and its run-time switch (STRATA_QL_MMQ_SHORT=0: off)
+constexpr int64_t kQlMmqShortT = 3072;
+bool ql_mmq_short() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QL_MMQ_SHORT");
+        return mmq::ql_short_built() && !(v != nullptr && v[0] == '0');
+    }();
+    return on;
+}
+// QuantLab (10/31): R1Q2 classes in the mixed MMQ groups (gathered as the table type's blocks by mmq::gather_r1q2); on by default,
+// STRATA_QL_MMQ_R1Q2=0 leaves such a layer to 0.2.23's paths
+bool ql_mmq_r1q2() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QL_MMQ_R1Q2"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+// the trellis K of a type (tq_cpu.hpp's tq_kbits): 144 K8, 145 K6, 146 K7, 150 K5, 151 K4, 160 + K otherwise; bih3 180 + K
+int ql_tq_kbits(int t) {
+    switch (t) {
+        case 144: return 8;
+        case 145: return 6;
+        case 146: return 7;
+        case 150: return 5;
+        case 151: return 4;
+        default: return t >= 182 && t <= 194 ? t - 180 : t - 160;
+    }
+}
+// QuantLab (11/30): the bytes of an expert's [rows, cols] matrix in a trellis / Sync-S / bih3 type as MMQ reads it - 128 weights a
+// block of 2 + 4K bytes (the table type's blocks an R1Q2 blob is gathered into).  mmq::matrix_bytes (moe_helpers.cu) knows Strata's
+// type table only, which has no such ids (0.2.23's callers rely on that answer, so it stays).
+size_t ql_matrix_bytes(int t, int64_t rows, int64_t cols) {
+    return (size_t) rows * (size_t) (cols / 128) * (size_t) (2 + 4 * ql_tq_kbits(t));
+}
 // Volta (sm_70): MMQ runs on dp4a there (no int8 tensor cores).  pf_wmma(): the layers MMQ would take, and the IQ1_M
 // ones the FP16 path would, run as one launch per expert group on FP16 tensor-core tiles instead
 // (strata::kernels::gemm_iq_f16_grouped: each weight superblock dequantized once into shared memory by the FP16 path's
@@ -2195,6 +2253,67 @@ const MmqPlan& mmq_plan() {
             p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, kFF));
             mf_note("mmq", "an MMQ tile exists for both products on every visible GPU", gt, dt);
         }
+        // QuantLab (11/30, STRATA_QL_MMQ_SHORT, strata-desktop 03:24 / 04:26 / 04:50): the short-chunk MMQ of Sync's mixed layers -
+        // 4a88d76d3's STRATA_QL_MMQ_MIXED plan beside 0.2.23's above (whose mixed bih3 layers stay fused-only, fo: the streamed chunks).
+        // A pack of bih3 experts (types 180 + K) takes MMQ as the table types of their K, the tiles computing the points (mmq::set_bih3:
+        // one switch for the whole process, so only when no expert uses a table type); a mixed layer whose every class has a tile on
+        // every visible GPU is marked ql_mixed.  Its staged chunks under kQlMmqShortT tokens take the class groups (run_impl); the group
+        // buffers (classes_max regions) are in the prompt's loan (carve / bytes_needed_impl).  STRATA_QL_MMQ_SHORT=0: off at run time.
+        p.ql_mixed.assign(p.layer.size(), 0);
+        if (ql_mmq_short() && lay.native && layers > 0) {
+            auto bih3 = [](int t) { return t >= 182 && t <= 194; };
+            auto table_tq = [](int t) { return (t >= 144 && t <= 151) || (t >= 160 && t <= 174) || (t >= 224 && t <= 227); };
+            bool any_b = false, any_t = false;
+            for (int64_t l = 0; l < layers; ++l) {
+                if (lay.layer_mixed(l)) {
+                    for (const auto& c : lay.cls_fmt[(size_t) l]) {
+                        any_b = any_b || bih3(c.gu_type) || bih3(c.d_type);
+                        any_t = any_t || table_tq(c.gu_type) || table_tq(c.d_type);
+                    }
+                } else {
+                    const auto& f = lay.fmt[(size_t) l];
+                    any_b = any_b || bih3(f.gu_type) || bih3(f.d_type);
+                    any_t = any_t || table_tq(f.gu_type) || table_tq(f.d_type);
+                }
+            }
+            std::string why;
+            if (!any_b) why = "the pack has no bih3 experts";
+            else if (any_t) why = "the pack mixes them with the table types";
+            else if (std::string se; !mmq::set_bih3(true, se)) why = se;
+            int64_t n_ql = 0, n_mixed = 0;
+            for (int64_t l = 0; why.empty() && l < layers; ++l) {
+                if (!lay.layer_mixed(l)) continue;
+                ++n_mixed;
+                const auto& cls = lay.cls_fmt[(size_t) l];
+                bool ok = !cls.empty();
+                size_t gu = 0, dn = 0;
+                for (const auto& c : cls) {
+                    // R1Q2 classes are gathered as the table type's blocks (mmq::gather_r1q2), so their own sizes are not MMQ's
+                    ok = ok && (c.r1q2 ? ql_mmq_r1q2()
+                                       : (c.up_off == ql_matrix_bytes(c.gu_type, kFF2, N) / 2 &&
+                                          c.bytes - c.down_off == ql_matrix_bytes(c.d_type, N, kFF))) &&
+                         c.tail_off == 0 && mmq::fits(c.gu_type, kFF2) && mmq::fits(c.d_type, N);
+                    gu = std::max(gu, ql_matrix_bytes(c.gu_type, kFF2, N));
+                    dn = std::max(dn, ql_matrix_bytes(c.d_type, N, kFF));
+                }
+                if (!ok) continue;
+                p.ql_mixed[(size_t) l] = 1;
+                p.ql_any = true;
+                ++n_ql;
+                p.ql_gu_max = std::max(p.ql_gu_max, gu);
+                p.ql_d_max = std::max(p.ql_d_max, dn);
+                p.classes_max = std::max(p.classes_max, (int) cls.size());
+            }
+            if (p.ql_any)
+                std::fprintf(stderr, "strata prefill: QuantLab short-chunk MMQ (STRATA_QL_MMQ_SHORT): %lld of %lld mixed layers take MMQ in "
+                                     "groups of one class in a staged chunk under %lld tokens (classes up to %d; the group buffers %.0f MiB, "
+                                     "in the prompt's loan); streamed chunks keep the fused kernels\n",
+                             (long long) n_ql, (long long) n_mixed, (long long) kQlMmqShortT, p.classes_max,
+                             (double) (grp_gu_bytes(p) + grp_d_bytes(p)) / 1048576.0);
+            else
+                std::fprintf(stderr, "strata prefill: QuantLab short-chunk MMQ (STRATA_QL_MMQ_SHORT) not taken: %s\n",
+                             !why.empty() ? why.c_str() : n_mixed == 0 ? "no mixed layer" : "a class without an MMQ tile in every mixed layer");
+        }
         if (mf) {
             if (!on) {
                 strata::core::manifest::instance().path("prefill", "experts", false,
@@ -2357,8 +2476,18 @@ int64_t group_cap_rows(size_t T, int64_t n_expert) {
 // the bounds table's int32s: the absolute bounds, one relative table per group and, with STRATA_PF_GROUP_SCRATCH, the
 // relative tables of the sub-ranges of the groups that pass the cap (at most one per expert, each with an end entry)
 size_t bounds_ints(int64_t n_expert) {
-    return (size_t) (2 * (n_expert + n_expert / MMQ_GROUP + 2)) + (pf_group_scratch() ? (size_t) (3 * n_expert + 64) : 0);
+    // (QuantLab 4a88d76d3: + one relative table per class group of a mixed MMQ layer - at most one partial group per class more)
+    const MmqPlan& mp = mmq_plan();
+    return (size_t) (2 * (n_expert + n_expert / MMQ_GROUP + 2)) + (pf_group_scratch() ? (size_t) (3 * n_expert + 64) : 0) +
+           (mp.ql_any ? (size_t) (mp.classes_max + 1) * (MMQ_GROUP + 1) : 0);
 }
+// QuantLab (11/30): layer l takes the short-chunk MMQ's class groups in a staged chunk under kQlMmqShortT tokens
+bool ql_mixed_layer(int64_t l) {
+    const MmqPlan& mp = mmq_plan();
+    return mp.ql_any && l >= 0 && (size_t) l < mp.ql_mixed.size() && mp.ql_mixed[(size_t) l] != 0;
+}
+// the class groups run so far (the prompt's line: Prefill::run)
+std::atomic<int64_t> g_ql_mmq_groups{0};
 // STRATA_PF_HC_REGION=1 (opt-in): the hyper-connection read's scratch (xn16, lo, lo16, gated and the BF16x2 low halves) in the
 // region the attention half and the MoE half share, as a fourth set: a half's read is done with it before that half's
 // set is written, and the fused write at a half's end (gr_write_norm_rs: the next half's xn16) runs after the half's last
@@ -2967,8 +3096,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (ids_rows == 0) ok = false;
         m.ids_identity = o.take<int32_t>(ids_rows, ok);   // (its over-read slack: mmq_ids_rows)
         m.bounds_dev = o.take<int32_t>(bounds_ints(m.g->n_expert), ok);
-        m.grp_gu = o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
-        m.grp_d = o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL, ok);
+        m.grp_gu = o.take<uint8_t>(grp_gu_bytes(mp), ok);   // (QuantLab: + one region per class of a mixed MMQ layer)
+        m.grp_d = o.take<uint8_t>(grp_d_bytes(mp), ok);
         if (ws::mode() != 0) {   // STRATA_MMQ_WS: the offsets and chunks (bytes_needed_impl takes the same)
             m.xoff_dev = o.take<int64_t>((size_t) m.g->n_expert, ok);
             m.ws_chunks = (ws::Chunk*) o.take<int32_t>(4 * ws::max_chunks((int64_t) T * K, m.g->n_expert), ok);
@@ -3882,8 +4011,8 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
         if (ids_rows == 0) ok = false;
         o.take<int32_t>(ids_rows, ok);   // ids_identity
         o.take<int32_t>(bounds_ints(g.n_expert), ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL, ok);
+        o.take<uint8_t>(grp_gu_bytes(mp), ok);   // (QuantLab: as carve takes them)
+        o.take<uint8_t>(grp_d_bytes(mp), ok);
         if (ws::mode() != 0) {   // carve's STRATA_MMQ_WS offsets and chunks
             o.take<int64_t>((size_t) g.n_expert, ok);
             o.take<int32_t>(4 * ws::max_chunks((int64_t) T * K, g.n_expert), ok);
@@ -5805,7 +5934,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // kernels do not rotate (and have no trellis types), so a folded layer takes MMQ instead
                     const bool had_gu = lay.native && lay.fmt[(size_t) l].had_gu;
                     const bool had_d = lay.native && lay.fmt[(size_t) l].had_d;
-                    const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
+                    // QuantLab (11/30, STRATA_QL_MMQ_SHORT; 4a88d76d3's STRATA_QL_MMQ_MIXED): a mixed layer of Sync's in a staged chunk under
+                    // kQlMmqShortT tokens through MMQ, its experts in groups of one class (detail::MixedGroups: rows in class order, a group
+                    // launched once all its experts are gathered).  Staged only: a fused layout's MMQ rows hold the chunks below the stream floor
+                    // (#583 / #954 below); the streamed chunks keep the fused kernels (fo).  No CPU or peer share for a mixed layer (cpu_maybe).
+                    const bool mixed_mmq = ql_mixed_layer(l) && !stream_all && (int64_t) T < kQlMmqShortT && m.group_cap == 0;
+                    const bool use_mmq = (mmq_plan().any && mmq_plan().layer[(size_t) l]) || mixed_mmq;
+                    detail::MixedGroups mx;
                     // STRATA_EXPERT_NIBBLE=1: a layer whose gate/up experts are 4-bit codes in their slots is gathered
                     // for MMQ as the GGUF blocks rebuilt from them (core::nibble::gather_gguf); every other expert path
                     // reads GGUF blocks in the slot, so it stops there instead (never a wrong answer)
@@ -5821,7 +5956,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // fused_ring() sized the ring and the buffers for it.  Without MMQ the share is always declined: the
                     // kernels the walk picks without the flag, in MMQ's buffer layout (own_only_line.hpp peer_keeps_mmq)
                     const bool no_peer = !m.pp && !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild);
-                    const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
+                    const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l] && !mixed_mmq;
                     // a Hadamard-folded layer (APR / Gyro) on the fused kernels: only the trellis pairs (CUDA, STRATA_PF_FUSED_TQ=1: native_supported
                     // answers for them only with it), block 128: the gate/up input rotated into m.Xr as the MMQ path does, the down input
                     // rotated inside experts_native (fused::set_down_rotation); every other folded layer keeps MMQ
@@ -6296,7 +6431,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool sort_full = !sort_all && use_mmq && mmq_plan().group_sort[(size_t) l] &&
                                                order.size() >= (size_t) MMQ_GROUP;
                         const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * m.g->n_expert : nullptr;
-                        if (detail::mmq_resident_sort_eligible(tier_sort || ((sort_all || sort_full) && on_peer.empty()), use_mmq, lay.native,
+                        if (mixed_mmq) {   // QuantLab: the rows in class order and the class groups (order stays in id order)
+                            const bool cpu_any = std::any_of(on_cpu.begin(), on_cpu.end(), [](auto v) { return v != 0; });
+                            const bool peer_any = std::any_of(on_peer.begin(), on_peer.end(), [](auto v) { return v != 0; });
+                            if (cpu_any || peer_any || !order_peer.empty()) {
+                                err = "prefill: the QuantLab short-chunk MMQ takes no CPU or peer share of a mixed layer";
+                                return false;
+                            }
+                            detail::mmq_class_rows(ids_h, T * K, (int32_t) K, m.cnt, m.off, order,
+                                                   lay.ecls.data() + lay.eidx(l, 0), slot_h, src_h, MMQ_GROUP, mx);
+                        } else if (detail::mmq_resident_sort_eligible(tier_sort || ((sort_all || sort_full) && on_peer.empty()), use_mmq, lay.native,
                                 m.cache != nullptr, layer_res, m.g->n_expert, stream_all,
                                 !stream_all || seq_start[(size_t) l] == seq_start[(size_t) l + 1], tier_sort)) {
                             std::vector<char> layer_pin;
@@ -6504,7 +6648,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             });
                         }
                         // pf_wmma: this layer's groups on the FP16 tensor-core tiles (single GPU or P2P peer with compact buffers, native pack, Q2_0 / IQ4_NL down)
-                        const bool wmma_l = use_mmq && pf_wmma() && !fused_l &&
+                        const bool wmma_l = use_mmq && pf_wmma() && !fused_l && !mixed_mmq &&   // (QuantLab: a mixed layer's class groups)
                                             (on_peer.empty() || (m.pp && m.pp->p2p && m.pp->compact && !had_gu && !had_d)) &&
                                             lay.native && (mmq_dt == 42 || mmq_dt == 20) && !lay.fmt[(size_t) l].tail_off &&
                                             strata::kernels::iq_row_bytes(mmq_gt, N) > 0;
@@ -6680,14 +6824,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
                             // reads the group's own quantized H)
-                            const size_t n = order.size(), ng = (n + MMQ_GROUP - 1) / MMQ_GROUP;
+                            // QuantLab: a mixed MMQ layer's rows are in class order (mx.corder) and its groups are mx's, each group's
+                            // relative bounds still at n + 1 + g * (MMQ_GROUP + 1)
+                            const size_t n = order.size(), ng = mixed_mmq ? mx.gstart.size() : (n + MMQ_GROUP - 1) / MMQ_GROUP;
                             m.bounds_host.resize(n + 1 + ng * (MMQ_GROUP + 1));
-                            for (size_t j = 0; j < n; ++j) m.bounds_host[j] = m.off[(size_t) order[j]];
+                            for (size_t j = 0; j < n; ++j) m.bounds_host[j] = m.off[(size_t) (mixed_mmq ? mx.corder[j] : order[j])];
                             m.bounds_host[n] = (int32_t) rows_local;
-                            for (size_t g = 0; g < ng; ++g)
+                            for (size_t g = 0; g < ng; ++g) {
+                                const size_t s0 = mixed_mmq ? (size_t) mx.gstart[g] : g * MMQ_GROUP;
+                                const size_t s1 = mixed_mmq ? s0 + (size_t) mx.gsize[g] : n;
                                 for (size_t i = 0; i <= MMQ_GROUP; ++i)
                                     m.bounds_host[n + 1 + g * (MMQ_GROUP + 1) + i] =
-                                        m.bounds_host[std::min(n, g * MMQ_GROUP + i)] - m.bounds_host[g * MMQ_GROUP];
+                                        m.bounds_host[std::min(s1, s0 + i)] - m.bounds_host[s0];
+                            }
                             // STRATA_PF_GROUP_SCRATCH: a group whose rows pass the scratch's cap runs as sub-ranges of
                             // its experts, each with its own relative bounds (appended); every expert fits alone
                             m.sub_first.assign(ng, -1);
@@ -7188,12 +7337,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
                             return v == nullptr || std::atoi(v) != 0;
                         }();
-                        const bool group_gather = group_env && stream_all && lay.native && ((use_mmq && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
+                        const bool group_gather = group_env && stream_all && lay.native && !mixed_mmq && ((use_mmq && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
                         // The staged walk (a short prompt) groups too, resident and staged experts alike: its ring is
                         // then STAGE_GRP slots, two groups, and it stages no further ahead than the open group allows,
                         // so a group's staged slots stay unread-over until its flush (one wait on the last copy, one
                         // event releasing them all, as in the streamed walk).
-                        const bool group_resident = group_env && !stream_all && lay.native && (((use_mmq || fz_staged) && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
+                        // (QuantLab: a mixed MMQ layer gathers each expert into its class's group itself, one wait each - 4a88d76d3's staged form)
+                        const bool group_resident = group_env && !stream_all && lay.native && !mixed_mmq && (((use_mmq || fz_staged) && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
                         const bool gg_now = group_gather || group_resident;
                         const int stage_n = group_resident ? STAGE_GRP : STAGE;
                         // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
@@ -7384,6 +7534,63 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 : "the MMQ group buffers are not the blob's [gate | up] and down");
 #endif
                             pt.mark(kPfDequant, cs);
+                            if (mixed_mmq) {
+                                // QuantLab (4a88d76d3's STRATA_QL_MMQ_MIXED, the staged walk's form): the expert into its class group's slot (its
+                                // own [gate | up] and down at its class's sizes - an R1Q2 blob expanded to the table type's blocks by
+                                // mmq::gather_r1q2 - in the class's region of grp_gu / grp_d); the group launches once complete: gate/up of the
+                                // group's class, SwiGLU, (a folded down: H rotated), its H to q8_1, down - as the groups below do
+                                const int32_t qpos = mx.pos[(size_t) e];
+                                const MmqPlan& mpq = mmq_plan();
+                                if (qpos < 0) {
+                                    err = "prefill: the QuantLab short-chunk MMQ met an expert outside its layer's class groups";
+                                    return false;
+                                }
+                                const int32_t gi = mx.group_of[(size_t) qpos];
+                                const size_t q = (size_t) (qpos - mx.gstart[(size_t) gi]);
+                                const int c = mx.gclass[(size_t) gi];
+                                const auto& fe = lay.fmt_of(l, e);
+                                const size_t gub = ql_matrix_bytes(fe.gu_type, kFF2, N), db = ql_matrix_bytes(fe.d_type, N, kFF);
+                                if (c < 0 || c >= mpq.classes_max || gub > mpq.ql_gu_max || db > mpq.ql_d_max) {
+                                    err = "prefill: the QuantLab short-chunk MMQ: a class outside the plan's group regions";
+                                    return false;
+                                }
+                                uint8_t* bgu = m.grp_gu + (size_t) c * grp_gu_region(mpq);
+                                uint8_t* bd = m.grp_d + (size_t) c * grp_d_region(mpq);
+                                const bool last = (int32_t) q + 1 == mx.gsize[(size_t) gi];
+                                if (fe.r1q2)   // QuantLab (10/31): an R1Q2 blob, expanded to the table type's blocks
+                                    mmq::gather_r1q2(blob_dev, ql_tq_kbits(fe.gu_type), ql_tq_kbits(fe.d_type), N, kFF, fe.up_off,
+                                                     fe.down_off, fe.sc_off, fe.p2, bgu + q * gub, bd + q * db, m.cs, last ? MMQ_TAIL : 0);
+                                else
+                                    mmq::gather_native(blob_dev, blob_dev + fe.up_off, gub / 2, blob_dev + fe.down_off, db,
+                                                       bgu + q * gub, bd + q * db, m.cs, nullptr, nullptr, last ? MMQ_TAIL : 0);
+                                if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                if (++mx.gfill[(size_t) gi] < mx.gsize[(size_t) gi]) return true;
+                                const size_t j0 = (size_t) mx.gstart[(size_t) gi], n_all = mx.corder.size();
+                                const int ngx = mx.gsize[(size_t) gi];
+                                const int64_t r0 = m.bounds_host[j0], nr = m.bounds_host[j0 + (size_t) ngx] - r0;
+                                int64_t maxr = 0;
+                                for (size_t i = j0; i < j0 + (size_t) ngx; ++i)
+                                    maxr = std::max<int64_t>(maxr, m.cnt[(size_t) mx.corder[i]]);
+                                pt.mark(kPfGemmGU, cs);
+                                mmq::Product gu;
+                                gu.w = bgu; gu.type = fe.gu_type; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = gub;
+                                gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
+                                gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = kFF2;
+                                m.mmq_ctx->run(gu, m.cs);
+                                mmq::swiglu(m.GU + r0 * kFF2, m.H + r0 * kFF, nr, kFF, false, m.cs);
+                                if (had_d)   // APR: a Hadamard-folded down takes H rotated, as the groups below
+                                    strata::kernels::hadamard_rows(m.H + r0 * kFF, m.H + r0 * kFF, nr, kFF, had_block, had_sh, m.cs);
+                                pt.mark(kPfGemmD, cs);
+                                mmq::quantize(m.H + r0 * kFF, nullptr, m.Hq, fe.d_type, kFF, kFF, nr, m.cs, m.Hscale);
+                                mmq::Product dn;
+                                dn.w = bd; dn.type = fe.d_type; dn.w_rows = N; dn.w_cols = kFF; dn.expert_bytes = db;
+                                dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n_all + 1 + (size_t) gi * (MMQ_GROUP + 1);
+                                dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
+                                dn.ld_dst = N;
+                                m.mmq_ctx->run(dn, m.cs);
+                                g_ql_mmq_groups.fetch_add(1, std::memory_order_relaxed);
+                                return true;
+                            }
                             if (fz_staged) {   // P4-SMALL: the batch's experts where they are; its two products and SwiGLU at its last expert
                                 fz_b.blob[j - fz_j0] = blob_dev;
                                 if (slot >= 0) { gg_ents[gg_nslots] = cur_entry; gg_slots[gg_nslots++] = slot; }
@@ -10162,7 +10369,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                          (long long) off_in_row, why.c_str());
         }
     }
+    const int64_t ql_groups0 = g_ql_mmq_groups.load(std::memory_order_relaxed);   // (QuantLab 11/30: the short-chunk MMQ's line below)
     const bool body_ok = run_impl(tokens, n, pos0, err);
+    if (const int64_t qg = g_ql_mmq_groups.load(std::memory_order_relaxed) - ql_groups0; qg > 0)
+        std::fprintf(stderr, "strata prefill: QuantLab short-chunk MMQ: a %lld-token read ran %lld class groups of its mixed layers on MMQ "
+                             "(staged chunks under %lld tokens); its other layers and chunks on 0.2.23's paths\n",
+                     (long long) n, (long long) qg, (long long) kQlMmqShortT);
 
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);
