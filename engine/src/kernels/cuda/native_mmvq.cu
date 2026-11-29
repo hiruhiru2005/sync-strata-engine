@@ -56,6 +56,18 @@
 #include <unordered_map>
 #include <cstdio>
 #include <vector>
+#include <filesystem>   // QuantLab (11/30) STRATA_MMVQ_TUNE_CACHE: the exe's size and time
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace strata::kernels {
 
@@ -4568,6 +4580,63 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
     for (const MmvqTuneShape& sh : shapes)
         if (usable(sh)) { max_in = std::max(max_in, sh.n_in); max_out = std::max(max_out, sh.n_out); ++n_use; }
     if (n_use == 0) return std::string();
+    // QuantLab (11/30, the person through the manager 03:06: the start's 1.3-1.7 s once a card / driver / engine)
+    // STRATA_MMVQ_TUNE_CACHE=<file> (the launcher passes one in its home): the picks are kept there under a key - the card's name,
+    // the driver's version, this engine's exe (size and time) and the shapes timed; the same key reads them back without timing,
+    // another key times as before and writes them again.  Unset: timed at every start, as before.
+    const char* cache_path = std::getenv("STRATA_MMVQ_TUNE_CACHE");
+    std::string cache_key;
+    if (cache_path != nullptr && cache_path[0] != '\0') {
+        cudaDeviceProp prop{};
+        int drv = 0;
+        if (cudaGetDeviceProperties(&prop, dev < 0 ? 0 : dev) != cudaSuccess) prop.name[0] = '\0';
+        if (cudaDriverGetVersion(&drv) != cudaSuccess) drv = 0;
+        cudaGetLastError();
+        std::string exe;   // as gemm.cu's own_tuning_dir reads it
+#if defined(_WIN32)
+        {
+            char pth[4096] = {};
+            const DWORD n = GetModuleFileNameA(nullptr, pth, (DWORD) sizeof(pth));
+            exe.assign(pth, n);
+        }
+#else
+        {
+            char pth[4096] = {};
+            const ssize_t n = readlink("/proc/self/exe", pth, sizeof(pth) - 1);
+            exe.assign(pth, n > 0 ? (size_t) n : 0);
+        }
+#endif
+        std::error_code ec;
+        const unsigned long long exe_size = exe.empty() ? 0ull : (unsigned long long) std::filesystem::file_size(exe, ec);
+        const long long exe_time = exe.empty() ? 0ll : (long long) std::filesystem::last_write_time(exe, ec).time_since_epoch().count();
+        cache_key = std::string(prop.name) + "|driver " + std::to_string(drv) + "|exe " + std::to_string(exe_size) + " " +
+                    std::to_string(exe_time) + "|T " + std::to_string(max_cols);
+        for (const MmvqTuneShape& sh : shapes)
+            if (usable(sh))
+                cache_key += "|" + std::to_string(sh.type) + " " + std::to_string(sh.n_in) + " " + std::to_string(sh.n_out) +
+                             (sh.il_path ? " il" : " -");
+        if (std::FILE* f = std::fopen(cache_path, "r")) {
+            std::string first;
+            for (int ch; (ch = std::fgetc(f)) != EOF && ch != '\n';) if (ch != '\r') first.push_back((char) ch);
+            std::vector<TuneEntry> got;
+            int ty = 0, ni = 0, no = 0, nc = 0, il = 0, r = 0, pf = 0, b6 = 0, kp = 0;
+            if (first == "key " + cache_key)
+                while (std::fscanf(f, "%d %d %d %d %d %d %d %d %d", &ty, &ni, &no, &nc, &il, &r, &pf, &b6, &kp) == 9) {
+                    TunePick pk;
+                    pk.il_rows = r; pk.pf = pf; pk.b6 = b6; pk.keep = kp != 0;
+                    got.push_back(TuneEntry{dev, ty, ni, no, nc, il != 0, pk});
+                }
+            std::fclose(f);
+            if (!got.empty()) {
+                int kept = 0;
+                for (const TuneEntry& e : got) { tab.push_back(e); kept += e.pick.keep ? 1 : 0; }
+                char ln[700];
+                std::snprintf(ln, sizeof ln, "strata: STRATA_MMVQ_TUNE: %d picks (%d of them today's) read from %s - the same card, driver, "
+                                           "engine and shapes, not timed again (STRATA_MMVQ_TUNE_CACHE)\n", (int) got.size() - kept, kept, cache_path);
+                return std::string(ln);
+            }
+        }
+    }
     struct Off { bool& b; ~Off() { b = false; } } tuning{tl_tuning};
     tl_tuning = true;
     float *dx = nullptr, *dx2 = nullptr, *dy0 = nullptr, *dy1 = nullptr;
@@ -4881,6 +4950,21 @@ std::string native_mmvq_tune(const std::vector<MmvqTuneShape>& shapes, int max_c
                   "(%d on the edge-value input)%s, %.0f ms (STRATA_MMVQ_TUNE=0: today's tables)\n",
                   n_use, max_cols, cases, changed, differ, differ_edge,
                   failed ? ", stopped by a launch that failed" : over ? ", stopped at the time budget" : "", elapsed_ms());
+    if (!cache_key.empty() && !failed && !over) {   // QuantLab (11/30) STRATA_MMVQ_TUNE_CACHE: a whole tune only
+        const std::string tmp = std::string(cache_path) + ".tmp";
+        bool wrote = false;
+        if (std::FILE* f = std::fopen(tmp.c_str(), "w")) {
+            std::fprintf(f, "key %s\n", cache_key.c_str());
+            for (const TuneEntry& e : tab)
+                if (e.dev == dev)
+                    std::fprintf(f, "%d %d %d %d %d %d %d %d %d\n", e.type, e.n_in, e.n_out, e.ncols, e.il_path ? 1 : 0, e.pick.il_rows,
+                                 e.pick.pf, e.pick.b6, e.pick.keep ? 1 : 0);
+            wrote = std::fclose(f) == 0;
+        }
+        std::remove(cache_path);
+        if (wrote && std::rename(tmp.c_str(), cache_path) == 0) rep += std::string("strata: STRATA_MMVQ_TUNE: the picks kept in ") + cache_path + "\n";
+        else std::remove(tmp.c_str());
+    }
     return std::string(line) + rep;
 }
 
