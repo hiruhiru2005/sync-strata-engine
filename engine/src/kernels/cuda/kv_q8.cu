@@ -30,7 +30,7 @@ void validate(const QsaShapes& s, const char* what) {
 // One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads, one value each.
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's
-template <bool MULTI = false>
+template <bool MULTI = false, bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                                     uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
@@ -64,8 +64,8 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        (is_v ? kvc_rt(v_q, ch, ch.a_v, row) : kvc_rt(k_q, ch, ch.a_k, row))[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) (is_v ? kvc_rt(v_scale, ch, ch.a_vs, row) : kvc_rt(k_scale, ch, ch.a_ks, row))[row * groups + g] = sbits;
+        (is_v ? kvc<CH>(v_q, ch.tab, ch.shift, ch.a_v, row) : kvc<CH>(k_q, ch.tab, ch.shift, ch.a_k, row))[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) (is_v ? kvc<CH>(v_scale, ch.tab, ch.shift, ch.a_vs, row) : kvc<CH>(k_scale, ch.tab, ch.shift, ch.a_ks, row))[row * groups + g] = sbits;
     }
     if (host.k_q != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
@@ -76,6 +76,7 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
 
 // One thread = 4 consecutive values of one cell and head (as the FP16 gather does with uint2).  This is the gather
 // the ready-made engine runs; the experimental build's 8-wide kernel is below it.
+template <bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
                                     const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
@@ -96,7 +97,7 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
     // QuantLab (11/26, C5): a masked cell (page -1: a block the K/V streaming could not make resident) gathers zeros
     // and reads nothing - before, the flat pools read before their pool there and a chunked state before chunk 0's
     // block (undefined bytes; the decode attention masks the cell).  Every cell with a page: as before.
-    if (page < 0) {
+    if constexpr (CH) if (page < 0) {   // (QuantLab 11/30: only a chunked state's gather - a flat one reads as 0.2.23)
         const long long dz = (id * kv_heads + h) * (long long) per + q4;
         reinterpret_cast<ushort4*>(k_scratch)[dz] = make_ushort4(0, 0, 0, 0);
         reinterpret_cast<ushort4*>(v_scratch)[dz] = make_ushort4(0, 0, 0, 0);
@@ -104,10 +105,10 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
     }
     const int d = q4 * 4;
     const int groups = head_dim / KV_Q8_GROUP;
-    const float ks = f32_from_f16(kvc_rt(k_scale, ch, ch.a_ks, row)[row * groups + d / KV_Q8_GROUP]);
-    const float vs = f32_from_f16(kvc_rt(v_scale, ch, ch.a_vs, row)[row * groups + d / KV_Q8_GROUP]);
-    const char4 kc = reinterpret_cast<const char4*>(kvc_rt(k_q, ch, ch.a_k, row) + row * head_dim)[q4];
-    const char4 vc = reinterpret_cast<const char4*>(kvc_rt(v_q, ch, ch.a_v, row) + row * head_dim)[q4];
+    const float ks = f32_from_f16(kvc<CH>(k_scale, ch.tab, ch.shift, ch.a_ks, row)[row * groups + d / KV_Q8_GROUP]);
+    const float vs = f32_from_f16(kvc<CH>(v_scale, ch.tab, ch.shift, ch.a_vs, row)[row * groups + d / KV_Q8_GROUP]);
+    const char4 kc = reinterpret_cast<const char4*>(kvc<CH>(k_q, ch.tab, ch.shift, ch.a_k, row) + row * head_dim)[q4];
+    const char4 vc = reinterpret_cast<const char4*>(kvc<CH>(v_q, ch.tab, ch.shift, ch.a_v, row) + row * head_dim)[q4];
     ushort4 ko, vo;
     ko.x = f16_from_f32((float) kc.x * ks); ko.y = f16_from_f32((float) kc.y * ks);
     ko.z = f16_from_f32((float) kc.z * ks); ko.w = f16_from_f32((float) kc.w * ks);
@@ -129,6 +130,7 @@ __device__ __forceinline__ uint32_t q8_pair_to_f16x2(const int8_t* c, float s) {
     return (uint32_t) f16_from_f32((float) c[0] * s) | ((uint32_t) f16_from_f32((float) c[1] * s) << 16);
 }
 
+template <bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
                                          const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                                          const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
@@ -149,7 +151,7 @@ __global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const i
     // QuantLab (11/26, C5): a masked cell (page -1: a block the K/V streaming could not make resident) gathers zeros
     // and reads nothing - before, the flat pools read before their pool there and a chunked state before chunk 0's
     // block (undefined bytes; the decode attention masks the cell).  Every cell with a page: as before.
-    if (page < 0) {
+    if constexpr (CH) if (page < 0) {   // (QuantLab 11/30: only a chunked state's gather - a flat one reads as 0.2.23)
         const long long dz = (id * kv_heads + h) * (long long) per + q8;
         reinterpret_cast<uint4*>(k_scratch)[dz] = make_uint4(0u, 0u, 0u, 0u);
         reinterpret_cast<uint4*>(v_scratch)[dz] = make_uint4(0u, 0u, 0u, 0u);
@@ -157,10 +159,10 @@ __global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const i
     }
     const int d = q8 * 8;                    // 8 divides KV_Q8_GROUP, so all 8 values share the group's scale
     const int groups = head_dim / KV_Q8_GROUP;
-    const float ks = f32_from_f16(kvc_rt(k_scale, ch, ch.a_ks, row)[row * groups + d / KV_Q8_GROUP]);
-    const float vs = f32_from_f16(kvc_rt(v_scale, ch, ch.a_vs, row)[row * groups + d / KV_Q8_GROUP]);
-    const uint2 kraw = *reinterpret_cast<const uint2*>(kvc_rt(k_q, ch, ch.a_k, row) + row * head_dim + d);   // one 8-byte load
-    const uint2 vraw = *reinterpret_cast<const uint2*>(kvc_rt(v_q, ch, ch.a_v, row) + row * head_dim + d);
+    const float ks = f32_from_f16(kvc<CH>(k_scale, ch.tab, ch.shift, ch.a_ks, row)[row * groups + d / KV_Q8_GROUP]);
+    const float vs = f32_from_f16(kvc<CH>(v_scale, ch.tab, ch.shift, ch.a_vs, row)[row * groups + d / KV_Q8_GROUP]);
+    const uint2 kraw = *reinterpret_cast<const uint2*>(kvc<CH>(k_q, ch.tab, ch.shift, ch.a_k, row) + row * head_dim + d);   // one 8-byte load
+    const uint2 vraw = *reinterpret_cast<const uint2*>(kvc<CH>(v_q, ch.tab, ch.shift, ch.a_v, row) + row * head_dim + d);
     const int8_t* kc = reinterpret_cast<const int8_t*>(&kraw);
     const int8_t* vc = reinterpret_cast<const int8_t*>(&vraw);
     uint4 ko, vo;
@@ -205,9 +207,15 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
                        const KvHostPools* host, const KvChunkTab* ch) {
     validate(s, "kv_append_q8");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
-    kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+    const KvChunkTab chv = ch ? *ch : KvChunkTab{};
+    if (chv.tab != nullptr)   // (QuantLab 11/30: the chunked instantiation only with a table)
+        kv_append_q8_kernel<false, true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{}, 0, 0, ch ? *ch : KvChunkTab{});
+        (int) s.page_size, host ? *host : KvHostPools{}, 0, 0, chv);
+    else
+        kv_append_q8_kernel<false, false><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+        k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size, host ? *host : KvHostPools{}, 0, 0, chv);
     check("kv_append_q8 launch");
 }
 
@@ -217,9 +225,15 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
     validate(s, "kv_append_q8 (steps)");
     if (n_tok < 1) return;
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
-    kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+    const KvChunkTab chv = ch ? *ch : KvChunkTab{};
+    if (chv.tab != nullptr)   // (QuantLab 11/30: the chunked instantiation only with a table)
+        kv_append_q8_kernel<true, true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride, ch ? *ch : KvChunkTab{});
+        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride, chv);
+    else
+        kv_append_q8_kernel<true, false><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+        k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride, chv);
     check("kv_append_q8 (steps) launch");
 }
 
@@ -232,18 +246,30 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
     if (pre75_q8_gather()) {
         const long long total = max_ids * s.n_head_kv * (s.head_dim / 8);
         const unsigned blocks = (unsigned) ((total + 255) / 256);
-        kv_gather_q8_wide_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        const KvChunkTab chv = ch ? *ch : KvChunkTab{};
+        if (chv.tab != nullptr)   // (QuantLab 11/30: the chunked instantiation only with a table)
+            kv_gather_q8_wide_kernel<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(
             k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim,
-            (int) s.page_size, k_scratch, v_scratch, ch ? *ch : KvChunkTab{});
+            (int) s.page_size, k_scratch, v_scratch, chv);
+        else
+            kv_gather_q8_wide_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(
+            k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim,
+            (int) s.page_size, k_scratch, v_scratch, chv);
         check("kv_gather_q8 wide launch");
         return;
     }
 #endif
     const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
     const unsigned blocks = (unsigned) ((total + 255) / 256);
-    kv_gather_q8_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+    const KvChunkTab chv = ch ? *ch : KvChunkTab{};
+    if (chv.tab != nullptr)   // (QuantLab 11/30: the chunked instantiation only with a table)
+        kv_gather_q8_kernel<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        k_scratch, v_scratch, ch ? *ch : KvChunkTab{});
+        k_scratch, v_scratch, chv);
+    else
+        kv_gather_q8_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+        k_scratch, v_scratch, chv);
     check("kv_gather_q8 launch");
 }
 

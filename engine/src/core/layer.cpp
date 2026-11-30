@@ -1508,16 +1508,18 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
         return false;
     }
     try {
-        // QuantLab (11/26): the selection's cells of page -1 masked (-inf) as the decode attention masks them
-        strata::kernels::qsa_page_mask_step(b.ids, st.page_table, st.step, s, b.attn_mask, stream);
+        // QuantLab (11/26): the selection's cells of page -1 masked (-inf) as the decode attention masks them - (11/30) for a chunked
+        // state only (its masked cells gather zeros); a flat state's call is 0.2.23's (no mask)
+        if (st.kv_chunked >= 0) strata::kernels::qsa_page_mask_step(b.ids, st.page_table, st.step, s, b.attn_mask, stream);
         native_flash_attn_short_step(b.qcur, b.k_scratch, b.v_scratch, st.step, cap,
-            (int) st.max_cells, s, b.attn, st.attention_status, b.attn_mask, stream);
+            (int) st.max_cells, s, b.attn, st.attention_status, st.kv_chunked >= 0 ? b.attn_mask : nullptr, stream);
     } catch (const std::exception& error) { err = v.name("native_flash_attn") + ": " + error.what(); return false; }
     if (cudaMemcpyAsync(st.host_step + kStepCount, st.attention_status, sizeof(int32_t),
                         cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess) {
         err = v.name("native_flash_attn") + ": status readback failed"; return false;
     }
-} else qsa_attend_step(b.qcur, b.k_scratch, b.v_scratch, st.step, cap, s, b.attn, nullptr, stream, b.ids, st.page_table);   // (QuantLab 11/26: page -1 masked)
+} else qsa_attend_step(b.qcur, b.k_scratch, b.v_scratch, st.step, cap, s, b.attn, nullptr, stream,
+                       st.kv_chunked >= 0 ? b.ids : nullptr, st.kv_chunked >= 0 ? st.page_table : nullptr);   // (QuantLab 11/26: page -1 masked; 11/30: chunked only)
     }
     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(b.attn, g.n_head, stream);   // the output back: H is self-inverse
     dump_slot(dump, g, layer, b.attn, (uint64_t) 2 * g.n_embd + 2 * g.hc,                            (uint64_t) g.n_head * g.head_dim, stream);    {        const uint64_t vs = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim +                            (uint64_t) 2 * g.n_head_kv * g.head_dim;        dump_slot(dump, g, layer, (const float*) b.v_scratch, vs,                            (uint64_t) g.n_head_kv * g.head_dim / 2, stream);        dump_slot(dump, g, layer, (const float*) b.ids, vs + (uint64_t) g.n_head_kv * g.head_dim / 2, 4, stream);        dump_slot(dump, g, layer, (const float*) st.step,                            vs + (uint64_t) g.n_head_kv * g.head_dim / 2 + 4, 4, stream);    }
