@@ -23,6 +23,13 @@ constexpr double kCalDecay = 0.995;   // the MTP probability -> acceptance table
 constexpr double kDecay = 0.97;       // lookup counts: older windows fade
 // QuantLab (11/30, the manager 07:3x): STRATA_QL_POLICY_TRACE=<file> appends one line per lookup choice and per cost update
 // (why the first copy request of a start takes short lookup windows: the costs it guesses, or q's prior).  Unset: nothing.
+// QuantLab (11/30, the first copy request's short lookup windows): upstream's cost-learning rules of the robust mode without
+// STRATA_SPEC_COST - the first round of a size is not its cost (the guess from the measured sizes stands in) and a size's first
+// samples are a running mean.  STRATA_QL_POLICY_FIRST=0: off (as before: the first round is the cost, later ones blend at 0.1).
+bool ql_first_rule() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_QL_POLICY_FIRST"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
 std::FILE* policy_trace() {
     static std::FILE* const f = [] {
         const char* e = std::getenv("STRATA_QL_POLICY_TRACE");
@@ -527,7 +534,7 @@ double DraftPolicy::cost_ms(int t) const {
 }
 
 double DraftPolicy::clamp_sample(int t, double ms) const {
-    if (!robust_) return ms;
+    if (!robust_ && !ql_first_rule()) return ms;
     const double known = cost_ms(t);           // the measured value, or the scaled guess from the other widths
     if (cost_n_[bk_][t] == 0) {
         // the first use of a width captures its graph: that round says nothing about its cost, the guess from the other widths stands in
@@ -535,6 +542,7 @@ double DraftPolicy::clamp_sample(int t, double ms) const {
             if (cost_n_[bk_][u] > 0) return known;
         return ms;
     }
+    if (!robust_) return ms;                   // (QuantLab 11/30: the first-use rule above only; later samples as before)
     return std::min(ms, 2.0 * known);
 }
 
@@ -698,7 +706,7 @@ void DraftPolicy::observe_forced(int t, double round_ms) {
     if (round_ms > 0 && !fixed_) {
         const bool was_stale = stale(t);   // QuantLab (11/4): its old time is replaced, not blended
         round_ms = was_stale ? round_ms : clamp_sample(t, round_ms);
-        const double alpha = was_stale ? 1.0 : robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;
+        const double alpha = was_stale ? 1.0 : robust_ || ql_first_rule() ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;
         cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
         cost_n_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;
@@ -721,7 +729,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         const double raw_ms = round_ms;
         round_ms = was_stale ? round_ms : clamp_sample(t, round_ms);
         const double alpha = was_stale ? 1.0
-                             : robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
+                             : robust_ || ql_first_rule() ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
         cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
         cost_n_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;
@@ -994,7 +1002,7 @@ void DraftPolicy::apply_costs(int64_t committed) {
         bk_ = h.bucket;   // observe()'s update, in the bucket the round ran in
         const bool was_stale = stale(h.t);   // QuantLab (11/4): as observe()
         const double ms = was_stale ? h.ms : clamp_sample(h.t, h.ms);
-        const double alpha = was_stale ? 1.0 : robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][h.t] + 1.0)) : kCostAlpha;
+        const double alpha = was_stale ? 1.0 : robust_ || ql_first_rule() ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][h.t] + 1.0)) : kCostAlpha;
         cost_[bk_][h.t] = cost_n_[bk_][h.t] > 0 ? (1.0 - alpha) * cost_[bk_][h.t] + alpha * ms : ms;
         cost_n_[bk_][h.t] += 1.0;
         delayed_n_[bk_][h.t] += 1.0;   // a round already counted by observe_committed
@@ -1100,7 +1108,7 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
         const bool was_stale = stale(t);   // QuantLab (11/4): its old time is replaced, not blended
         round_ms = was_stale ? round_ms : clamp_sample(t, round_ms);
         const double alpha = was_stale ? 1.0
-                             : robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
+                             : robust_ || ql_first_rule() ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
         cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
         cost_n_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;
