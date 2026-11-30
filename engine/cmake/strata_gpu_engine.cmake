@@ -22,6 +22,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   add_executable(strata-device src/core/device_main.cpp)
   target_link_libraries(strata-device PRIVATE strata_core)
+  # QuantLab (11/30, the Linux HIP kits): pinned.cu (strata_core) calls strata::kernels::cpu::expert_layout(), which is in
+  # strata_kernels_cpu; ld.lld on Linux stops on it (lld-link on Windows did not), so strata-device links that library too.
+  target_link_libraries(strata-device PRIVATE strata_kernels_cpu)
 
   add_executable(strata-load src/core/load_main.cpp)
   target_link_libraries(strata-load PRIVATE strata_core strata_kernels)
