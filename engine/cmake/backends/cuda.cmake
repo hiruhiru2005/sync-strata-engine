@@ -380,7 +380,7 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND NOT S
   if(Python3_Interpreter_FOUND)
     set(_strata_spill_libs)
     foreach(_t strata_kernels strata_core strata_engine strata_prefill strata_qwen35 strata_pf_own strata_pf_fp4
-               strata_iqx strata_mmvqx strata_kvc)   # (R5: the decode libraries next to the engine, when STRATA_KERNEL_SPLIT builds them; C5: strata_kvc)
+               strata_iqx strata_mmvqx strata_kvc strata_grx)   # (R5 / grx: the libraries next to the engine, when STRATA_KERNEL_SPLIT builds them; C5: strata_kvc)
       if(TARGET ${_t})
         list(APPEND _strata_spill_libs $<TARGET_FILE:${_t}>)
       endif()

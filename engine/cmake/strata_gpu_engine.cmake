@@ -176,6 +176,24 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       target_link_libraries(strata_mmvqx PRIVATE CUDA::cuda_driver)
     endif()
     add_dependencies(strata_kernels strata_mmvqx)
+    # strata_grx (include/strata/kernels/grx_lib.hpp; 11/27 grx, 11/30 plan 2): fused_gr.cu again (STRATA_GRX_LIB) with the
+    # hyper-connection read's forms a Sync pack's default configuration never takes (the int8 read's other forms, upstream's
+    # other Q8_0 forms and its reads below sm_80, the v3 read, the persistent kernel); the engine's copy (STRATA_GRX_FWD) keeps
+    # the bf16 multi read with its start-up check, the single-token read, the int8 read's default forms and upstream's sm_80+
+    # default Q8_0 read (the two the start-up timing compares), and forwards the rest
+    target_compile_definitions(strata_kernels PRIVATE STRATA_GRX_FWD=1)
+    target_sources(strata_kernels PRIVATE src/kernels/grx_loader.cpp)
+    add_library(strata_grx SHARED src/kernels/cuda/grx_lib.cu src/kernels/cuda/fused_gr.cu)
+    target_compile_definitions(strata_grx PRIVATE $<TARGET_PROPERTY:strata_kernels,COMPILE_DEFINITIONS> STRATA_GRX_LIB=1)
+    target_compile_options(strata_grx PRIVATE $<TARGET_PROPERTY:strata_kernels,COMPILE_OPTIONS>)
+    target_include_directories(strata_grx PRIVATE $<TARGET_PROPERTY:strata_kernels,INCLUDE_DIRECTORIES>
+                               ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${_strata_mmqf_dir})
+    set_target_properties(strata_grx PROPERTIES CUDA_RUNTIME_LIBRARY Static POSITION_INDEPENDENT_CODE ON
+                          CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden)
+    if(TARGET CUDA::cuda_driver)
+      target_link_libraries(strata_grx PRIVATE CUDA::cuda_driver)
+    endif()
+    add_dependencies(strata_kernels strata_grx)
   endif()
   # QuantLab (11/26, C5) strata_kvc: the chunked K/V's attention kernels (STRATA_QL_KV_CHUNKS=1) as a library of their own on
   # CUDA (include/strata/kernels/kvc_lib.hpp).  The engine loads every kernel of its own binary at start (EAGER), and these

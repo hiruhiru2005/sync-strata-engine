@@ -20,6 +20,7 @@
 #include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace strata::kernels {
 
@@ -122,5 +123,11 @@ int fused_gr_variant();
 /// runs `fused_gr_read_multi`.  Only for reads on a stream no other persistent read runs on concurrently (the verifier's).
 void fused_gr_persist_init();
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream);
+
+/// QuantLab (11/27 grx; 11/30): with STRATA_KERNEL_SPLIT (CUDA), strata_grx (include/strata/kernels/grx_lib.hpp) opened at start
+/// when the model has hyper-connections (`hc_model`) and its read takes one of the library's forms on a card here (`hc_q8`: the
+/// read has the Q8_0 copies, STRATA_HC_Q8); after this a call that needs it opens it late and says so.  Without the split:
+/// true, nothing done.
+bool fused_gr_open_for_start(bool hc_model, bool hc_q8, std::string& err);
 
 }  // namespace strata::kernels

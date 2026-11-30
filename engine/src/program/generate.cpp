@@ -218,6 +218,7 @@ static QlPcieAuto& ql_pcie_auto() {
 #include "strata/kernels/cpu/tq_cpu.hpp"   // QuantLab: tq_kbits for the per-expert K check
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/fused_gr.hpp"   // QuantLab (11/30, grx): fused_gr_open_for_start (above only for HIP on Linux)
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -9465,8 +9466,12 @@ int main(int argc, char** argv) {
             need_mmvqx = need_mmvqx || strata::kernels::mmvqx_type(w.native_type);
         }
         std::string kerr;
+        // QuantLab (11/30, grx): strata_grx, the hyper-connection read's forms a Sync pack's default never takes
+        // (fused_gr_open_for_start: the persistent kernel, the v3 read of a bf16 read, upstream's other Q8_0 forms - a card
+        // below sm_80 among them - and the int8 read's other forms)
         if (!strata::kernels::iq_kernels_open_for_start(need_iqx, kerr) ||
-            !strata::kernels::native_mmvq_open_for_start(need_mmvqx, kerr)) {
+            !strata::kernels::native_mmvq_open_for_start(need_mmvqx, kerr) ||
+            !strata::kernels::fused_gr_open_for_start(g.hc > 0, strata::core::NativeDense::hc_q8_requested(), kerr)) {
             std::fprintf(stderr, "strata generate: QuantLab: the decode kernels: %s\n", kerr.c_str());
             return 1;
         }
