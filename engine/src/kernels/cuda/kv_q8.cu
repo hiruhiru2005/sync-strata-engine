@@ -30,13 +30,14 @@ void validate(const QsaShapes& s, const char* what) {
 // One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads, one value each.
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's
-template <bool MULTI = false, bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
+template <bool MULTI = false, bool CH = false, class... Chp>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                                     uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
                                     int head_dim, int page_size, KvHostPools host, int step_stride = 0,
-                                    int cur_stride = 0, KvChunkTab ch = {}) {
+                                    int cur_stride = 0, Chp... chp) {   // (QuantLab 11/30: the chunk table, a pack - one KvChunkTab for CH, none for the flat kernel: 0.2.23's parameters)
+    const KvChunkTab ch = kvc_arg(chp...);
     if constexpr (MULTI) {
         const int j = blockIdx.z >> 1;
         step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
@@ -76,13 +77,14 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
 
 // One thread = 4 consecutive values of one cell and head (as the FP16 gather does with uint2).  This is the gather
 // the ready-made engine runs; the experimental build's 8-wide kernel is below it.
-template <bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
+template <bool CH = false, class... Chp>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
                                     const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                                     uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
-                                    KvChunkTab ch = {}) {
+                                    Chp... chp) {   // (QuantLab 11/30: the chunk table, a pack - one KvChunkTab for CH, none for the flat kernel: 0.2.23's parameters)
+    const KvChunkTab ch = kvc_arg(chp...);
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 4;
     const long long total = n_ids * kv_heads * per;
@@ -130,13 +132,14 @@ __device__ __forceinline__ uint32_t q8_pair_to_f16x2(const int8_t* c, float s) {
     return (uint32_t) f16_from_f32((float) c[0] * s) | ((uint32_t) f16_from_f32((float) c[1] * s) << 16);
 }
 
-template <bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
+template <bool CH = false, class... Chp>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
                                          const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                                          const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                          const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                                          uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
-                                         KvChunkTab ch = {}) {
+                                         Chp... chp) {   // (QuantLab 11/30: the chunk table, a pack - one KvChunkTab for CH, none for the flat kernel: 0.2.23's parameters)
+    const KvChunkTab ch = kvc_arg(chp...);
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 8;
     const long long total = n_ids * kv_heads * per;
@@ -215,7 +218,7 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
     else
         kv_append_q8_kernel<false, false><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{}, 0, 0, chv);
+        (int) s.page_size, host ? *host : KvHostPools{}, 0, 0);
     check("kv_append_q8 launch");
 }
 
@@ -233,7 +236,7 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
     else
         kv_append_q8_kernel<true, false><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride, chv);
+        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride);
     check("kv_append_q8 (steps) launch");
 }
 
@@ -254,7 +257,7 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
         else
             kv_gather_q8_wide_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(
             k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim,
-            (int) s.page_size, k_scratch, v_scratch, chv);
+            (int) s.page_size, k_scratch, v_scratch);
         check("kv_gather_q8 wide launch");
         return;
     }
@@ -269,7 +272,7 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
     else
         kv_gather_q8_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        k_scratch, v_scratch, chv);
+        k_scratch, v_scratch);
     check("kv_gather_q8 launch");
 }
 

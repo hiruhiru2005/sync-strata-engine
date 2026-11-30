@@ -45,7 +45,8 @@ constexpr int CH = D1_CH;         // cells per chunk
 constexpr int THREADS = 128;      // 4 warps: scores by cell (8 each), p.v by dimension (64 each = one int8 scale group)
 // QuantLab (11/26, C5): KC - the pools are in chunks (kv_chunks.hpp; `CH` here is the cells per chunk of this file's
 // kernels): each base comes from the chunk table, the same row.  The KC = false kernels are the ones they were.
-#define STRATA_KVCP(F, A, R) kvc<KC>(p.F, p.ctab, p.cshift, A, R)
+// (11/30: the flat instantiation keeps the member itself and never evaluates the row - its code is 0.2.23's)
+#define STRATA_KVCP(F, A, R) ((KC) ? kvc<true>(p.F, p.ctab, p.cshift, A, R) : p.F)
 constexpr int QS = HD + 8;        // q row stride in halves (bank-conflict-free fragment loads)
 
 // The MMA below needs sm_75 or newer (Turing runs it as two k=8 steps); cp.async needs sm_80. Builds for pre-sm_75
@@ -127,7 +128,7 @@ struct Smem {
 };
 
 template <int KV_MODE, bool PF = false, bool KC = false>
-__global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPoolsK<KC> p,
                                                               const int32_t* __restrict__ ids,
                                                               const int32_t* __restrict__ steps, int n_kv_heads,
                                                               int page_size, float scale_log2, float* __restrict__ attn,
@@ -551,7 +552,7 @@ __device__ __forceinline__ void cp_async_wait1() {
 }
 
 template <bool KC = false>
-__global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __restrict__ q, QsaAttnPoolsK<KC> p,
                                                                  const int32_t* __restrict__ ids,
                                                                  const int32_t* __restrict__ steps, int n_kv_heads,
                                                                  int page_size, float scale_log2,
@@ -813,7 +814,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
 
 #undef PA2_PART
 template <bool KC = false>
-__global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const float* __restrict__ q, QsaAttnPoolsK<KC> p,
                                                                  const int32_t* __restrict__ ids,
                                                                  const int32_t* __restrict__ steps, int n_kv_heads,
                                                                  int page_size, float scale_log2,
@@ -1164,7 +1165,7 @@ struct Smem3 {
 };
 
 template <bool KC = false>
-__global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPoolsK<KC> p,
                                                                       const int32_t* __restrict__ ids,
                                                                       const int32_t* __restrict__ steps, int n_kv_heads,
                                                                       int page_size, float scale_log2,
@@ -1530,7 +1531,7 @@ struct Smem70 {
 };
 
 template <int KV_MODE, bool KC = false>
-__global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* __restrict__ q, QsaAttnPoolsK<KC> p,
                                                                   const int32_t* __restrict__ ids,
                                                                   const int32_t* __restrict__ steps, int n_kv_heads,
                                                                   int page_size, float scale_log2,
@@ -1989,7 +1990,7 @@ __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, ex
 // the old kernel's (the caller turns it back: prefill.cpp's fwht256 for kv_hybrid).  Never run on an AMD card.
 // KC (QuantLab 11/26 C5, STRATA_QL_KV_CHUNKS; onto 0.2.23 11/30): the K/V through the state's chunk table (STRATA_KVCP).
 template <bool SPLIT, bool GATE, bool RPF, int TR, bool VQ4 = false, bool KC = false>
-__device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ q, QsaAttnPools p,
+__device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ q, QsaAttnPoolsK<KC> p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
                                                                    int page_size, float scale_log2,
@@ -2298,7 +2299,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #endif
 }
 template <bool SPLIT, bool GATE = false, bool RPF = false, int TR = 0, bool VQ4 = false, bool KC = false>
-__global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* __restrict__ q, QsaAttnPoolsK<KC> p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
                                                                    int page_size, float scale_log2,

@@ -43,12 +43,12 @@ __device__ __forceinline__ T* kvc(T* flat, const unsigned long long* tab, int sh
         return flat;
     }
 }
-/// The same, chosen at run time - for the small kernels that write or gather a few rows (appends, gathers), whose
-/// cost is the launch: one uniform test of the table pointer.
-template <class T, class I>
-__device__ __forceinline__ T* kvc_rt(T* flat, const KvChunkTab& ch, int array, I row) {
-    return ch.tab == nullptr ? flat : kvc<true>(flat, ch.tab, ch.shift, array, row);
-}
+/// QuantLab (11/30): the appends' / gathers' chunk table as a template parameter pack - one KvChunkTab for the chunked
+/// instantiation (CH), none for the flat one, whose parameters are then 0.2.23's: `const KvChunkTab ch = kvc_arg(chp...);`
+/// (the empty pack's default is never read: kvc<false> returns the flat pointer).  (C5's run-time form kvc_rt is gone: every
+/// caller is a CH instantiation now.)
+__device__ __forceinline__ KvChunkTab kvc_arg() { return KvChunkTab{}; }
+__device__ __forceinline__ KvChunkTab kvc_arg(const KvChunkTab& c) { return c; }
 #endif
 
 }  // namespace strata::kernels

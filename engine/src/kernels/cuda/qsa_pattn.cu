@@ -80,7 +80,8 @@ __device__ __forceinline__ float warp_max_x(float v) {
 }
 
 // pool row of cell `c0 + t` of query selection `ids` (attn_chunk_kernel_pre75's srow), -1 masked / absent
-__device__ __forceinline__ long long cell_row(const QsaAttnPools& p, const int32_t* __restrict__ ids, int c0, int t,
+template <class PP>   // (QuantLab 11/30: QsaAttnPools, or the flat kernels' QsaAttnPoolsFlat)
+__device__ __forceinline__ long long cell_row(const PP& p, const int32_t* __restrict__ ids, int c0, int t,
                                               int n_here, int n_kv_heads, int kvh, int page_size) {
     long long r = -1;
     if (t < n_here) {
@@ -209,7 +210,7 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
 
 // ps_score_kernel with score_chunk_x (q loaded in the permuted slot order)
 template <int UNR, bool KC = false>
-__global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __restrict__ q, QsaAttnPoolsK<KC> p,
                                                                 const int32_t* __restrict__ ids,
                                                                 const int32_t* __restrict__ step, int n_kv_heads,
                                                                 int page_size, float scale, float* __restrict__ blocks,
@@ -262,7 +263,7 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
 // nibbles of one q4_0 block (dims 4t..4t+3 never cross a 32-dim block): two 16-bit loads of the bytes, the block's fp16
 // scale, and each value is load_v1<3>'s (float) (nibble - 8) * d, so the sums are the decode kernels' bit for bit.
 template <bool V4, bool KC = false>
-__global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const int32_t* __restrict__ steps,
+__global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPoolsK<KC> p, const int32_t* __restrict__ steps,
                                                          const float* __restrict__ blocks, int n_kv_heads, int n_chunks,
                                                          float* __restrict__ attn) {
     constexpr int NT = 64;

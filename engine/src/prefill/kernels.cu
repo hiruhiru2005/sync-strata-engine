@@ -2608,12 +2608,13 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
 // resident (table >= 0), and the host copy and the prompt path's staging pool (both identity layout) when given.
-template <bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
+template <bool CH = false, class... Chp>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                                  strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage,
-                                 strata::kernels::KvChunkTab ch = {}) {
+                                 Chp... chp) {   // (QuantLab 11/30: the chunk table, a pack - one KvChunkTab for CH, none for the flat kernel: 0.2.23's parameters)
+    const strata::kernels::KvChunkTab ch = strata::kernels::kvc_arg(chp...);
     const int64_t t = blockIdx.x;
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;
@@ -2927,7 +2928,7 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
     else
         kv_append_kernel<false><<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
         K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
-        host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{}, chv);
+        host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{});
     check("kv_append");
 }
 void set_act_f16(bool on) {

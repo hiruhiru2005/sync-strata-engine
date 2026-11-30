@@ -49,9 +49,10 @@ __device__ __forceinline__ float warp_max(float v) {
 // 8 consecutive values of one cell's key or value row for KV head `kvh`, dimensions [d0, d0+8).
 // Per-format bodies; `load8` below is the KV_MODE dispatcher. value=false is the K side, true the V side.
 // QuantLab (11/26, C5): CH - the pools are in chunks (kv_chunks.hpp): each base comes from the chunk table, the same row.
-#define STRATA_KVC(P, F, A, R) kvc<CH>((P).F, (P).ctab, (P).cshift, A, R)
+// (11/30: the flat instantiation keeps the member itself and never evaluates the row - its code is 0.2.23's)
+#define STRATA_KVC(P, F, A, R) ((CH) ? kvc<true>((P).F, (P).ctab, (P).cshift, A, R) : (P).F)
 template <bool CH>
-__device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8_f16(const QsaAttnPoolsK<CH>& p, bool value, long long row, int d0, float* out) {
     const uint16_t* base = (value ? STRATA_KVC(p, v_pool, kKvcV, row) : STRATA_KVC(p, k_pool, kKvcK, row)) + row * HD + d0;
     const uint4 raw = *reinterpret_cast<const uint4*>(base);
     const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
@@ -63,7 +64,7 @@ __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, lon
     }
 }
 template <bool CH>
-__device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8_q8(const QsaAttnPoolsK<CH>& p, bool value, long long row, int d0, float* out) {
     const int8_t* codes = (value ? STRATA_KVC(p, v_q, kKvcV, row) : STRATA_KVC(p, k_q, kKvcK, row)) + row * HD + d0;
     const uint16_t sbits = (value ? STRATA_KVC(p, v_scale, kKvcVs, row)
                                   : STRATA_KVC(p, k_scale, kKvcKs, row))[row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
@@ -74,7 +75,7 @@ __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long
     for (int j = 0; j < 8; ++j) out[j] = (float) c[j] * sc;
 }
 template <bool CH>
-__device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8_q4(const QsaAttnPoolsK<CH>& p, bool value, long long row, int d0, float* out) {
     constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
     const int b = d0 / QK4_0;
     const int rem = d0 % QK4_0;
@@ -92,7 +93,7 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
     }
 }
 template <int KV_MODE, bool CH = false>
-__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8(const QsaAttnPoolsK<CH>& p, bool value, long long row, int d0, float* out) {
     if constexpr (KV_MODE == 0) load8_f16<CH>(p, value, row, d0, out);
     else if constexpr (KV_MODE == 1) load8_q8<CH>(p, value, row, d0, out);
     else if constexpr (KV_MODE == 3) {
@@ -178,7 +179,7 @@ __device__ __forceinline__ int reduce12_head_of_lane(int lane) {
 // (the body is a device function so the batch window's rows kernel below can run it over each query's own pools without
 // the default kernel's signature, or the function-pointer types the pre-sm_75 / HIP selections build, changing)
 template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool CH = false>
-__device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, QsaAttnPools p,
+__device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, QsaAttnPoolsK<CH> p,
                                                 const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
                                                 int n_kv_heads, int page_size, float scale,
                                                 float* __restrict__ part_acc, float* __restrict__ part_m,
@@ -345,7 +346,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 }
 
 template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false, bool CH = false>
-__global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPoolsK<CH> p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
@@ -359,7 +360,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
 // The same blocks for queries of different slots: query blockIdx.z reads its own slot's pools, everything else is
 // attn_chunk_kernel's batched form (qsa_decode_attn_slots).
 template <int KV_MODE, bool LANE_CELL, bool CH = false>
-__global__ void __launch_bounds__(THREADS) attn_chunk_slots_kernel(const float* __restrict__ q, QsaAttnSlotPools ps,
+__global__ void __launch_bounds__(THREADS) attn_chunk_slots_kernel(const float* __restrict__ q, QsaAttnSlotPoolsK<CH> ps,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ step, int n_kv_heads,
                                                                    int page_size, float scale,
@@ -373,7 +374,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots_kernel(const float* 
 
 // Batch windows: query blockIdx.z attends over its own slot's pools (rows.p[z]); the default kernel otherwise.
 template <int KV_MODE, bool CH = false>
-__global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* __restrict__ q, QsaAttnPoolsRows rows,
+__global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* __restrict__ q, QsaAttnPoolsRowsK<CH> rows,
                                                                   const int32_t* __restrict__ ids,
                                                                   const int32_t* __restrict__ step, int n_kv_heads,
                                                                   int page_size, float scale,
@@ -398,7 +399,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* _
 // (with the merge); 600 cells 45.9 / 74.6 / 105 / 137 -> 28.6 / 32.8 / 33.5 / 33.3 us.  STRATA_ATTN_V3=0 keeps the
 // default kernel; =1 takes this one on any CUDA card.
 template <bool CH = false>
-__global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* __restrict__ q, QsaAttnPoolsK<CH> p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ step, int n_kv_heads,
                                                                    int page_size, float scale, float* __restrict__ part_acc,
@@ -577,7 +578,7 @@ __device__ __forceinline__ int head_of_lane(int lane) {
 
 // One V element of pool row `row`, dimension `d` (the value loop's own thread index), per KV format.
 template <int KV_MODE, bool CH = false>
-__device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, int d) {
+__device__ __forceinline__ float load_v1(const QsaAttnPoolsK<CH>& p, long long row, int d) {
     if constexpr (KV_MODE == 0) {
         return __half2float(__ushort_as_half(STRATA_KVC(p, v_pool, kKvcV, row)[row * HD + d]));
     } else if constexpr (KV_MODE == 1) {
@@ -598,7 +599,7 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
 }
 
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool CH = false>   // (C5: CH, the chunk table)
-__device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, const QsaAttnPools& p,
+__device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, const QsaAttnPoolsK<CH>& p,
                                                       const int32_t* __restrict__ ids,
                                                       const int32_t* __restrict__ step, int n_kv_heads,
                                                       int page_size, float scale, float* __restrict__ part_acc,
@@ -745,7 +746,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
 }
 
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool CH = false>
-__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPoolsK<CH> p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ step, int n_kv_heads,
                                                                    int page_size, float scale,
@@ -761,7 +762,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
 // with the exact pre75 arithmetic and accumulation order (bitwise identical to per-query attn_chunk_kernel_pre75).
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool CH = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_slots_pre75_kernel(
-    const float* __restrict__ q, QsaAttnSlotPools ps, const int32_t* __restrict__ ids,
+    const float* __restrict__ q, QsaAttnSlotPoolsK<CH> ps, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
     float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
     attn_chunk_pre75_body<KV_MODE, NC_, DPP_, CH>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
@@ -771,7 +772,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots_pre75_kernel(
 // Per-row batched form of attn_chunk_kernel_pre75 (STRATA_BATCH_ATTN_ROWS=1 with STRATA_ATTN_DAILY=1).
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool CH = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_kernel(
-    const float* __restrict__ q, QsaAttnPoolsRows rows, const int32_t* __restrict__ ids,
+    const float* __restrict__ q, QsaAttnPoolsRowsK<CH> rows, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
     float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
     attn_chunk_pre75_body<KV_MODE, NC_, DPP_, CH>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,

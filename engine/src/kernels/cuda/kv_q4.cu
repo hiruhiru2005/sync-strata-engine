@@ -98,13 +98,14 @@ __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, in
 }
 
 // One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
-template <bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
+template <bool CH = false, class... Chp>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     int step_stride, int planes,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur,
                                     int kv_heads, int head_dim, int page_size, KvHostPools host,
-                                    KvChunkTab ch = {}) {
+                                    Chp... chp) {   // (QuantLab 11/30: the chunk table, a pack - one KvChunkTab for CH, none for the flat kernel: 0.2.23's parameters)
+    const KvChunkTab ch = kvc_arg(chp...);
     const int step_idx = (int) (blockIdx.z / (unsigned) planes);
     const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
@@ -114,22 +115,26 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     uint8_t byte;
     const uint16_t d = q4_group(x, t, byte);
     const long long page = (long long) table[pos / page_size];
-    if (page >= 0) {
-        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        q4_store(is_v ? kvc<CH>(v_q4, ch.tab, ch.shift, ch.a_v, row) : kvc<CH>(k_q4, ch.tab, ch.shift, ch.a_k, row), row, b, t, d, byte);
-    }
+    if constexpr (CH) {
+        if (page >= 0) {
+            const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+            q4_store(is_v ? kvc<CH>(v_q4, ch.tab, ch.shift, ch.a_v, row) : kvc<CH>(k_q4, ch.tab, ch.shift, ch.a_k, row), row, b, t, d, byte);
+        }
+    } else   // (QuantLab 11/30: the flat kernel's line is 0.2.23's)
+        if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
     if (host.k_q4 != nullptr)
         q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
                  d, byte);
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
-template <bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
+template <bool CH = false, class... Chp>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                           const int32_t* __restrict__ table, int64_t pos0,
                                           const float* __restrict__ K, const float* __restrict__ V,
                                           int kv_heads, int head_dim, int page_size, int is_v_grid, KvHostPools host,
-                                          KvHostPools stage, KvChunkTab ch = {}) {
+                                          KvHostPools stage, Chp... chp) {   // (QuantLab 11/30: the chunk table, a pack - one KvChunkTab for CH, none for the flat kernel: 0.2.23's parameters)
+    const KvChunkTab ch = kvc_arg(chp...);
     const long long t = blockIdx.x;
     const long long pos = pos0 + t;
     const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
@@ -139,21 +144,25 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     const uint16_t d = q4_group(x, th, byte);
     const long long page = (long long) table[pos / page_size];
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-    if (page >= 0) {
-        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        q4_store(is_v ? kvc<CH>(v_q4, ch.tab, ch.shift, ch.a_v, row) : kvc<CH>(k_q4, ch.tab, ch.shift, ch.a_k, row), row, b, th, d, byte);
-    }
+    if constexpr (CH) {
+        if (page >= 0) {
+            const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+            q4_store(is_v ? kvc<CH>(v_q4, ch.tab, ch.shift, ch.a_v, row) : kvc<CH>(k_q4, ch.tab, ch.shift, ch.a_k, row), row, b, th, d, byte);
+        }
+    } else   // (QuantLab 11/30: the flat kernel's line is 0.2.23's)
+        if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
     if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
     if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
 }
 
 // Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths)
-template <bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
+template <bool CH = false, class... Chp>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                                     uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
-                                    KvChunkTab ch = {}) {
+                                    Chp... chp) {   // (QuantLab 11/30: the chunk table, a pack - one KvChunkTab for CH, none for the flat kernel: 0.2.23's parameters)
+    const KvChunkTab ch = kvc_arg(chp...);
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int blocks_per_head = head_dim / QK4_0;                        // 8
     const int bytes_per_head = blocks_per_head * sizeof(block_q4_0);    // 144
@@ -228,7 +237,7 @@ void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
     else
         kv_append_q4_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
         k_q4, v_q4, page_table, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{}, chv);
+        (int) s.page_size, host ? *host : KvHostPools{});
     check("kv_append_q4 launch");
 }
 
@@ -253,7 +262,7 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
                                                        (int) s.head_dim, (int) s.page_size, is_v, h, st, c);
         else
             kv_append_q4_batch_kernel<false><<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
-                                                       (int) s.head_dim, (int) s.page_size, is_v, h, st, c);
+                                                       (int) s.head_dim, (int) s.page_size, is_v, h, st);
     check("kv_append_q4 batch launch");
 }
 
@@ -273,7 +282,7 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
     else
         kv_gather_q4_kernel<false><<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
         k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
-        v_scratch, chv);
+        v_scratch);
     check("kv_gather_q4 launch");
 }
 

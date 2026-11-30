@@ -17,6 +17,7 @@
 #include "strata/kernels/qsa.hpp"
 
 #include <cstdint>
+#include <type_traits>
 
 namespace strata::kernels {
 
@@ -36,12 +37,47 @@ struct QsaAttnPools {
     int cshift = 0;
 };
 
+/// QuantLab (11/30): the flat pools' kernel argument - QsaAttnPools without the chunk table: the nine pointers, the layout and size
+/// of 0.2.23's QsaAttnPools, so the default kernels' parameters are 0.2.23's to the byte (with ctab / cshift in QsaAttnPools itself
+/// their later parameters moved and the pre75 kernels compiled to other instructions).  ctab / cshift are constants here (null, 0)
+/// and take no room.  A launch hands `pools` (a QsaAttnPools) to a kernel that takes this: the conversion drops the table.  The
+/// chunked instantiations (CH / KC) take QsaAttnPools itself: QsaAttnPoolsK<CH>.
+struct QsaAttnPoolsFlat {
+    const uint16_t* k_pool = nullptr;
+    const uint16_t* v_pool = nullptr;
+    const int8_t* k_q = nullptr;
+    const int8_t* v_q = nullptr;
+    const uint16_t* k_scale = nullptr;
+    const uint16_t* v_scale = nullptr;
+    const uint8_t* k_q4 = nullptr;
+    const uint8_t* v_q4 = nullptr;
+    const int32_t* page_table = nullptr;
+    static constexpr const unsigned long long* ctab = nullptr;
+    static constexpr int cshift = 0;
+    QsaAttnPoolsFlat() = default;
+    QsaAttnPoolsFlat(const QsaAttnPools& p)   // (implicit on purpose: a launch's argument)
+        : k_pool(p.k_pool), v_pool(p.v_pool), k_q(p.k_q), v_q(p.v_q), k_scale(p.k_scale), v_scale(p.v_scale), k_q4(p.k_q4),
+          v_q4(p.v_q4), page_table(p.page_table) {}
+};
+static_assert(sizeof(QsaAttnPoolsFlat) == 9 * sizeof(void*), "QsaAttnPoolsFlat is 0.2.23's QsaAttnPools: nine pointers");
+template <bool CH> using QsaAttnPoolsK = std::conditional_t<CH, QsaAttnPools, QsaAttnPoolsFlat>;
+
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
 inline constexpr int kAttnRowsMax = 8;
 struct QsaAttnPoolsRows {
     QsaAttnPools p[kAttnRowsMax];
     int n = 0;
 };
+/// QuantLab (11/30): QsaAttnPoolsRows of the flat kernels (0.2.23's layout), built from a QsaAttnPoolsRows
+struct QsaAttnPoolsRowsFlat {
+    QsaAttnPoolsFlat p[kAttnRowsMax];
+    int n = 0;
+    QsaAttnPoolsRowsFlat() = default;
+    QsaAttnPoolsRowsFlat(const QsaAttnPoolsRows& r) : n(r.n) {   // (implicit on purpose: a launch's argument)
+        for (int i = 0; i < kAttnRowsMax; ++i) p[i] = r.p[i];
+    }
+};
+template <bool CH> using QsaAttnPoolsRowsK = std::conditional_t<CH, QsaAttnPoolsRows, QsaAttnPoolsRowsFlat>;
 static_assert(sizeof(QsaAttnPoolsRows) <= 2048, "sm_86 4KB kernel param limit");
 
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.
@@ -62,6 +98,15 @@ constexpr int kQsaAttnMaxSlots = 8;
 struct QsaAttnSlotPools {
     QsaAttnPools p[kQsaAttnMaxSlots];
 };
+/// QuantLab (11/30): QsaAttnSlotPools of the flat kernels (0.2.23's layout), built from a QsaAttnSlotPools
+struct QsaAttnSlotPoolsFlat {
+    QsaAttnPoolsFlat p[kQsaAttnMaxSlots];
+    QsaAttnSlotPoolsFlat() = default;
+    QsaAttnSlotPoolsFlat(const QsaAttnSlotPools& v) {   // (implicit on purpose: a launch's argument)
+        for (int i = 0; i < kQsaAttnMaxSlots; ++i) p[i] = v.p[i];
+    }
+};
+template <bool CH> using QsaAttnSlotPoolsK = std::conditional_t<CH, QsaAttnSlotPools, QsaAttnSlotPoolsFlat>;
 static_assert(sizeof(QsaAttnSlotPools) <= 2048, "sm_86 4KB kernel param limit");
 
 /// qsa_decode_attn_batch for `n_q` queries that each attend over their OWN pools (`pools.p[i]`, one KV cache per batch

@@ -119,11 +119,12 @@ __device__ __forceinline__ float h2f(uint16_t bits) { return f32_from_f16(bits);
 
 // ================= 1. kv_append =================
 
-template <bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
+template <bool CH = false, class... Chp>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                  const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                 int head_dim, int page_size, KvHostPools host, KvChunkTab ch = {}) {
+                                 int head_dim, int page_size, KvHostPools host, Chp... chp) {   // (QuantLab 11/30: the chunk table, a pack - one KvChunkTab for CH, none for the flat kernel: 0.2.23's parameters)
+    const KvChunkTab ch = kvc_arg(chp...);
     const long long pos = (long long) __ldg(step + kStepPos);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= kv_heads * head_dim) return;
@@ -404,12 +405,13 @@ __global__ void topk_kernel(const float* __restrict__ scores, const int32_t* __r
 
 // ================= 5. kv_gather =================
 
-template <bool CH = false>   // (QuantLab 11/30: CH, the chunk table - C5)
+template <bool CH = false, class... Chp>   // (QuantLab 11/30: CH, the chunk table - C5)
 __global__ void kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                 const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                                 uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
-                                KvChunkTab ch = {}) {
+                                Chp... chp) {   // (QuantLab 11/30: the chunk table, a pack - one KvChunkTab for CH, none for the flat kernel: 0.2.23's parameters)
+    const KvChunkTab ch = kvc_arg(chp...);
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 4;                       // 4 halfs per uint2
     const long long total = n_ids * kv_heads * per;
@@ -457,12 +459,21 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 /// One block per query head.  `s` holds the scores, which are then overwritten with the softmax weights.
-template <bool MASK = false>   // (QuantLab 11/30: 51c7aa946's page -1 mask only when a page table comes - a chunked state)
+// QuantLab (11/30): qsa_attend's page -1 mask (51c7aa946): its arguments as a template parameter pack - one QsaAttendMask for the
+// masked instantiation (a chunked state's page table), none for the flat one, whose parameters are then 0.2.23's
+struct QsaAttendMask {
+    const int32_t* ids;
+    const int32_t* table;
+    int page_size;
+};
+__device__ __forceinline__ QsaAttendMask qsa_mask_arg() { return QsaAttendMask{nullptr, nullptr, 1}; }
+__device__ __forceinline__ QsaAttendMask qsa_mask_arg(const QsaAttendMask& m) { return m; }
+template <bool MASK = false, class... Mk>   // (QuantLab 11/30: 51c7aa946's page -1 mask only when a page table comes - a chunked state)
 __global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k_scratch,
                                   const uint16_t* __restrict__ v_scratch, const int32_t* __restrict__ step,
                                  int n_head, int n_head_kv, int head_dim,
-                                 float* __restrict__ attn, float* __restrict__ weights,
-                                 const int32_t* __restrict__ ids, const int32_t* __restrict__ table, int page_size) {
+                                 float* __restrict__ attn, float* __restrict__ weights, Mk... mk) {
+    const QsaAttendMask mask = qsa_mask_arg(mk...);   // (QuantLab 11/30: the empty pack's default is never read)
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     extern __shared__ float s_w[];       // CAPACITY floats (scores, then weights) + 32 for the reductions
     float* red = s_w;                    // red[0..31] live past the scores/weights: see the launch
@@ -484,7 +495,7 @@ __global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* _
 
     for (long long j = d; j < n_ids; j += blockDim.x) {
         // QuantLab (11/26): a cell of page -1 (masked: its gathered rows are zeros) as the decode attention masks it
-        if (MASK && table[ids[j] / page_size] < 0) { w[j] = -FLT_MAX; continue; }
+        if (MASK && mask.table[mask.ids[j] / mask.page_size] < 0) { w[j] = -FLT_MAX; continue; }
         const uint16_t* krow = k_scratch + (j * n_head_kv + kv) * head_dim;
         float acc = 0.0f;
         for (int i = 0; i < head_dim; ++i) acc += h2f(krow[i]) * q[(size_t) h * head_dim + i];
@@ -632,7 +643,7 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
     else
         kv_append_kernel<false><<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
         k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        host ? *host : KvHostPools{}, chv);
+        host ? *host : KvHostPools{});
     check_launch("kv_append");
     if (stream == nullptr) check_sync("kv_append");
 }
@@ -687,7 +698,7 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
     else
         kv_gather_kernel<false><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
         k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        k_scratch, v_scratch, chv);
+        k_scratch, v_scratch);
     check_launch("kv_gather");
     if (stream == nullptr) check_sync("kv_gather");
 }
@@ -729,7 +740,7 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
         }
         const cudaError_t e =
             cudaFuncSetAttribute(qsa_attend_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-        if (e == cudaSuccess && cudaFuncSetAttribute(qsa_attend_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) != cudaSuccess) {
+        if (e == cudaSuccess && cudaFuncSetAttribute(qsa_attend_kernel<true, QsaAttendMask>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) != cudaSuccess) {
             std::fprintf(stderr, "qsa: qsa_attend: shared opt-in (masked): %s\n", cudaGetErrorString(cudaGetLastError()));
             std::exit(1);
         }
@@ -742,11 +753,10 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
     if (ids != nullptr && page_table != nullptr)   // (QuantLab 11/30: the masked instantiation only with a page table)
         qsa_attend_kernel<true><<<(unsigned) s.n_head, (unsigned) s.head_dim, smem, (cudaStream_t) stream>>>(
             q, k_scratch, v_scratch, step, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, attn, weights,
-            ids, page_table, (int) s.page_size);
+            QsaAttendMask{ids, page_table, (int) s.page_size});
     else
         qsa_attend_kernel<false><<<(unsigned) s.n_head, (unsigned) s.head_dim, smem, (cudaStream_t) stream>>>(
-            q, k_scratch, v_scratch, step, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, attn, weights,
-            nullptr, nullptr, (int) s.page_size);
+            q, k_scratch, v_scratch, step, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, attn, weights);
     check_launch("qsa_attend");
     if (stream == nullptr) check_sync("qsa_attend");
 }
