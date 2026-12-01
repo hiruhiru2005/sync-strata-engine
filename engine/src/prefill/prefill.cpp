@@ -8532,9 +8532,24 @@ int lm_test_tables() {
     static const int v = [] { const char* e = std::getenv("STRATA_TEST_LM_TABLES"); return e != nullptr ? std::atoi(e) : 0; }();
     return v;
 }
+// QuantLab (12/01): the walk's tables taken before the RAM copy page-locks (Prefill::layer_major_tables_hold_early): the first reservation adopts them
+struct LmEarly { int32_t* idsw = nullptr; size_t idsw_n = 0; int32_t* tab = nullptr; size_t tab_n = 0; };
+LmEarly g_lm_early;
 // QuantLab (12/01): page-locked RAM for the walk.  The new one first, so that a refusal leaves the old one; a second try gives the old one back first.
-bool lm_host_grow(int32_t*& p, size_t& have, size_t want_n) {
+bool lm_host_grow(int32_t*& p, size_t& have, size_t want_n, int32_t** early = nullptr, size_t* early_n = nullptr) {
     if (have >= want_n) return true;
+    if (p == nullptr && early != nullptr && *early != nullptr) {
+        if (*early_n >= want_n) {
+            p = *early;
+            have = *early_n;
+            *early = nullptr;
+            *early_n = 0;
+            return true;
+        }
+        (void) cudaFreeHost(*early);   // (too small for this reservation: given back, the plain allocation below)
+        *early = nullptr;
+        *early_n = 0;
+    }
     int32_t* q = nullptr;
     if (cudaHostAlloc((void**) &q, want_n * 4, cudaHostAllocDefault) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -8929,6 +8944,20 @@ bool Prefill::layer_major_supported(std::string& why) {
     return r > 0;
 }
 
+// (at most once; the chunk's groups take chunk * K rows here: STRATA_PF_GROUP_SCRATCH is not set by any shipped form)
+uint64_t Prefill::layer_major_tables_hold_early(int64_t s, int64_t chunk) {
+    if (g_lm_early.idsw != nullptr || g_lm_early.tab != nullptr || s <= 0 || chunk <= 0) return 0;
+    const size_t ni = (size_t) (2 * s * K), nt = (size_t) lm_table_ints(s * K, chunk * K);
+    int32_t *a = nullptr, *b = nullptr;
+    if (cudaHostAlloc((void**) &a, ni * 4, cudaHostAllocDefault) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
+    if (cudaHostAlloc((void**) &b, nt * 4, cudaHostAllocDefault) != cudaSuccess) { (void) cudaGetLastError(); (void) cudaFreeHost(a); return 0; }
+    g_lm_early.idsw = a;
+    g_lm_early.idsw_n = ni;
+    g_lm_early.tab = b;
+    g_lm_early.tab_n = nt;
+    return (uint64_t) (ni + nt) * 4;
+}
+
 uint64_t Prefill::layer_major_tables_bytes(int64_t s, int64_t chunk) const {
     const Impl& m = *impl_;
     const int64_t G = m.group_cap > 0 ? std::min<int64_t>(chunk * K, group_cap_rows((size_t) chunk, m.g != nullptr ? m.g->n_expert : NE)) : chunk * K;
@@ -8941,8 +8970,8 @@ bool Prefill::layer_major_reserve_tables(int64_t s, int64_t chunk, std::string& 
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
     const int64_t G = m.group_cap > 0 ? std::min<int64_t>(chunk * K, group_cap_rows((size_t) chunk, m.g->n_expert)) : chunk * K;
-    if (!lm_host_grow(m.lm.idsw_host, m.lm.idsw_host_n, (size_t) (2 * s * K)) ||
-        !lm_host_grow(m.lm.tab_host, m.lm.tab_host_n, (size_t) lm_table_ints(s * K, G))) {
+    if (!lm_host_grow(m.lm.idsw_host, m.lm.idsw_host_n, (size_t) (2 * s * K), &g_lm_early.idsw, &g_lm_early.idsw_n) ||
+        !lm_host_grow(m.lm.tab_host, m.lm.tab_host_n, (size_t) lm_table_ints(s * K, G), &g_lm_early.tab, &g_lm_early.tab_n)) {
         why = "no page-locked RAM for the walk's tables";
         return false;
     }

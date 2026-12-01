@@ -1342,6 +1342,18 @@ static int ql_lm_auto_mode() {
     }();
     return v;
 }
+// QuantLab (12/01): with STRATA_PREFILL_LM_AUTO 1 or 2, the walk's page-locked tables before the RAM copy of the experts takes about all that Windows page-locks (a few MB
+// refused at a long prompt end the walk there).  Once, before the first such copy; nothing at all with the switch unset or 0.
+static void ql_hold_tables_early(int64_t max_context) {
+    if (ql_lm_auto_mode() <= 0) return;
+    static bool done = false;
+    if (done) return;
+    done = true;
+    const int64_t s = std::min<int64_t>(32768, std::max<int64_t>(8192, max_context));
+    const uint64_t b = strata::prefill::Prefill::layer_major_tables_hold_early(s, 512);
+    std::fprintf(stderr, "strata serve: QuantLab prompt path: the layer-major walk's tables: %.1f MiB of page-locked RAM %s before the RAM copy of the experts\n",
+                 (double) b / 1048576.0, b > 0 ? "taken" : "refused");
+}
 // QuantLab (12/01): the compute rate until the engine has seen a prompt of its own: the planner's (STRATA_PREFILL_PLAN_TOKS, else its
 // default) taken as reaching the file reads' time sooner - a part whose file reads take 0.8 of the planned compute time is taken as
 // waiting on the files, so the first long prompt after a start (a conversation read back whole) is not left on the chunk walk for
@@ -9971,6 +9983,7 @@ int main(int argc, char** argv) {
                 ple_lock_by_policy = false;   // (given back: the conversation cache's give-back has nothing left to do)
                 return held;
             };
+        ql_hold_tables_early(o.max_context);
         strata::core::pin_reserve_take();
         arena_src.fall_back_when_ram_short = ram_fallback_ok && !ram_fallback_failed;
         arena_src.notices_on_stdout = o.serve;   // #5327: the RAM notices also on stdout in --serve mode only
@@ -13827,6 +13840,7 @@ int main(int argc, char** argv) {
         // QuantLab (10/28): the complement page-locks until the OS refuses, as the arena does, so it takes the same
         // headroom first (pin_budget.hpp): without it the verify window's staging found no page-locked memory after a
         // partly pinned complement (STRATA_PARTIAL_PIN=1, --resident-budget-gib 30: 13.8 GiB pinned, then exit 1)
+        ql_hold_tables_early(o.max_context);
         strata::core::pin_reserve_take();
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);

@@ -375,6 +375,9 @@ public:
     /// (and kept, they only grow) now: false with the reason when there is none.  The serve path takes it at the start, and again before a loan
     /// is lent for the walk - a refusal inside the loan would leave that prompt on the chunk walk in the loan's small chunk.
     bool layer_major_reserve_tables(int64_t s, int64_t chunk, std::string& why);
+    /// QuantLab (12/01): layer_major_reserve_tables' page-locked arrays taken now, before the RAM copy of the experts page-locks about all Windows allows
+    /// (the reservation that comes after it adopts them).  Called only when STRATA_PREFILL_LM_AUTO asks for the walk.  The bytes held, 0: refused.
+    static uint64_t layer_major_tables_hold_early(int64_t s, int64_t chunk);
     /// The bytes it takes.
     uint64_t layer_major_tables_bytes(int64_t s, int64_t chunk) const;
     /// Test hook STRATA_TEST_LM_ROWS_REFUSED=1: the rows' page-locked RAM is taken as refused (the takeover without a machine that refuses it).
