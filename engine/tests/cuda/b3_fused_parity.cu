@@ -68,7 +68,8 @@ void block_weights(const uint8_t* bp, int K, int8_t* w) {
     auto bit = [&](int i) { i %= nbits; const uint16_t wd = (uint16_t) (bp[2 * (i / 16)] | (bp[2 * (i / 16) + 1] << 8)); return (wd >> (i % 16)) & 1; };
     for (int t = 0; t < 32; ++t) {
         uint32_t st = 0;
-        for (int b = 0; b < 16; ++b) st |= (uint32_t) bit((31 - t) * K + b) << b;
+        if (K == 8) st = ((uint32_t) bp[(t + 31) & 31] << 8) | bp[t];   // (the byte pairs of TQ2_T, tq_states.hpp)
+        else for (int b = 0; b < 16; ++b) st |= (uint32_t) bit((31 - t) * K + b) << b;
         int8_t q[4];
         points(st & 0x7FFFu, q);
         for (int j = 0; j < 4; ++j) w[4 * t + j] = q[j];

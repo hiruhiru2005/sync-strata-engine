@@ -170,6 +170,7 @@ constexpr unsigned kT75Formats = t75_bit(T_IQ3_S, true) | t75_bit(T_IQ4_NL, fals
 // codes without the fp16 d (4 K bytes a 128-value block; the block's d from the blob's scale tables, NativeGeom::sc_off / p2), and each step's 4
 // points computed from its 15-bit state instead of looked up (tq.cuh's STRATA_TQ_MMQ_BIH3 rounding: the int8 weights and scale d / 32 of Sync's MMQ path)
 __host__ __device__ constexpr bool is_b3(int t) { return t >= 182 && t <= 194; }
+__host__ __device__ constexpr bool is_b3_k8(int t) { return t == 188; }   // (QuantLab 12/01) bih3, K 8: its states are the TQ2_T byte pairs (tq_states.hpp), as every other reader's
 __host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_TQK6 || t == T_TQK7 || is_b3(t); }
 __host__ __device__ constexpr int tq_k(int t) { return is_b3(t) ? t - 180 : t == T_TQK6 ? 6 : t == T_TQK7 ? 7 : 8; }
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
@@ -600,10 +601,12 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
         for (int k = 0; k < 8; ++k) w[8 + k] = ld32(bp + 128 + 32 * n + 4 * k);
         w[16] = ld16(bp + 208) | (ld16(bp + 192 + 8 * n + 2 * r) << 16);
         w[17] = (uint32_t) r;
-    } else if constexpr (T == T_TQ2_T) {
+    } else if constexpr (T == T_TQ2_T || is_b3_k8(T)) {
         // (STRATA_PF_FUSED_TQ=1) sub-block ib = steps 8 ib .. 8 ib + 7 of the block {fp16 d; qs[32]}: step t's state is
         // qs[(t + 31) % 32] << 8 | qs[t] (tq.cuh tq_states4), so the 8 bytes qs[8 ib ..] and the byte before them (circular)
-        w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = bp[2 + ((8 * ib + 31) & 31)]; w[3] = ld16(bp);
+        // (QuantLab 12/01: the bih3 K 8 class, type 188, too - iq_kernels.cu kTqBytes8, tq_states.hpp; it has no d before the codes)
+        constexpr int DB = T == T_TQ2_T ? 2 : 0;
+        w[0] = ld32(bp + DB + 8 * ib); w[1] = ld32(bp + DB + 4 + 8 * ib); w[2] = bp[DB + ((8 * ib + 31) & 31)]; w[3] = T == T_TQ2_T ? ld16(bp) : 0u;
     } else if constexpr (T == T_TQK6 || T == T_TQK7 || is_b3(T)) {
         // (STRATA_PF_FUSED_TQ=1) {fp16 d; qs[4 K]}, qs a circular stream of 32 K bits (2 K u16 words, LSB first); step t's state is the 16
         // bits from stream bit (31 - t) K (tq.cuh tq_states4).  Steps 8 ib .. 8 ib + 7 lie in the 8 K + 15 bits from bit (24 - 8 ib) K: six u16
@@ -746,7 +749,7 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
         // d * TQ_LUT_I8_SCALE for the block
         const uint16_t* lut = (const uint16_t*) grid;
         uint32_t st[8];
-        if constexpr (T == T_TQ2_T) {
+        if constexpr (T == T_TQ2_T || is_b3_k8(T)) {   // (the byte pairs: type 188 too, see load_unit)
             uint32_t prev = w[2];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
