@@ -34,8 +34,10 @@ namespace fused = strata::prefill::fused;
 
 // (linked with moe_fused_iq.cu and moe_fused.cu alone) the two answers the engine's other files give, as an upstream 0.2.23 build has them:
 // no MMQ (mmq_absent.cpp), no FP4 tensor-core path on this card
+#if defined(__HIPCC__) || !defined(STRATA_B3_LINK_PREFILL)   // (CUDA links strata_prefill for the sync mode, which has both)
 namespace strata::prefill::fp4_tc { bool available() { return false; } }
 namespace strata::prefill::mmq { bool built() { return false; } }
+#endif
 
 namespace {
 
@@ -91,6 +93,10 @@ struct Expert {
 };
 
 }  // namespace
+
+#if !defined(__HIPCC__)
+#include "sync_expert_paths.hpp"
+#endif
 
 int bench(int argc, char** argv) {
     if (argc < 9) { std::fprintf(stderr, "b3_fused_parity bench NC EPC KTOP T form kg kd [rotate]\n"); return 2; }
@@ -242,6 +248,30 @@ int bench(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "bench") == 0) return bench(argc, argv);
+#if !defined(__HIPCC__)
+    if (argc > 2 && std::strcmp(argv[1], "sync") == 0) {   // b3_fused_parity sync PACKDIR [layers=0,12,24,36,47] [tokens=1,16,256] [per-class=8] [group=1,16,48,128] [g=ROWS] [experts=FILE] [real=DIR] [seed=N] [skew=S]
+        syncbench::Options so;
+        so.pack = argv[2];
+        auto ints = [](const std::string& s) { std::vector<int> v; for (size_t a = 0; a < s.size();) { size_t c = s.find(',', a); if (c == std::string::npos) c = s.size(); v.push_back(std::atoi(s.substr(a, c - a).c_str())); a = c + 1; } return v; };
+        for (int i = 3; i < argc; ++i) {
+            const std::string a = argv[i];
+            const size_t q = a.find('=');
+            const std::string k = a.substr(0, q), v = q == std::string::npos ? std::string() : a.substr(q + 1);
+            if (k == "layers") so.layers = ints(v);
+            else if (k == "tokens") so.tokens = ints(v);
+            else if (k == "per-class") so.per_class = std::max(1, std::atoi(v.c_str()));
+            else if (k == "group") so.groups = ints(v);
+            else if (k == "g") so.g_rows = std::atoll(v.c_str());
+            else if (k == "experts") so.experts = v;
+            else if (k == "real") so.real_dir = v;
+            else if (k == "seed") so.seed = (unsigned) std::atoll(v.c_str());
+            else if (k == "skew") so.skew = std::atof(v.c_str());
+            else { std::fprintf(stderr, "b3_fused_parity sync: unknown argument %s\n", argv[i]); return 1; }
+        }
+        try { return syncbench::run(so); }
+        catch (const std::exception& e) { std::fprintf(stderr, "b3_fused_parity sync: %s\n", e.what()); return 1; }
+    }
+#endif
     const int kgA = argc > 1 ? std::atoi(argv[1]) : 6, kdA = argc > 2 ? std::atoi(argv[2]) : 7;
     const int kgB = argc > 3 ? std::atoi(argv[3]) : 12, kdB = argc > 4 ? std::atoi(argv[4]) : 14;
     const bool rotate = argc > 5 ? std::atoi(argv[5]) != 0 : true;

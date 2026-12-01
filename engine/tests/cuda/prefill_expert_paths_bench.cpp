@@ -24,6 +24,11 @@
 //       [--repeats=7] [--warm-ms=1000] [--skew=S] [--experts=E] [--sample=96] [--seed=N] [--grouped] [--no-mmq] [--no-fused] [--no-fp16] [--no-ref] [--quick]
 //   Exit 0 when it ran, 1 on an error, 77 without a device (ctest skip).  One machine-readable line per cell starts with "RESULT ".
 //
+//   prefill_expert_paths_bench --sync=PACKDIR [--sync-layers=0,12,24,36,47] [--sync-tokens=1,16,256] [--sync-per-class=8] [--sync-group=1,16,48,128] [--sync-g=ROWS]
+//       [--sync-experts=FILE] [--real=DIR] [--seed=N] [--skew=S]      (QuantLab 12/01, CUDA only) a Sync pack's real layers on FP16, the fused kernels (one
+//       chain, the classes side by side, and the layer-major walk's groups) and, where this build has it, MMQ, against double-precision CPU references
+//       read from the pack (tests/cuda/sync_expert_paths.hpp; b3_fused_parity's `sync` mode is the same without ggml)
+//
 // What it does not capture of a real run: expert streaming (every expert is resident here), the engine's chunking of a long prompt (one chunk of T tokens),
 // attention / GDN / dense layers, the drafter, the KV cache, and the host-side planning between layers.
 // (a HIP build compiles this file as plain C++ against the compat headers: STRATA_USE_HIP comes with strata_hip_runtime, __HIPCC__ only in .cu / HIP-language files)
@@ -39,6 +44,7 @@
 #include "strata/prefill/moe_mmq.hpp"
 #if !defined(FB_HIP)
 #include "strata/prefill/moe_fused_q36.hpp"
+#include "sync_expert_paths.hpp"
 #endif
 
 #include "ggml.h"
@@ -1197,6 +1203,9 @@ RealLayer load_real(const Opts& o, const PackRow& pr, const Pair& p, const Shape
 int main(int argc, char** argv) {
     try {
         Opts o;
+#if !defined(FB_HIP)
+        syncbench::Options so;
+#endif
         for (int i = 1; i < argc; ++i) {
             const char* a = argv[i];
             if (std::string v = arg_after(a, "--shape="); !v.empty()) {
@@ -1236,6 +1245,15 @@ int main(int argc, char** argv) {
             else if (std::string vp = arg_after(a, "--real-pack="); !vp.empty()) o.real_pack = vp;
             else if (std::string vg = arg_after(a, "--real-gguf="); !vg.empty()) o.real_gguf = vg;
             else if (std::string vl = arg_after(a, "--real-layers="); !vl.empty()) o.real_layers = parse_ints(vl);
+#if !defined(FB_HIP)
+            else if (std::string s1 = arg_after(a, "--sync="); !s1.empty()) so.pack = s1;
+            else if (std::string s2 = arg_after(a, "--sync-layers="); !s2.empty()) so.layers = parse_ints(s2);
+            else if (std::string s3 = arg_after(a, "--sync-tokens="); !s3.empty()) so.tokens = parse_ints(s3);
+            else if (std::string s4 = arg_after(a, "--sync-per-class="); !s4.empty()) so.per_class = std::max(1, std::atoi(s4.c_str()));
+            else if (std::string s5 = arg_after(a, "--sync-group="); !s5.empty()) so.groups = parse_ints(s5);
+            else if (std::string s6 = arg_after(a, "--sync-g="); !s6.empty()) so.g_rows = std::atoll(s6.c_str());
+            else if (std::string s7 = arg_after(a, "--sync-experts="); !s7.empty()) so.experts = s7;
+#endif
             else { std::fprintf(stderr, "unknown argument %s (see the head of tests/cuda/prefill_expert_paths_bench.cpp)\n", a); return 1; }
         }
         if (o.experts > 0) o.shape.E = std::max(o.experts, o.shape.K);
@@ -1253,6 +1271,14 @@ int main(int argc, char** argv) {
         defenv("STRATA_PF_FUSED_Q8GU", "1");
         defenv("STRATA_PF_FUSED_Q6K", "1");
         defenv("STRATA_MMQ_KQ", "1");
+#if !defined(FB_HIP)
+        if (!so.pack.empty()) {   // the trellis pairs' fused kernels, read once: before any fused:: call
+            defenv("STRATA_PF_FUSED_TQ", "1");
+            so.seed = o.seed;
+            so.skew = o.skew;
+            so.real_dir = o.real_dir;
+        }
+#endif
 
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no GPU device: skipped\n"); return 77; }
@@ -1299,6 +1325,12 @@ int main(int argc, char** argv) {
             std::printf("  Gemm: prompt_f16() %s\n", f16io ? "on (FP16 in / FP16 out)" : "off");
         }
 
+#if !defined(FB_HIP)
+        if (!so.pack.empty()) {
+            ck(cudaStreamDestroy(st), "destroy");
+            return syncbench::run(so);
+        }
+#endif
         if (o.dense) {   // the dense prompt GEMMs, FP16 io off and on (no experts, no pairs)
             ggml_type nt = GGML_TYPE_COUNT;
             for (int t = 0; t < (int) GGML_TYPE_COUNT; ++t) {
