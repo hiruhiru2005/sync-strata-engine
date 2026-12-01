@@ -435,6 +435,7 @@ inline void run_layer(const Options& so, const strata::kernels::cpu::ExpertLayou
         ck(cudaMemcpy(x16_dev.p, x16.data(), x16.size() * 2, cudaMemcpyHostToDevice), "x16");
         ck(cudaMemcpy(src_dev.p, r.src.data(), r.src.size() * 4, cudaMemcpyHostToDevice), "src");
         ck(cudaMemcpy(ids_dev.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
+        ck(cudaDeviceSynchronize(), "uploads");   // (every upload above landed: the stream below is non-blocking and does not wait for the default one)
     }
     const cpu::NativeFmt& lf = lay.fmt[(size_t) layer];
     const float* sx = lf.had_gu ? kern::hadamard_device_signs(lf.gu_signs, N) : nullptr;
@@ -540,7 +541,7 @@ inline void run_layer(const Options& so, const strata::kernels::cpu::ExpertLayou
             std::vector<int32_t> bh((size_t) ngx + 1);
             for (int i = 0; i < ngx; ++i) bh[(size_t) i] = (int32_t) (ents[j0 + (size_t) i].r0 - r0);
             bh[(size_t) ngx] = (int32_t) nr;
-            ck(cudaMemcpy(gb.p, bh.data(), bh.size() * 4, cudaMemcpyHostToDevice), "bounds");
+            ck(cudaMemcpyAsync(gb.p, bh.data(), bh.size() * 4, cudaMemcpyHostToDevice, st), "bounds");   // (in the stream: a small pageable copy may still be on its way when cudaMemcpy returns)
             fused::group_bounds(gb.as<int32_t>(), ngx, gscr.p, st);
             if (lf.had_d) fused::set_down_rotation(true, sh);
             for (size_t c = 0; c < cls.size(); ++c) {
@@ -609,6 +610,7 @@ inline void run_layer(const Options& so, const strata::kernels::cpu::ExpertLayou
         mmq::Context ctx;
         ck(cudaMemcpy(bounds.p, bh.data(), bh.size() * 4, cudaMemcpyHostToDevice), "mmq bounds");
         ck(cudaMemcpy(src2_dev.p, src2.data(), src2.size() * 4, cudaMemcpyHostToDevice), "mmq src");
+        ck(cudaDeviceSynchronize(), "mmq uploads");
         mmq::iota(ident.as<int32_t>(), (int64_t) (ident.n / 4), st);
         const float* xin = x_dev.as<float>();
         if (lf.had_gu) { kern::hadamard_rows(x_dev.as<float>(), xr.as<float>(), T, N, lf.had_block, sx, st); xin = xr.as<float>(); }
