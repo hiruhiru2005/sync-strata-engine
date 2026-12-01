@@ -8834,7 +8834,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             // Sync-XS on an 8 GB card, a 6.6K super-chunk's 0.27 GB): the auto walk keeps them in VRAM instead, in a smaller
             // super-chunk (more of them) - not the chunk walk, whose loan this request already lent
             const int64_t sv = mode == 0 && use_loan ? fit(true) : 0;
-            if (sv <= 0) { why = "no pinned RAM for the residual rows"; return 0; }
+            if (sv <= 0) { lm_pinned_refused_ = true; why = "no pinned RAM for the residual rows"; return 0; }
             r_dev = true;
             s_use = sv;
         } else {
@@ -8914,6 +8914,8 @@ bool Prefill::layer_major_supported(std::string& why) {
     lm_probe_ = false;
     return r > 0;
 }
+
+uint64_t Prefill::layer_major_rows_bytes(int64_t tokens) { return (uint64_t) std::max<int64_t>(0, tokens) * (uint64_t) D * 4; }
 
 uint64_t Prefill::layer_major_ring_room(int64_t chunk) {
     const int ns = stage_slots((size_t) chunk);
@@ -10366,6 +10368,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         }
         static std::string said;   // once per reason (a short prompt is the common one; not worth a line when nobody asked for the walk)
         const bool is_short = why == "a short prompt";
+        if (lm_auto_on && !is_short) lm_auto_refused_ = true;   // (QuantLab 12/01: the loan was taken for a walk that cannot run)
         if (why != said && !(by_default && is_short)) {
             said = why;
             std::fprintf(stderr, "strata prefill: layer-major off for this prompt: %s%s\n", why.c_str(),

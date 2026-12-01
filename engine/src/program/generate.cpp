@@ -1314,6 +1314,37 @@ struct QlShortRead {
     }
 };
 static QlShortRead g_ql_sr;
+// QuantLab (12/01): the prompt speed this engine has reached itself (batched parts of 2,048 tokens or more): the compute rate the
+// choice of a prompt's walk compares the file reads with (prefill_plan.hpp choose_walk).  A part that waited on the files is slower
+// and never lowers it, so the first compute-bound part sets it; until then the plan's default is used (learned 0).
+struct QlPromptRate {
+    double best = 0.0;   // tokens per second
+    void saw(int64_t n, double ms) { if (n >= 2048 && ms > 0.0) best = std::max(best, 1000.0 * (double) n / ms); }
+};
+static QlPromptRate g_ql_rate;
+// QuantLab (12/01): STRATA_PREFILL_LM_AUTO=0 (the chunk walk only) / 1 (per prompt part) / 2 (layer-major for every part of two
+// chunks or more it can hold).  Not set: the constant below.  -1: not set, and one of STRATA_PREFILL_LM_AUTO_SHARE / _GIB / _CHUNK is: the
+// older start-up gate decides.
+static constexpr int kQlLmAutoDefault = 0;   // (the per-part choice is on by default only once its answers have passed the KL line; 0 until then)
+static bool ql_lm_auto_named() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_LM_AUTO"); return e != nullptr && e[0] != '\0'; }();
+    return v;
+}
+static int ql_lm_auto_mode() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_PREFILL_LM_AUTO");
+        if (e != nullptr && e[0] != '\0') return std::max(0, std::min(2, std::atoi(e)));
+        for (const char* n : {"STRATA_PREFILL_LM_AUTO_SHARE", "STRATA_PREFILL_LM_AUTO_GIB", "STRATA_PREFILL_LM_AUTO_CHUNK"})
+            if (const char* g = std::getenv(n); g != nullptr && g[0] != '\0') return -1;
+        return kQlLmAutoDefault;
+    }();
+    return v;
+}
+// QuantLab (12/01): the planner's compute rate until the engine has seen a prompt of its own
+static double ql_plan_toks() {
+    if (const char* e = std::getenv("STRATA_PREFILL_PLAN_TOKS"); e != nullptr && std::atof(e) > 0.0) return std::atof(e);
+    return strata::program::prefill_plan::Host{}.compute_tok_s;
+}
 // QuantLab (11/18) STRATA_QL_WINDOW_REDO: until this time (progress_now_ms) a silent verify window is released by the
 // watchdog even on a card that is not full any more - the redo of a window released on a full card can stall the
 // same way after the expert cache gave VRAM back (vq12, 11/18)
@@ -14883,6 +14914,12 @@ int main(int argc, char** argv) {
         // Sync: an RTX 3080 held to 7 GiB, Sync-S, a 19.6K prompt 381 -> 1,607 tok/s; 12 GB, Sync-S, A against B 4 times
         // each: prefill 1k +25%, 13K +19%, 30K +10%, decode equal.
         bool pf_lm_auto = false;
+        // QuantLab (12/01, engine 1): how this process chooses a prompt part's walk (ql_lm_auto_mode): 1 (the default) per part, by the time
+        // the chunk walk would wait on the files against its compute time (choose_walk); 2 every part the loan can hold; 0 the chunk walk
+        // only; -1 the older start-up gate below (one of _SHARE / _GIB / _CHUNK set, and no STRATA_PREFILL_LM_AUTO).
+        const int pf_lm_mode = ql_lm_auto_mode();
+        bool pf_lm_takeover = false;   // QuantLab (12/01): upstream's small-card walk found no page-locked RAM for its rows: pf-smooth's loan walk is tried instead
+        bool pf_lm_possible = false;   // ... and the loan walk can run here (lm_cannot)
         {
             const char* lv = std::getenv("STRATA_PREFILL_LAYER_MAJOR");
             const char* cv = std::getenv("STRATA_PREFILL_LM_AUTO_CHUNK");
@@ -14918,12 +14955,63 @@ int main(int argc, char** argv) {
             const bool by_chunk = cv != nullptr && cv[0] != '\0';
             const int64_t lm_max_chunk = by_chunk ? (int64_t) std::atoll(cv) : 0;
             const bool gated = by_chunk || min_share > 0.0 || small_gib > 0.0;
+            // what the loan walk needs and this build / layout cannot give (empty: it can be asked for)
+            auto lm_cannot = [&]() -> std::string {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+                return "a HIP build (the layer-major walk is the CUDA one)";
+#else
+                if (pf_parts.size() != 1) return "no expert cache to lend from on one GPU";
+                if (multi_gpu || peer.valid() || !stages.empty()) return "more than one GPU";
+                if (o.batch > 1) return "--batch reads a prompt between the slots' windows";
+                std::string why;
+                return sp.layer_major_supported(why) ? std::string() : why;
+#endif
+            };
             char said[200];
             std::snprintf(said, sizeof said, "a %lld-token chunk streams %.1f GiB at %.1f GB/s, %.0f%% of its time; the card %.1f GiB",
                           (long long) walk_chunk, stream_gib, h2d, share >= 0.0 ? 100.0 * share : 0.0, card_gib);
             const bool want = by_chunk ? (lm_max_chunk > 0 && o.prefill_chunk <= lm_max_chunk)
                                        : (share >= 0.0 && ((min_share > 0.0 && share >= min_share) || small_card));
-            if (!gated) {
+            if (pf_lm_mode >= 0) {   // QuantLab (12/01): the per-part choice (STRATA_PREFILL_LM_AUTO, or nothing set)
+                if (pf_lm_mode == 0) {
+                    std::fprintf(stderr, "strata serve: QuantLab prompt path: %s: prompts read on the chunk walk (%s; STRATA_PREFILL_LM_AUTO=1 chooses per part)\n",
+                                 ql_lm_auto_named() ? "STRATA_PREFILL_LM_AUTO=0" : "off", said);
+                } else if (ql_pf_small_lm || (lv != nullptr && lv[0] != '\0')) {
+                    // upstream's small-card rule (or a hand-set STRATA_PREFILL_LAYER_MAJOR) decides.  Upstream's walk keeps its residual rows in
+                    // page-locked RAM; where this start has none of it, the walk is tried in a loan instead (its rows in VRAM)
+                    std::string why;
+                    bool rows_ok = true;
+                    if (ql_pf_small_lm) {
+                        why = lm_cannot();
+                        pf_lm_possible = why.empty();
+                        if (pf_lm_possible) {
+                            void* h = nullptr;
+                            const uint64_t need = strata::prefill::Prefill::layer_major_rows_bytes(8192);   // (the small-card rule's target, kLmDefaultTokens)
+                            rows_ok = cudaHostAlloc(&h, (size_t) need, cudaHostAllocDefault) == cudaSuccess;
+                            if (!rows_ok) (void) cudaGetLastError();
+                            else (void) cudaFreeHost(h);
+                            pf_lm_takeover = !rows_ok;
+                        }
+                    }
+                    std::fprintf(stderr, "strata serve: QuantLab prompt path: %s decides%s%s\n",
+                                 ql_pf_small_lm ? "upstream's small-card rule (its own walk)" : "STRATA_PREFILL_LAYER_MAJOR",
+                                 ql_pf_small_lm && !why.empty() ? (": the loan walk cannot run here (" + why + ")").c_str()
+                                 : pf_lm_takeover ? "; no page-locked RAM for its rows here: prompts that wait on the files are tried layer-major in their loan"
+                                 : ql_pf_small_lm ? "; the loan walk takes over if its rows cannot be page-locked"
+                                                  : "",
+                                 "");
+                    pf_lm_auto = pf_lm_takeover;
+                } else {
+                    std::string why = lm_cannot();
+                    pf_lm_auto = why.empty();
+                    if (pf_lm_auto)
+                        std::fprintf(stderr, "strata serve: QuantLab prompt path: a prompt part of two chunks or more reads layer-major %s (STRATA_PREFILL_LM_AUTO=%d; "
+                                             "0 the chunk walk only, 1 per part, 2 always; %s)\n",
+                                     pf_lm_mode == 2 ? "always (forced)" : "when the chunk walk's file reads take longer than its compute", pf_lm_mode, said);
+                    else
+                        std::fprintf(stderr, "strata serve: QuantLab prompt path: prompts stay on the chunk walk: %s\n", why.c_str());
+                }
+            } else if (!gated) {
                 std::fprintf(stderr, "strata serve: QuantLab pf-smooth: off - prompts read on the chunk walk (%s; "
                                      "STRATA_PREFILL_LM_AUTO_SHARE / _GIB / _CHUNK turn it on)\n", said);
             } else if (ql_pf_small_lm) {
@@ -23419,6 +23507,78 @@ int main(int argc, char** argv) {
                 // chunks as before.  A cache too small to lend the chunk's buffers (the prompt path owns them, p.first < 0) lends
                 // slots for the super-chunk alone, at the buffers' own chunk.
                 sp.set_layer_major_auto(false, 0);
+                if (pf_lm_mode >= 0 && pf_lm_auto && sp.layer_major_refused()) {   // QuantLab (12/01): the walk could not run after its loan was taken: not asked again
+                    pf_lm_auto = false;
+                    std::fprintf(stderr, "strata serve: QuantLab prompt path: the layer-major walk was turned down inside its loan: the chunk walk only from now on\n");
+                }
+                if (pf_lm_mode > 0 && !pf_lm_auto && pf_lm_possible && !sp.layer_major_refused() && sp.layer_major_pinned_refused()) {
+                    pf_lm_auto = true;   // QuantLab (12/01): upstream's small-card walk got no page-locked rows at a prompt: the loan walk from the next part on
+                    std::fprintf(stderr, "strata serve: QuantLab prompt path: no page-locked RAM for upstream's small-card walk: prompts that wait on the files "
+                                         "are tried layer-major in their loan from now on (STRATA_PREFILL_LM_AUTO=0 turns it off)\n");
+                }
+                // QuantLab (12/01): a part's chunk-walk loan - the chunk and the slots the code below would lay it out with (its tests, without
+                // its messages) - and the bytes one pass of a walk reads from the files, with the slots [lo, hi) lent: every expert neither a
+                // GPU slot left to the cache nor the RAM copy holds
+                auto ql_chunk_loan = [&](PfPart& p) -> std::pair<int64_t, int64_t> {
+                    const strata::core::OnDevice on(p.dev);
+                    if (p.first < 0) return {p.sp->chunk(), 0};
+                    auto tail_for = [&](int64_t w) -> int64_t {
+                        if (!tail_ok || !Prefill::tail_matters(w, srcp != nullptr)) return -1;
+                        return lr::next_tail(p.sp->chunk(), p.sp->layout_tail(), w, lr::segment_tail(tokens, w, floor_t), floor_t);
+                    };
+                    const bool ql_kv = kvg.on && kvg.ql && p.cache == &xcache && kvg.lo < kvg.top;
+                    int64_t w = want;
+                    int64_t need = part_slots(p, w, tail_for(w));
+                    while ((need <= 0 || need + g_lend_keep > p.cache->slots() || (ql_kv && p.cache->slots() - need < kvg.top)) && w > 256) {
+                        w = std::max<int64_t>(256, w / 2 / 256 * 256);
+                        need = part_slots(p, w, tail_for(w));
+                    }
+                    return {w, std::max<int64_t>(0, need)};
+                };
+                auto ql_pass_bytes = [&](PfPart& p, int64_t lo, int64_t hi) -> double {
+                    if (srcp == nullptr || host_res.empty()) return 0.0;
+                    std::vector<int32_t> res(host_res.begin(), host_res.end());
+                    for (const auto& [i, slot] : p.lent) res[(size_t) i] = slot;   // (a loan of an earlier part goes back before this one is taken)
+                    const auto& lay = strata::kernels::cpu::expert_layout();
+                    double b = 0.0;
+                    for (int64_t l = p.lb; l < p.le; ++l)
+                        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                            const int32_t s = res[(size_t) (l * g.n_expert + ex)];
+                            if (s != strata::core::kNotResident && !((int64_t) s >= lo && (int64_t) s < hi)) continue;
+                            if (srcp->in_ram(l, ex)) continue;
+                            b += (double) lay.expert_bytes(l, ex);
+                        }
+                    // (files read through the page cache: the share of the set that still comes from the drive, as the host plan prices it)
+                    if (b > 0.0 && srcp == &src && !src.unbuffered())
+                        if (const auto hm = strata::core::sample_host_memory()) {
+                            const uint64_t slack = 1200ull << 20, own = src.reclaimable_mapped_bytes();
+                            const uint64_t cache = hm->available + own > slack ? hm->available + own - slack : 0;
+                            if (cache > 0) b *= strata::program::prefill_plan::miss_share(b / (double) cache);
+                        }
+                    return b;
+                };
+                // one line a part of 1,024 tokens or more: which walk, and the figures behind it
+                bool ql_said = false;
+                auto ql_say_walk = [&](const char* name, const char* mode, int64_t lm_super, int64_t lm_chunk, int64_t lm_passes,
+                                       double lm_bytes, int64_t chunk, double chunk_bytes, const strata::program::prefill_plan::WalkChoice& w) {
+                    if (tokens < 1024) return;
+                    ql_said = true;
+                    const bool learned = g_ql_rate.best > 0.0;
+                    std::string why;
+                    std::fprintf(stderr, "%s\n", strata::program::prefill_plan::describe_walk(name, mode, tokens, chunk, chunk > 0 ? (tokens + chunk - 1) / chunk : 0,
+                                 chunk_bytes, lm_super, lm_chunk, lm_passes, lm_bytes, learned ? g_ql_rate.best : ql_plan_toks(), learned,
+                                 drive_read_gbps(o.native_preset.empty() ? o.pack : o.native_preset, why), w).c_str());
+                };
+                if (pf_lm_mode >= 0 && (pf_lm_mode > 0 || ql_lm_auto_named()) && !pf_lm_auto && tokens >= 1024 && pf_parts.size() == 1 && stages.empty() && !multi_gpu && req_imgs.empty() && exact <= 0) {
+                    PfPart& p = pf_parts[0];   // (off, or cannot run: the chunk walk's figures alone)
+                    const auto [c_, k_] = ql_chunk_loan(p);
+                    const double cb = p.first < 0 ? ql_pass_bytes(p, 0, 0) : ql_pass_bytes(p, p.cache->slots() - k_, p.cache->slots());
+                    std::string why;
+                    const double rate = g_ql_rate.best > 0.0 ? g_ql_rate.best : ql_plan_toks();
+                    const auto w = strata::program::prefill_plan::choose_walk(tokens, rate, drive_read_gbps(o.native_preset.empty() ? o.pack : o.native_preset, why),
+                                                                               c_ > 0 ? (tokens + c_ - 1) / c_ : 0, cb, 0, 0.0);
+                    ql_say_walk("chunk-walk", pf_lm_mode == 0 ? "off" : "no-loan-walk", 0, 0, 0, 0.0, c_, cb, w);
+                }
                 if (pf_lm_auto && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() && o.batch <= 1 && exact <= 0 &&
                     !o.prefill_head_alias && req_imgs.empty()) {
                     PfPart& p = pf_parts[0];
@@ -23470,7 +23630,20 @@ int main(int argc, char** argv) {
                         while (need_p < budget && bytes_between(end - need_p, end) < best_need) ++need_p;
                         if (bytes_between(end - need_p, end) < best_need) need_p = budget + 1;
                         const int32_t first = (int32_t) (end - need_p);
-                        if (need_p > 0 && need_p <= budget) {
+                        // QuantLab (12/01): the part's own choice - the loan walk only where the chunk walk waits on the files
+                        bool ql_take = need_p > 0 && need_p <= budget;
+                        if (ql_take && pf_lm_mode >= 0) {
+                            const auto [c_, k_] = ql_chunk_loan(p);
+                            const double cb = owned ? ql_pass_bytes(p, 0, 0) : ql_pass_bytes(p, slots - k_, slots);
+                            const double lb = ql_pass_bytes(p, first, end);
+                            std::string why;
+                            const double rate = g_ql_rate.best > 0.0 ? g_ql_rate.best : ql_plan_toks();
+                            const auto w = strata::program::prefill_plan::choose_walk(tokens, rate, drive_read_gbps(o.native_preset.empty() ? o.pack : o.native_preset, why),
+                                                                                       c_ > 0 ? (tokens + c_ - 1) / c_ : 0, cb, best_k, lb);
+                            ql_take = pf_lm_mode == 2 || w.layer_major;
+                            ql_say_walk(ql_take ? "layer-major" : "chunk-walk", pf_lm_mode == 2 ? "forced" : "auto", (tokens + best_k - 1) / best_k, best_T, best_k, lb, c_, cb, w);
+                        }
+                        if (ql_take) {
                             if (!p.lent.empty() && !(p.lent_lm && p.lent_chunk == best_T && p.lm_first <= first))
                                 if (!refill_one(p, e)) return false;
                             if (p.lent.empty()) {
@@ -23518,7 +23691,16 @@ int main(int argc, char** argv) {
                             return true;
                         }
                     }
-                    if (lm_tried) {   // a long prompt the loan cannot take: the chunk walk reads it (said once per figure)
+                    if (pf_lm_mode >= 0 && !ql_said) {   // QuantLab (12/01): the loan holds no super-chunk: the chunk walk
+                        const auto [c_, k_] = ql_chunk_loan(p);
+                        const double cb = owned ? ql_pass_bytes(p, 0, 0) : ql_pass_bytes(p, slots - k_, slots);
+                        std::string why;
+                        const double rate = g_ql_rate.best > 0.0 ? g_ql_rate.best : ql_plan_toks();
+                        ql_say_walk("chunk-walk", lm_tried ? "no-room" : "short", 0, 0, 0, 0.0, c_, cb,
+                                    strata::program::prefill_plan::choose_walk(tokens, rate, drive_read_gbps(o.native_preset.empty() ? o.pack : o.native_preset, why),
+                                                                               c_ > 0 ? (tokens + c_ - 1) / c_ : 0, cb, 0, 0.0));
+                    }
+                    if (lm_tried && pf_lm_mode < 0) {   // a long prompt the loan cannot take: the chunk walk reads it (said once per figure)
                         static int64_t said_budget = -1;
                         if (said_budget != budget) {
                             said_budget = budget;
@@ -24525,6 +24707,7 @@ int main(int argc, char** argv) {
                     const double ms_p = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
                     if (win) g_ql_sr.windows(read_to - at, ms_p);
                     else g_ql_sr.batched(to - at, ms_p);
+                    if (!win) g_ql_rate.saw(read_to - at, ms_p);   // QuantLab (12/01): the prompt speed the choice of the walk compares with
                 }
                 if (trace) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();

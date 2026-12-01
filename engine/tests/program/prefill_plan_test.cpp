@@ -123,6 +123,28 @@ int main() {
         CHECK(c <= 3840);
         CHECK(n <= (t + 3839) / 3840 + 1);
     }
+    // QuantLab (12/01): the choice between the chunk walk and layer-major, against the seven measured cases (12 GB RTX 3080, Sync-S, 12/01):
+    // a 222,600-token prompt waits on the files (58 chunks, 315 GB), 100,000 and under do not; the 8 GB form (PF_SMALL=0) does at 2K and 20K.
+    {
+        const double rate = 2056.0, ssd = 1.75;
+        const auto at = [&](int64_t tokens, int64_t n, double gb, int64_t k, double lm_gb) {
+            return choose_walk(tokens, rate, ssd, n, n > 0 ? gb * 1e9 / (double) n : 0, k, k > 0 ? lm_gb * 1e9 / (double) k : 0);
+        };
+        CHECK(at(222600, 58, 315.0, 9, 55.0).layer_major);
+        CHECK(!at(100000, 13, 75.0, 3, 21.0).layer_major);   // 42.9 s of files against 48.6 s of compute
+        CHECK(!at(32768, 5, 11.0, 1, 5.5).layer_major);
+        CHECK(!at(2048, 2, 1.0, 1, 0.6).layer_major);
+        CHECK(!at(1024, 1, 0.5, 1, 0.5).layer_major);
+        CHECK(choose_walk(2048, 480.0, 1.71, 2, 7.3e9, 1, 7.3e9).layer_major);      // 8 GB, 2K: 8.5 s of files against 4.3 s of compute
+        CHECK(choose_walk(20000, 480.0, 1.71, 20, 7.0e9, 1, 7.3e9).layer_major);
+        CHECK(!choose_walk(222600, rate, 8.0, 58, 5.4e9, 9, 6.1e9).layer_major);   // a fast drive (39 s of files): compute waits, not the files
+        CHECK(choose_walk(222600, rate, 0.5, 58, 5.4e9, 9, 6.1e9).layer_major);    // a slow drive
+        CHECK(!choose_walk(100000, rate, 1.75, 13, 0.0, 3, 0.0).layer_major);       // every expert is in the GPU or in RAM: no file is read
+        CHECK(!choose_walk(0, rate, 1.75, 1, 1e9, 1, 1e9).layer_major && !choose_walk(1000, 0.0, 1.75, 1, 1e9, 1, 1e9).layer_major);
+        CHECK(!choose_walk(20000, 2056.0, 1.75, 2, 18.5e9 / 2, 1, 10.0e9).layer_major);   // files 10.6 s, compute 9.7 s: saves under 2 s
+        std::printf("%s\n", describe_walk("layer-major", "auto", 222600, 3840, 58, 5.4e9, 25600, 1024, 9, 6.1e9, rate, true, ssd,
+                                          at(222600, 58, 315.0, 9, 55.0)).c_str());
+    }
     std::printf("%s\n", failed ? "FAILED" : "prefill_plan_test: ok");
     return failed ? 1 : 0;
 }

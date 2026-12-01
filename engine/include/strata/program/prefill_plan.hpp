@@ -173,4 +173,44 @@ inline std::string describe(const Pick& p, const Host& h, int64_t tokens) {
     return b;
 }
 
+/// QuantLab (12/01, engine 1): the two ways a prompt part is read.  The chunk walk reads every expert neither the GPU nor the
+/// RAM copy holds from the files once per chunk; layer-major (Prefill::run_layer_major) once per super-chunk.  What the prompt
+/// waits for is the larger of the compute time and the file time (measured 12/01, Sync-S on a 12 GB RTX 3080: 222,600 tokens took
+/// 157-167 s of the chunk walk on 2.0 GB/s of files, 119 s layer-major; 100,000 and under took the compute time either way), so
+/// layer-major is worth its own costs (2-5% at 2K-32K where the files are not the limit) only when the chunk walk's files are.
+struct WalkChoice {
+    double compute_s = 0;     ///< tokens over the engine's own prompt speed
+    double chunk_file_s = 0;  ///< what the chunk walk reads from the files, over the drive
+    double lm_file_s = 0;     ///< what layer-major reads
+    double chunk_s = 0, lm_s = 0;
+    bool layer_major = false;
+};
+/// `min_gain` / `min_save_s`: as `choose` (a near-tie keeps the chunk walk).
+inline WalkChoice choose_walk(int64_t tokens, double compute_tok_s, double ssd_gbps, int64_t chunk_passes, double chunk_pass_bytes,
+                              int64_t lm_passes, double lm_pass_bytes, double min_gain = 0.05, double min_save_s = 2.0) {
+    WalkChoice w;
+    if (tokens <= 0 || compute_tok_s <= 0.0 || ssd_gbps <= 0.0) return w;
+    w.compute_s = (double) tokens / compute_tok_s;
+    w.chunk_file_s = (double) std::max<int64_t>(0, chunk_passes) * chunk_pass_bytes / (ssd_gbps * 1e9);
+    w.lm_file_s = (double) std::max<int64_t>(0, lm_passes) * lm_pass_bytes / (ssd_gbps * 1e9);
+    w.chunk_s = std::max(w.compute_s, w.chunk_file_s);
+    w.lm_s = std::max(w.compute_s, w.lm_file_s);
+    w.layer_major = w.chunk_file_s > w.compute_s && w.chunk_s - w.lm_s >= min_gain * w.chunk_s && w.chunk_s - w.lm_s >= min_save_s;
+    return w;
+}
+
+/// One log line for it: the figures behind the choice (`name` is said first: layer-major or chunk-walk, `mode` auto / forced / off).
+inline std::string describe_walk(const char* name, const char* mode, int64_t tokens, int64_t chunk, int64_t chunk_passes, double chunk_pass_bytes,
+                                 int64_t lm_super, int64_t lm_chunk, int64_t lm_passes, double lm_pass_bytes, double compute_tok_s,
+                                 bool learned, double ssd_gbps, const WalkChoice& w) {
+    char b[768];
+    std::snprintf(b, sizeof b,
+                  "strata serve: QuantLab prompt path: %s (%s): %lld tokens; the chunk walk %lld x %lld tokens, %.2f GiB from the files each, "
+                  "%.1f s at %.2f GB/s; compute %.1f s at %.0f tok/s (%s); layer-major %lld x %lld tokens (chunks of %lld), %.2f GiB each, %.1f s",
+                  name, mode, (long long) tokens, (long long) chunk_passes, (long long) chunk, chunk_pass_bytes / kGiB, w.chunk_file_s, ssd_gbps,
+                  w.compute_s, compute_tok_s, learned ? "learned" : "default", (long long) lm_passes, (long long) lm_super, (long long) lm_chunk,
+                  lm_pass_bytes / kGiB, w.lm_file_s);
+    return b;
+}
+
 }  // namespace strata::program::prefill_plan

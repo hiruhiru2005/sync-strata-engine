@@ -365,6 +365,14 @@ public:
         lm_room_bytes_ = on && room != nullptr ? room_bytes : 0;
     }
     bool layer_major_auto() const { return lm_auto_; }
+    /// QuantLab (12/01): the walk of a loan (set_layer_major_auto) was turned down after the loan was taken, so the chunk walk read that
+    /// prompt with the loan's small chunk: the serve path stops asking for it in this process.
+    bool layer_major_refused() const { return lm_auto_refused_; }
+    /// QuantLab (12/01): upstream's small-card walk asked for page-locked RAM for its residual rows and got none (Windows, the RAM copy
+    /// page-locked most of it): the serve path may take that walk over in a loan (its rows in VRAM).
+    bool layer_major_pinned_refused() const { return lm_pinned_refused_; }
+    /// The bytes of page-locked RAM the walk's residual rows of `tokens` tokens take (mode "host").
+    static uint64_t layer_major_rows_bytes(int64_t tokens);
     /// QuantLab pf-smooth: the formats and buffers the layer-major walk needs, independent of a prompt (the start-up test
     /// of the auto walk) - lm_prepare's own tests, in its order, up to the prompt's: false with the reason in `why`.
     bool layer_major_supported(std::string& why);
@@ -396,6 +404,8 @@ private:
     bool lm_by_default_ = false;   ///< the walk is on because nothing was set (a wider VRAM margin, the measured super-chunk size)
     bool lm_probe_ = false;        ///< QuantLab pf-smooth: lm_prepare stops after its prompt-independent tests (layer_major_supported)
     bool lm_auto_ = false;         ///< QuantLab pf-smooth: set_layer_major_auto
+    bool lm_auto_refused_ = false;   ///< QuantLab (12/01): layer_major_refused
+    bool lm_pinned_refused_ = false; ///< QuantLab (12/01): layer_major_pinned_refused
     int64_t lm_auto_tokens_ = 0;
     void* lm_room_ = nullptr;      ///< its explicit room (an owned layout's super-chunk loan)
     uint64_t lm_room_bytes_ = 0;
