@@ -1314,12 +1314,14 @@ struct QlShortRead {
     }
 };
 static QlShortRead g_ql_sr;
-// QuantLab (12/01): the prompt speed this engine has reached itself (batched parts of 2,048 tokens or more): the compute rate the
+// QuantLab (12/01): the prompt speed this engine has reached itself (batched parts of 8,192 tokens or more): the compute rate the
 // choice of a prompt's walk compares the file reads with (prefill_plan.hpp choose_walk).  A part that waited on the files is slower
-// and never lowers it, so the first compute-bound part sets it; until then the plan's default is used (learned 0).
+// and never lowers it, so the first compute-bound part sets it; until then the plan's default is used (learned 0).  A short part's fixed
+// time (the loan, the refill) makes it read slow - 2,066 tokens at 1,021 tok/s against 2,029 for 100,000, 12/01 - and would leave a
+// long prompt after it on the chunk walk; hence 8,192.
 struct QlPromptRate {
     double best = 0.0;   // tokens per second
-    void saw(int64_t n, double ms) { if (n >= 2048 && ms > 0.0) best = std::max(best, 1000.0 * (double) n / ms); }
+    void saw(int64_t n, double ms) { if (n >= 8192 && ms > 0.0) best = std::max(best, 1000.0 * (double) n / ms); }
 };
 static QlPromptRate g_ql_rate;
 // QuantLab (12/01): STRATA_PREFILL_LM_AUTO=0 (the chunk walk only) / 1 (per prompt part) / 2 (layer-major for every part of two
