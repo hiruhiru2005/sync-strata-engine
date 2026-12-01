@@ -184,9 +184,16 @@ int main(int argc, char** argv) {
     // goes on without it: today -> stopped by the failed launch, nothing changed; all -> nothing changed, the failed ones
     // dropped; il / b6 -> no pick of that kind.  The outputs below are still compared with today's.
     int fbad = 0;
-    const long long leak = (long long) free0 - (long long) free1;
-    std::printf("device memory free before / after the tuning: %.1f / %.1f MiB%s\n", free0 / 1048576.0, free1 / 1048576.0,
-                leak > (2ll << 20) ? "  LEAK" : "");
+    // the first tuning's launches can grow the device's local-memory reservation once (a kernel with more stack than any
+    // before it: ~34 MiB on the RTX 3080 when the interleaved candidates run, also with CUDA_MODULE_LOADING=EAGER) - so
+    // the scratch is checked over a second tuning, which allocates and frees the same again
+    size_t free2 = 0, free3 = 0;
+    cudaMemGetInfo(&free2, &total);
+    (void) K::native_mmvq_tune(tune_shapes, t_hi, s);
+    cudaMemGetInfo(&free3, &total);
+    const long long leak = (long long) free2 - (long long) free3;
+    std::printf("device memory free: first tuning %.1f -> %.1f MiB, second %.1f -> %.1f MiB%s\n", free0 / 1048576.0,
+                free1 / 1048576.0, free2 / 1048576.0, free3 / 1048576.0, leak > (2ll << 20) ? "  LEAK (the second tuning kept memory)" : "");
     if (leak > (2ll << 20)) ++fbad;
     if (const char* fm = std::getenv("STRATA_MMVQ_TUNE_TEST_FAIL"); fm != nullptr && fm[0] != '\0') {
         const std::string m(fm);
