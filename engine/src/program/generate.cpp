@@ -1340,10 +1340,15 @@ static int ql_lm_auto_mode() {
     }();
     return v;
 }
-// QuantLab (12/01): the planner's compute rate until the engine has seen a prompt of its own
+// QuantLab (12/01): the compute rate until the engine has seen a prompt of its own: the planner's (STRATA_PREFILL_PLAN_TOKS, else its
+// default) taken as reaching the file reads' time sooner - a part whose file reads take 0.8 of the planned compute time is taken as
+// waiting on the files, so the first long prompt after a start (a conversation read back whole) is not left on the chunk walk for
+// want of a measure.  (0.8: the share that tells 100K, 0.5, from 222K, 1.0, in the 12/01 cases; not per model or per GPU.)
+constexpr double kQlUnlearned = 0.8;
 static double ql_plan_toks() {
-    if (const char* e = std::getenv("STRATA_PREFILL_PLAN_TOKS"); e != nullptr && std::atof(e) > 0.0) return std::atof(e);
-    return strata::program::prefill_plan::Host{}.compute_tok_s;
+    double toks = strata::program::prefill_plan::Host{}.compute_tok_s;
+    if (const char* e = std::getenv("STRATA_PREFILL_PLAN_TOKS"); e != nullptr && std::atof(e) > 0.0) toks = std::atof(e);
+    return toks / kQlUnlearned;
 }
 // QuantLab (11/18) STRATA_QL_WINDOW_REDO: until this time (progress_now_ms) a silent verify window is released by the
 // watchdog even on a card that is not full any more - the redo of a window released on a full card can stall the
@@ -2693,6 +2698,12 @@ double drive_read_gbps(const std::string& path, std::string& why) {
 #endif
     why = "assumed";
     return 1.5;
+}
+// QuantLab (12/01): whether the drive's speed is this start's own measure (or given), not an assumed figure: without it the choice stays
+// with the chunk walk
+static bool ql_drive_known() {
+    const char* e = std::getenv("STRATA_SSD_GBPS");
+    return g_ql_drive_gbps > 0.0 || (e != nullptr && std::atof(e) > 0.0);
 }
 
 // --pipeline-windows: what the watchdog prints about the pipelined decode loop (set while it runs)
@@ -14997,8 +15008,14 @@ int main(int argc, char** argv) {
                                        : (share >= 0.0 && ((min_share > 0.0 && share >= min_share) || small_card));
             if (pf_lm_mode >= 0) {   // QuantLab (12/01): the per-part choice (STRATA_PREFILL_LM_AUTO, or nothing set)
                 if (pf_lm_mode == 0) {
-                    std::fprintf(stderr, "strata serve: QuantLab prompt path: %s: prompts read on the chunk walk (%s; STRATA_PREFILL_LM_AUTO=1 chooses per part)\n",
-                                 ql_lm_auto_named() ? "STRATA_PREFILL_LM_AUTO=0" : "off", said);
+                    if (!ql_lm_auto_named())   // (the words of before, read by the measuring tools)
+                        std::fprintf(stderr, "strata serve: QuantLab pf-smooth: off - prompts read on the chunk walk (%s; "
+                                             "STRATA_PREFILL_LM_AUTO=1 chooses per prompt part, STRATA_PREFILL_LM_AUTO_SHARE / _GIB / _CHUNK turn the older gate on)\n", said);
+                    else if (ql_pf_small_lm || (lv != nullptr && lv[0] != '\0'))
+                        std::fprintf(stderr, "strata serve: QuantLab prompt path: STRATA_PREFILL_LM_AUTO=0 turns the loan walk off; %s decides (%s)\n",
+                                     ql_pf_small_lm ? "upstream's small-card rule" : "STRATA_PREFILL_LAYER_MAJOR", said);
+                    else
+                        std::fprintf(stderr, "strata serve: QuantLab prompt path: STRATA_PREFILL_LM_AUTO=0: prompts read on the chunk walk (%s)\n", said);
                 } else if (ql_pf_small_lm || (lv != nullptr && lv[0] != '\0')) {
                     // upstream's small-card rule (or a hand-set STRATA_PREFILL_LAYER_MAJOR) decides.  Upstream's walk keeps its residual rows in
                     // page-locked RAM; where this start has none of it, the walk is tried in a loan instead (its rows in VRAM)
@@ -16792,7 +16809,14 @@ int main(int argc, char** argv) {
             size_t evicted = 0;
             bool fits = false;
             uint64_t avail0 = mem ? mem->available : 0;
-            if (conversations.enabled() && conversations.evictable_bytes() > 0) {
+            // the pools' idle bytes are the first RAM to go back, then the heap's, then the conversations (the order of a park)
+            if (pools_budget.idle_bytes() > 0) {
+                (void) cudaDeviceSynchronize();   // (no pool memory goes back with device work pending)
+                pools_budget.shrink((size_t) -1);
+                fits = admit();
+            }
+            fits = fits || (strata::core::release_free_heap() && admit());
+            if (!fits && conversations.enabled() && conversations.evictable_bytes() > 0) {
                 if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();   // (no pool memory goes back with device work pending)
                 const strata::core::EvictForRam r = strata::core::evict_for_ram(
                     admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
@@ -16813,7 +16837,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: QuantLab: a checkpoint inside the prompt read: %llu MiB of RAM available, %llu MiB needed beside a %lld MiB floor: "
                                  "%zu parked conversation(s) dropped, %s (STRATA_QL_CKPT_GUARD=0: off)\n",
                          (unsigned long long) (avail0 >> 20), (unsigned long long) (need >> 20), (long long) o.conversation_cache_min_free_mib, evicted,
-                         fits ? "now taken" : "left out");
+                         fits ? "taken" : "left out");
             return fits;
         };
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
@@ -23596,7 +23620,8 @@ int main(int argc, char** argv) {
                 }
                 // QuantLab (12/01): a part's chunk-walk loan - the chunk and the slots the code below would lay it out with (its tests, without
                 // its messages) - and the bytes one pass of a walk reads from the files, with the slots [lo, hi) lent: every expert neither a
-                // GPU slot left to the cache nor the RAM copy holds
+                // GPU slot left to the cache nor the RAM copy holds (an upper end: a chunk under Prefill::stream_all_min_tokens reads only the experts
+                // its tokens are routed to, and the small rings of the file tier's recent reads are left out)
                 auto ql_chunk_loan = [&](PfPart& p) -> std::pair<int64_t, int64_t> {
                     const strata::core::OnDevice on(p.dev);
                     if (p.first < 0) return {p.sp->chunk(), 0};
@@ -23647,7 +23672,7 @@ int main(int argc, char** argv) {
                                  chunk_bytes, lm_super, lm_chunk, lm_passes, lm_bytes, learned ? g_ql_rate.best : ql_plan_toks(), learned,
                                  drive_read_gbps(o.native_preset.empty() ? o.pack : o.native_preset, why), w).c_str());
                 };
-                if (pf_lm_mode >= 0 && (pf_lm_mode > 0 || ql_lm_auto_named()) && !pf_lm_auto && tokens >= 1024 && pf_parts.size() == 1 && stages.empty() && !multi_gpu && req_imgs.empty() && exact <= 0) {
+                if (pf_lm_mode >= 0 && (pf_lm_mode > 0 || ql_lm_auto_named()) && !pf_lm_auto && !ql_pf_small_lm && std::getenv("STRATA_PREFILL_LAYER_MAJOR") == nullptr && tokens >= 1024 && pf_parts.size() == 1 && stages.empty() && !multi_gpu && req_imgs.empty() && exact <= 0) {
                     PfPart& p = pf_parts[0];   // (off, or cannot run: the chunk walk's figures alone)
                     const auto [c_, k_] = ql_chunk_loan(p);
                     const double cb = p.first < 0 ? ql_pass_bytes(p, 0, 0) : ql_pass_bytes(p, p.cache->slots() - k_, p.cache->slots());
@@ -23717,8 +23742,9 @@ int main(int argc, char** argv) {
                             std::string why;
                             const double rate = g_ql_rate.best > 0.0 ? g_ql_rate.best : ql_plan_toks();
                             const auto w = strata::program::prefill_plan::choose_walk(tokens, rate, drive_read_gbps(o.native_preset.empty() ? o.pack : o.native_preset, why),
-                                                                                       c_ > 0 ? (tokens + c_ - 1) / c_ : 0, cb, best_k, lb);
-                            ql_take = pf_lm_mode == 2 || w.layer_major;
+                                                                                       c_ > 0 ? (tokens + c_ - 1) / c_ : 0, cb, best_k, lb,
+                                                                                       g_ql_rate.best > 0.0 ? 0.05 : 0.0);   // (no speed of its own yet: the estimate is already the reduced one)
+                            ql_take = pf_lm_mode == 2 || (w.layer_major && ql_drive_known());
                             ql_say_walk(ql_take ? "layer-major" : "chunk-walk", pf_lm_mode == 2 ? "forced" : "auto", (tokens + best_k - 1) / best_k, best_T, best_k, lb, c_, cb, w);
                         }
                         if (ql_take) {

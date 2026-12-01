@@ -142,6 +142,15 @@ int main() {
         CHECK(!choose_walk(100000, rate, 1.75, 13, 0.0, 3, 0.0).layer_major);       // every expert is in the GPU or in RAM: no file is read
         CHECK(!choose_walk(0, rate, 1.75, 1, 1e9, 1, 1e9).layer_major && !choose_walk(1000, 0.0, 1.75, 1, 1e9, 1, 1e9).layer_major);
         CHECK(!choose_walk(20000, 2056.0, 1.75, 2, 18.5e9 / 2, 1, 10.0e9).layer_major);   // files 10.6 s, compute 9.7 s: saves under 2 s
+        // the first prompt of a start (no speed of its own yet): the planner's 1,200 tok/s over 0.8 - 222,600 tokens taken as waiting on the files, 100,000 not
+        const double first = 1200.0 / 0.8;
+        CHECK(choose_walk(222600, first, ssd, 58, 5.4e9, 9, 6.1e9).layer_major);
+        CHECK(choose_walk(222600, first, 2.0, 58, 5.2e9, 9, 6.1e9, 0.0).layer_major);   // (a fast drive: 150.8 s of files, 148.4 s of the estimate)
+        CHECK(!choose_walk(222600, first, 2.0, 58, 5.2e9, 9, 6.1e9).layer_major);
+        CHECK(!choose_walk(100000, first, ssd, 13, 5.8e9, 3, 7.0e9).layer_major);
+        CHECK(!choose_walk(32768, first, ssd, 5, 2.2e9, 1, 5.5e9).layer_major);
+        CHECK(choose_walk(20000, first, 1.71, 20, 7.0e9, 1, 7.3e9).layer_major);
+        CHECK(choose_walk(2048, first, 1.71, 2, 7.3e9, 1, 7.3e9).layer_major);
         std::printf("%s\n", describe_walk("layer-major", "auto", 222600, 3840, 58, 5.4e9, 25600, 1024, 9, 6.1e9, rate, true, ssd,
                                           at(222600, 58, 315.0, 9, 55.0)).c_str());
     }
