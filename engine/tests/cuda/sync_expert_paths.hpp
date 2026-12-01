@@ -560,6 +560,7 @@ inline void run_layer(const Options& so, const strata::kernels::cpu::ExpertLayou
             ck(cudaMemcpy(back.data(), gdm.p, (size_t) nr * N * 4, cudaMemcpyDeviceToHost), "walk rows");
             std::memcpy(walk_out.data() + (size_t) r0 * N, back.data(), (size_t) nr * N * 4);
         }
+        ck(cudaDeviceSynchronize(), "walk end");
     };
 
     // MMQ: run_impl's mixed_mmq form (a short chunk of a mixed layer), with its class order and class groups
@@ -688,10 +689,10 @@ inline void run_layer(const Options& so, const strata::kernels::cpu::ExpertLayou
     struct Got { std::string name; std::vector<float> rows_out; std::vector<int32_t> row_of; };   // per pair: its output row
     std::vector<Got> got;
     {
-        Got g; g.name = "FP16"; ck(cudaMemset(dm.p, 0xff, dm.n), "sentinel"); fp16(); ck(cudaStreamSynchronize(st), "fp16"); download(g.rows_out); g.row_of = r.row_of; got.push_back(std::move(g));
+        Got g; g.name = "FP16"; ck(cudaMemsetAsync(dm.p, 0xff, dm.n, st), "sentinel"); fp16(); ck(cudaStreamSynchronize(st), "fp16"); download(g.rows_out); g.row_of = r.row_of; got.push_back(std::move(g));
     }
     for (int lanes = 0; lanes < 2; ++lanes) {
-        Got g; g.name = lanes ? "FUSED-L" : "FUSED"; ck(cudaMemset(dm.p, 0xff, dm.n), "sentinel"); fused_run(lanes != 0); download(g.rows_out);
+        Got g; g.name = lanes ? "FUSED-L" : "FUSED"; ck(cudaMemsetAsync(dm.p, 0xff, dm.n, st), "sentinel"); fused_run(lanes != 0); download(g.rows_out);
         g.row_of.resize((size_t) rows);
         ck(cudaMemcpy(g.row_of.data(), slot.p, (size_t) rows * 4, cudaMemcpyDeviceToHost), "slot");
         got.push_back(std::move(g));
@@ -704,7 +705,7 @@ inline void run_layer(const Options& so, const strata::kernels::cpu::ExpertLayou
         Got g; g.name = "WALK16G"; walk_run(std::min(16, fused::kMaxBatch), G); g.rows_out = walk_out; g.row_of = r.row_of; got.push_back(std::move(g));
     }
     {
-        Got g; g.name = "MMQ"; ck(cudaMemset(dm.p, 0xff, dm.n), "sentinel");
+        Got g; g.name = "MMQ"; ck(cudaMemsetAsync(dm.p, 0xff, dm.n, st), "sentinel");
         if (mmq_run()) { download(g.rows_out); g.row_of = mmq_row_of; got.push_back(std::move(g)); }
     }
     // per class and for all: each path against RX, RF, RI8, and the references against each other (the int8 activations' own error)
@@ -767,6 +768,7 @@ inline void run_layer(const Options& so, const strata::kernels::cpu::ExpertLayou
         std::printf("SYNCSAME layer=%d FUSED-L vs FUSED rms=%.3e worst=%.3e   WALK (2nd size) vs FUSED rms=%.3e worst=%.3e\n", layer, rel_rms(a), a.worst, rel_rms(b), b.worst);
     }
     if (!mmq_why.empty()) std::printf("SYNCROW layer=%d path=MMQ n/a (%s)\n", layer, mmq_why.c_str());
+    ck(cudaDeviceSynchronize(), "layer end");   // (nothing in flight when the buffers below are freed)
     std::fflush(stdout);
 }
 
