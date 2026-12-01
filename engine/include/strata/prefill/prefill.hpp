@@ -371,6 +371,8 @@ public:
     /// QuantLab (12/01): upstream's small-card walk asked for page-locked RAM for its residual rows and got none (Windows, the RAM copy
     /// page-locked most of it): the serve path may take that walk over in a loan (its rows in VRAM).
     bool layer_major_pinned_refused() const { return lm_pinned_refused_; }
+    /// Test hook STRATA_TEST_LM_ROWS_REFUSED=1: the rows' page-locked RAM is taken as refused (the takeover without a machine that refuses it).
+    static bool test_lm_rows_refused();
     /// The bytes of page-locked RAM the walk's residual rows of `tokens` tokens take (mode "host").
     static uint64_t layer_major_rows_bytes(int64_t tokens);
     /// QuantLab pf-smooth: the formats and buffers the layer-major walk needs, independent of a prompt (the start-up test

@@ -8828,7 +8828,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     if (!r_dev) {
         int32_t* rh = (int32_t*) lb.R_host;
-        if (!host_grow(rh, lb.R_host_n, (size_t) s_use * D)) {
+        if (test_lm_rows_refused() || !host_grow(rh, lb.R_host_n, (size_t) s_use * D)) {   // (QuantLab 12/01: the test hook)
             lb.R_host = nullptr;
             // QuantLab pf-smooth (11/17): no pinned RAM for the rows (Windows, the RAM copy page-locked most of it: measured,
             // Sync-XS on an 8 GB card, a 6.6K super-chunk's 0.27 GB): the auto walk keeps them in VRAM instead, in a smaller
@@ -8913,6 +8913,11 @@ bool Prefill::layer_major_supported(std::string& why) {
     const int64_t r = lm_prepare(0, why, 0);
     lm_probe_ = false;
     return r > 0;
+}
+
+bool Prefill::test_lm_rows_refused() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_TEST_LM_ROWS_REFUSED"); return e != nullptr && e[0] == '1'; }();
+    return v;
 }
 
 uint64_t Prefill::layer_major_rows_bytes(int64_t tokens) { return (uint64_t) std::max<int64_t>(0, tokens) * (uint64_t) D * 4; }

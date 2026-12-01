@@ -15010,7 +15010,7 @@ int main(int argc, char** argv) {
                         if (pf_lm_possible) {
                             void* h = nullptr;
                             const uint64_t need = strata::prefill::Prefill::layer_major_rows_bytes(8192);   // (the small-card rule's target, kLmDefaultTokens)
-                            rows_ok = cudaHostAlloc(&h, (size_t) need, cudaHostAllocDefault) == cudaSuccess;
+                            rows_ok = !strata::prefill::Prefill::test_lm_rows_refused() && cudaHostAlloc(&h, (size_t) need, cudaHostAllocDefault) == cudaSuccess;
                             if (!rows_ok) (void) cudaGetLastError();
                             else (void) cudaFreeHost(h);
                             pf_lm_takeover = !rows_ok;
