@@ -13426,6 +13426,8 @@ int main(int argc, char** argv) {
                 quiesce();
                 if (!kvg_trim(0, 0, std::min<int64_t>(vpr.step_chunks, kvg.vram_out))) return false;
                 ++vpr.grows;
+                // QuantLab (11/27, engine 2; 12): the slots taken again hold experts (this card's cache; the line for the page)
+                print_placement(xcache.bytes(), xcache.slots(), kvg.lo + (xcache.slots() - kvg.top), "vram taken back");
                 vpr.backing = true;
                 vpr.high_since = now;
                 return true;
@@ -13452,6 +13454,8 @@ int main(int argc, char** argv) {
                 return true;
             }
             ++vpr.shrinks;
+            // QuantLab (11/27, engine 2; 12): the slots given back hold no expert now (this card's cache; the line for the page)
+            print_placement(xcache.bytes(), xcache.slots(), kvg.lo + (xcache.slots() - kvg.top), "vram given back");
             vpr.low_since = now;   // between windows the next step waits for the low to last again
         }
         return true;
