@@ -16741,6 +16741,58 @@ int main(int argc, char** argv) {
         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
         static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+        // QuantLab (12/01, engine 1) STRATA_QL_CKPT_GUARD (default on; 0: off): the RAM the checkpoints of a prompt read would take.  RAM_ELASTIC
+        // gives the RAM copy back only between requests and at the decode window's end, so a long read that keeps adding checkpoints (118 MB and
+        // more each) ran the available RAM to 0.5-0.8 GB.  Before such a checkpoint, when the available RAM is short of the floor
+        // (--conversation-cache-min-free-mib) plus this checkpoint: parked conversations go first, least recently active (the same gate as a
+        // park: evict_for_ram); if it is still short this one is left out (as #3350's, the request goes on).  Nothing of the experts is touched -
+        // no slot, no RAM copy, no file - so the decode after it finds them as it left them; the price is that going back to a dropped
+        // conversation, or branching from a left-out checkpoint, reads more of the prompt again.  The turn's own checkpoints (the next
+        // request's) are not guarded.
+        auto ql_ckpt_room = [&]() -> bool {
+            static const bool on = [] { const char* v = std::getenv("STRATA_QL_CKPT_GUARD"); return v == nullptr || v[0] != '0'; }();
+            if (!on || o.conversation_cache_min_free_mib <= 0) return true;
+            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+            const uint64_t need = park_ckpt_bytes > 0 ? (uint64_t) park_ckpt_bytes : (uint64_t) 128 << 20;
+            std::optional<strata::core::HostMemoryReading> mem;
+            auto admit = [&] {
+                mem = strata::core::sample_host_memory();
+                std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                if (avail && file_srcp != nullptr && srcp == file_srcp && !strata::core::conversation_memory_admit(avail, need, floor)) {
+                    const uint64_t own = file_srcp->reclaimable_mapped_bytes();   // (a buffered file tier's clean pages, as in a park)
+                    if (own > 0)
+                        if (auto with = strata::core::sample_host_memory_reclaim(own)) { avail = with->available; mem = with; }
+                }
+                return !avail || strata::core::conversation_memory_admit(avail, need, floor);   // (unknown: as before, the checkpoint is taken)
+            };
+            if (admit()) return true;
+            size_t evicted = 0;
+            bool fits = false;
+            uint64_t avail0 = mem ? mem->available : 0;
+            if (conversations.enabled() && conversations.evictable_bytes() > 0) {
+                if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();   // (no pool memory goes back with device work pending)
+                const strata::core::EvictForRam r = strata::core::evict_for_ram(
+                    admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
+                    [&]() -> size_t {
+                        const size_t b = conversations.oldest_evictable_bytes();
+                        if (b == 0 || !conversations.evict_oldest()) return 0;
+                        if (spill_writer) {   // (its memory is back once written)
+                            spill_writer->wait_idle();
+                            spill_reclaim();
+                        }
+                        if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                        return b;
+                    },
+                    conversations.slots(), floor + need, (uint64_t) conversations.evictable_bytes());
+                fits = r.fits;
+                evicted = r.evicted;
+            }
+            std::fprintf(stderr, "strata serve: QuantLab: a checkpoint inside the prompt read: %llu MiB of RAM available, %llu MiB needed beside a %lld MiB floor: "
+                                 "%zu parked conversation(s) dropped, %s (STRATA_QL_CKPT_GUARD=0: off)\n",
+                         (unsigned long long) (avail0 >> 20), (unsigned long long) (need >> 20), (long long) o.conversation_cache_min_free_mib, evicted,
+                         fits ? "now taken" : "left out");
+            return fits;
+        };
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
             // nor read (the floor rises before the cells are built, so they are skipped)
@@ -16804,7 +16856,10 @@ int main(int argc, char** argv) {
             if (periodic_checkpoint || tail_checkpoint) {
                 strata::core::ql_mem_mark("before a checkpoint (the chunk read)");   // QuantLab (11/28, engine 3)
                 bool saved = false;
-                if (multi_gpu) {   // the stages' parts, saved when each of them read this chunk
+                const bool ql_room = multi_gpu || ql_ckpt_room();   // QuantLab (12/01): STRATA_QL_CKPT_GUARD
+                if (!ql_room) {
+                    saved = true;   // (left out: said above)
+                } else if (multi_gpu) {   // the stages' parts, saved when each of them read this chunk
                     std::vector<ConvCheckpoint> parts;
                     {
                         std::lock_guard<std::mutex> lk(part_mu);
