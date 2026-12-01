@@ -8527,6 +8527,28 @@ constexpr int64_t kLmDefaultOnTokens = 32768;
 // u_rows (rows) | u_w (rows), E = the most entries a layer can split into
 int64_t lm_entries_max(int64_t rows, int64_t G) { return NE + rows / std::max<int64_t>(G, 1) + 2; }
 int64_t lm_table_ints(int64_t rows, int64_t G) { return 5 * rows + 3 * lm_entries_max(rows, G); }
+// Test hook STRATA_TEST_LM_TABLES: 1 the walk's tables are taken as refused at the start and before a loan, 2 inside the loan (3 both).
+int lm_test_tables() {
+    static const int v = [] { const char* e = std::getenv("STRATA_TEST_LM_TABLES"); return e != nullptr ? std::atoi(e) : 0; }();
+    return v;
+}
+// QuantLab (12/01): page-locked RAM for the walk.  The new one first, so that a refusal leaves the old one; a second try gives the old one back first.
+bool lm_host_grow(int32_t*& p, size_t& have, size_t want_n) {
+    if (have >= want_n) return true;
+    int32_t* q = nullptr;
+    if (cudaHostAlloc((void**) &q, want_n * 4, cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (p == nullptr) return false;
+        (void) cudaFreeHost(p);
+        p = nullptr;
+        have = 0;
+        if (cudaHostAlloc((void**) &q, want_n * 4, cudaHostAllocDefault) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    }
+    if (p) (void) cudaFreeHost(p);
+    p = q;
+    have = want_n;
+    return true;
+}
 // QuantLab pf-smooth (11/17; rb 11/30): the super-chunk's device buffers one by one, in lm_prepare's carve order (each rounded up
 // to 256 bytes; 0 = not taken in this mode: R with the rows in VRAM, R2 with them in pinned RAM, xa when a layer's groups run
 // fused), and how they are placed in a loan's two spans (lm_place)
@@ -8814,16 +8836,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     Impl::LmBufs& lb = m.lm;
     // pinned host: the routing's copy, the tables, and (host mode) the residual rows
     const size_t idsw = (size_t) (2 * s_use * K), tab = (size_t) lm_table_ints(s_use * K, G);
-    auto host_grow = [](int32_t*& p, size_t& have, size_t want_n) -> bool {
-        if (have >= want_n) return true;
-        if (p) cudaFreeHost(p);
-        p = nullptr;
-        have = 0;
-        if (cudaHostAlloc((void**) &p, want_n * 4, cudaHostAllocDefault) != cudaSuccess) { cudaGetLastError(); p = nullptr; return false; }
-        have = want_n;
-        return true;
-    };
-    if (!host_grow(lb.idsw_host, lb.idsw_host_n, idsw) || !host_grow(lb.tab_host, lb.tab_host_n, tab)) {
+    auto host_grow = [](int32_t*& p, size_t& have, size_t want_n) -> bool { return lm_host_grow(p, have, want_n); };
+    if ((lm_auto_ && (lm_test_tables() & 2) != 0) || !host_grow(lb.idsw_host, lb.idsw_host_n, idsw) || !host_grow(lb.tab_host, lb.tab_host_n, tab)) {
         why = "no pinned RAM for the routing tables"; return 0;
     }
     if (!r_dev) {
@@ -8913,6 +8927,26 @@ bool Prefill::layer_major_supported(std::string& why) {
     const int64_t r = lm_prepare(0, why, 0);
     lm_probe_ = false;
     return r > 0;
+}
+
+uint64_t Prefill::layer_major_tables_bytes(int64_t s, int64_t chunk) const {
+    const Impl& m = *impl_;
+    const int64_t G = m.group_cap > 0 ? std::min<int64_t>(chunk * K, group_cap_rows((size_t) chunk, m.g != nullptr ? m.g->n_expert : NE)) : chunk * K;
+    return ((uint64_t) 2 * (uint64_t) s * (uint64_t) K + (uint64_t) lm_table_ints(s * K, G)) * 4;
+}
+
+bool Prefill::layer_major_reserve_tables(int64_t s, int64_t chunk, std::string& why) {
+    if (impl_ == nullptr || impl_->g == nullptr || s <= 0 || chunk <= 0) { why = "not initialized"; return false; }
+    if ((lm_test_tables() & 1) != 0) { why = "no page-locked RAM for the walk's tables (the test hook)"; return false; }
+    Impl& m = *impl_;
+    const core::OnDevice on_device(m.device);
+    const int64_t G = m.group_cap > 0 ? std::min<int64_t>(chunk * K, group_cap_rows((size_t) chunk, m.g->n_expert)) : chunk * K;
+    if (!lm_host_grow(m.lm.idsw_host, m.lm.idsw_host_n, (size_t) (2 * s * K)) ||
+        !lm_host_grow(m.lm.tab_host, m.lm.tab_host_n, (size_t) lm_table_ints(s * K, G))) {
+        why = "no page-locked RAM for the walk's tables";
+        return false;
+    }
+    return true;
 }
 
 bool Prefill::test_lm_rows_refused() {
@@ -10373,7 +10407,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         }
         static std::string said;   // once per reason (a short prompt is the common one; not worth a line when nobody asked for the walk)
         const bool is_short = why == "a short prompt";
-        if (lm_auto_on && !is_short) lm_auto_refused_ = true;   // (QuantLab 12/01: the loan was taken for a walk that cannot run)
+        if (lm_auto_on && !is_short) {   // (QuantLab 12/01: the loan was taken for a walk that cannot run: nothing was read yet, so the caller takes the
+            lm_auto_refused_ = true;     // chunk walk's loan instead - in the loan's own small chunk this prompt would take minutes)
+            err = "prefill: the layer-major walk's loan cannot be used (" + why + ")";
+            return false;
+        }
         if (why != said && !(by_default && is_short)) {
             said = why;
             std::fprintf(stderr, "strata prefill: layer-major off for this prompt: %s%s\n", why.c_str(),

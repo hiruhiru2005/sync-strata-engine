@@ -15008,6 +15008,16 @@ int main(int argc, char** argv) {
                           (long long) walk_chunk, stream_gib, h2d, share >= 0.0 ? 100.0 * share : 0.0, card_gib);
             const bool want = by_chunk ? (lm_max_chunk > 0 && o.prefill_chunk <= lm_max_chunk)
                                        : (share >= 0.0 && ((min_share > 0.0 && share >= min_share) || small_card));
+            // the page-locked RAM of the walk's routing copy and tables, held from the start: the RAM copy page-locks about all Windows allows, and a
+            // few MB refused at a long prompt would end the walk there (seen 12/01: a 222,600-token prompt, squeezed RAM, 1.2 GiB of other page-locked
+            // buffers after it).  Plain cudaHostAlloc: the engine's held headroom (pin_budget.hpp) is not handed back for it
+            auto ql_hold_tables = [&] {
+                const int64_t s = std::min<int64_t>(32768, std::max<int64_t>(8192, o.max_context));
+                std::string w;
+                const bool held = sp.layer_major_reserve_tables(s, 512, w);
+                std::fprintf(stderr, "strata serve: QuantLab prompt path: the layer-major walk's tables: %.1f MiB of page-locked RAM %s\n",
+                             (double) sp.layer_major_tables_bytes(s, 512) / 1048576.0, held ? "held" : ("refused (" + w + "): asked again at a prompt").c_str());
+            };
             if (pf_lm_mode >= 0) {   // QuantLab (12/01): the per-part choice (STRATA_PREFILL_LM_AUTO, or nothing set)
                 if (pf_lm_mode == 0) {
                     if (!ql_lm_auto_named())   // (the words of before, read by the measuring tools)
@@ -15043,9 +15053,11 @@ int main(int argc, char** argv) {
                                                   : "",
                                  "");
                     pf_lm_auto = pf_lm_takeover;
+                    if (pf_lm_auto) ql_hold_tables();
                 } else {
                     std::string why = lm_cannot();
                     pf_lm_auto = why.empty();
+                    if (pf_lm_auto) ql_hold_tables();
                     if (pf_lm_auto)
                         std::fprintf(stderr, "strata serve: QuantLab prompt path: a prompt part of two chunks or more reads layer-major %s (STRATA_PREFILL_LM_AUTO=%d; "
                                              "0 the chunk walk only, 1 per part, 2 always; %s)\n",
@@ -23699,7 +23711,7 @@ int main(int argc, char** argv) {
                     int64_t budget = std::max<int64_t>(0, std::min<int64_t>(end - g_lend_keep, kAutoLendPct * slots / 100));
                     if (!owned && kv_q) budget = std::min<int64_t>(budget, slots - kvg.top);
                     const uint64_t avail = budget > 0 ? bytes_between(end - budget, end) : 0;
-                    int64_t best_T = 0, best_k = 0;
+                    int64_t best_T = 0, best_k = 0, best_S = 0;   // (best_S: the super-chunk the loan is sized for, QuantLab 12/01)
                     uint64_t best_need = 0;
                     bool lm_tried = false;   // a chunk of the prompt's size was priced (the prompt is long enough)
                     const int64_t t_max = owned ? p.sp->chunk()
@@ -23712,7 +23724,7 @@ int main(int argc, char** argv) {
                         if (base >= avail) continue;
                         const uint64_t room = avail - base;
                         const int64_t target = (tokens + tc - 1) / tc * tc;
-                        int64_t k = 0;
+                        int64_t k = 0, sc = 0;
                         uint64_t need = 0;
                         // the largest super-chunk with its rows in VRAM (the auto walk's mode, lm_prepare); pinned rows only
                         // when not even 2 chunks fit so
@@ -23720,15 +23732,17 @@ int main(int argc, char** argv) {
                         while (sv >= 2 * tc && p.sp->layer_major_tail_bytes(sv, tc, true) > room) sv -= tc;
                         if (sv >= 2 * tc) {
                             k = (tokens + sv - 1) / sv;
+                            sc = sv;
                             need = base + p.sp->layer_major_tail_bytes(sv, tc, true);
                         } else {
                             int64_t s = target;
                             while (s >= 2 * tc && p.sp->layer_major_tail_bytes(s, tc, false) > room) s -= tc;
                             if (s < 2 * tc) continue;
                             k = (tokens + s - 1) / s;
+                            sc = s;
                             need = base + p.sp->layer_major_tail_bytes(s, tc, false);
                         }
-                        if (best_T == 0 || k < best_k) { best_T = tc; best_k = k; best_need = need; }
+                        if (best_T == 0 || k < best_k) { best_T = tc; best_k = k; best_need = need; best_S = sc; }
                     }
                     if (best_T > 0) {
                         int64_t need_p = 0;   // the slots below `end` that hold best_need bytes
@@ -23748,6 +23762,14 @@ int main(int argc, char** argv) {
                                                                                        g_ql_rate.best > 0.0 ? 0.05 : 0.0);   // (no speed of its own yet: the estimate is already the reduced one)
                             ql_take = pf_lm_mode == 2 || (w.layer_major && ql_drive_known());
                             ql_say_walk(ql_take ? "layer-major" : "chunk-walk", pf_lm_mode == 2 ? "forced" : "auto", (tokens + best_k - 1) / best_k, best_T, best_k, lb, c_, cb, w);
+                        }
+                        // QuantLab (12/01): the walk's page-locked tables before anything is lent: none, and the part stays on the chunk walk
+                        if (ql_take) {
+                            std::string w;
+                            if (!p.sp->layer_major_reserve_tables(best_S, best_T, w)) {
+                                ql_take = false;
+                                std::fprintf(stderr, "strata serve: QuantLab prompt path: chunk-walk (no-tables): %lld tokens: %s\n", (long long) tokens, w.c_str());
+                            }
                         }
                         if (ql_take) {
                             if (!p.lent.empty() && !(p.lent_lm && p.lent_chunk == best_T && p.lm_first <= first))
@@ -24806,7 +24828,20 @@ int main(int argc, char** argv) {
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
-                const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                // QuantLab (12/01): the walk was turned down inside its loan before anything was read (Prefill::run): the part gets the chunk walk's loan
+                // and is read there; the loan walk is not asked again in this process
+                if (!sp_ok && !win && pf_lm_auto && sp.layer_major_refused() && pp_reached <= at && err.rfind("prefill: the layer-major walk's loan", 0) == 0) {
+                    pf_lm_auto = false;
+                    std::fprintf(stderr, "strata serve: QuantLab prompt path: %s: the part is read on the chunk walk instead, its loan taken again (the loan walk is not asked again)\n", err.c_str());
+                    std::fflush(stderr);
+                    err.clear();
+                    if (!lend(to - at, err, plan_lend)) {
+                        std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                    sp_ok = read_part(at, to, err);
+                }
                 if (!win) strata::core::ql_mem_mark("after the prompt part's batched read");   // QuantLab (11/28, engine 3)
                 if (sp_ok) pp_exact = true;
                 if (sp_ok && read_to > at && req_imgs.empty()) {   // (11/27) STRATA_QL_SHORT_READ_AUTO's measures

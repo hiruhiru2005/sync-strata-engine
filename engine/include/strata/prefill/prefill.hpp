@@ -371,6 +371,12 @@ public:
     /// QuantLab (12/01): upstream's small-card walk asked for page-locked RAM for its residual rows and got none (Windows, the RAM copy
     /// page-locked most of it): the serve path may take that walk over in a loan (its rows in VRAM).
     bool layer_major_pinned_refused() const { return lm_pinned_refused_; }
+    /// QuantLab (12/01): the page-locked RAM of the walk's routing copy and tables for a super-chunk of `s` tokens read in chunks of `chunk`, taken
+    /// (and kept, they only grow) now: false with the reason when there is none.  The serve path takes it at the start, and again before a loan
+    /// is lent for the walk - a refusal inside the loan would leave that prompt on the chunk walk in the loan's small chunk.
+    bool layer_major_reserve_tables(int64_t s, int64_t chunk, std::string& why);
+    /// The bytes it takes.
+    uint64_t layer_major_tables_bytes(int64_t s, int64_t chunk) const;
     /// Test hook STRATA_TEST_LM_ROWS_REFUSED=1: the rows' page-locked RAM is taken as refused (the takeover without a machine that refuses it).
     static bool test_lm_rows_refused();
     /// The bytes of page-locked RAM the walk's residual rows of `tokens` tokens take (mode "host").
