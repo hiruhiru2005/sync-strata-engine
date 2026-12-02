@@ -7748,6 +7748,19 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+namespace {
+std::atomic<long long> g_tail_renorm_min_kv{-2};   // QuantLab 12/02 STRATA_ROUTE_TAIL_RENORM_MIN_KV; -2: not resolved yet
+}  // namespace
+long long tail_renorm_min_kv() {
+    long long v = g_tail_renorm_min_kv.load(std::memory_order_relaxed);
+    if (v < -1) {
+        v = tail_renorm_min_kv_from_text(std::getenv("STRATA_ROUTE_TAIL_RENORM_MIN_KV"));
+        g_tail_renorm_min_kv.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+void set_tail_renorm_min_kv(long long v) { g_tail_renorm_min_kv.store(v < 0 ? -1 : v, std::memory_order_relaxed); }
+
 // QuantLab (11/13) STRATA_QL_PREDICT_STATS: whether the experts a decode window needs from outside VRAM could be named
 // before its router runs, from the earlier windows at the same layer (ExpertDispatch::QlPredSum).  Bit sets of
 // n_expert bits per layer, fixed arrays on the stack per call; the history grows once (the first window's layers).

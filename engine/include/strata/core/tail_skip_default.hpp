@@ -19,4 +19,14 @@ inline int tail_skip_rank_from_text(const char* text) {
     return r > 0 && r < 10 ? r : 0;
 }
 
+/// QuantLab 12/02 STRATA_ROUTE_TAIL_RENORM_MIN_KV: from how many context cells (the window's last position + 1) a verify window
+/// renormalises the router weights its tail skip drops (route_tail_renorm; device_hits_plan.hpp renormalize_tail_skipped_weights):
+/// a whole number >= 0 -> itself (0: every window); not set, empty, text or negative -> -1 (never: every window is the plain skip's).
+inline long long tail_renorm_min_kv_from_text(const char* text) {
+    if (text == nullptr || text[0] == '\0') return -1;
+    char* end = nullptr;
+    const long long v = std::strtoll(text, &end, 10);
+    return end == text || v < 0 ? -1 : v;
+}
+
 }  // namespace strata::core

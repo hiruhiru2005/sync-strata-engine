@@ -725,13 +725,16 @@ private:
     cudaStream_t df_side_[2] = {};
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
-    // [sel_long_][T]: 1 is the long-context QSA select (STRATA_SELECT_LONG=1: multi-CTA top-k, shuffle-free decode
-    // scores; see run()); without it only [0] is ever captured
+    // [sel_long_][T]: bit 0 is the long-context QSA select (STRATA_SELECT_LONG=1: multi-CTA top-k, shuffle-free decode
+    // scores; see run()), bit 1 (QuantLab 12/02) the tail skip's renormalisation past STRATA_ROUTE_TAIL_RENORM_MIN_KV
+    // cells (window_variant); without them only [0] is ever captured
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
-    cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
-    cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
-    bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    cudaGraphExec_t exec_[4][strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t exec_nr_[4][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    bool launched_[4][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[4][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;
+    int rn_rank_ = -1;   // QuantLab 12/02: the tail skip rank the bit-1 window graphs are captured with (-1: none yet)
+    int window_variant(int64_t end);   // QuantLab 12/02: sel_long_ for a window whose context ends at `end` cells (verify.cpp)
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;

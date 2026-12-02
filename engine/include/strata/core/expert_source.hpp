@@ -803,6 +803,10 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 /// STRATA_ROUTE_TAIL_SKIP rank (0: off).  Unset in the environment: 0, on every backend (tail_skip_default.hpp).
 int tail_skip_rank();
 void set_tail_skip_rank(int r);
+/// QuantLab 12/02: STRATA_ROUTE_TAIL_RENORM_MIN_KV (tail_skip_default.hpp; -1: never), read once; a request's strata_tune
+/// tail_renorm_kv sets it for that request.  The verifier reads it every window (Verifier::window_variant).
+long long tail_renorm_min_kv();
+void set_tail_renorm_min_kv(long long v);
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic = strata::kernels::cpu::NativeArithmetic::Default);

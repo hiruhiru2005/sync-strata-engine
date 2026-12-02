@@ -2772,7 +2772,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         return;
                     }
-                    if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
+                    if ((sel_long_ & 1) != 0) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids; QuantLab 12/02: bit 0)
                         qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
                         qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
@@ -3206,7 +3206,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (rs_on_ && G == 1 && n <= 16 && T <= 16)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
-        if (tail_renorm_env && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr &&
+        // (QuantLab 12/02: or bit 1 of the window graph variant - the context is past STRATA_ROUTE_TAIL_RENORM_MIN_KV; window_variant)
+        if ((tail_renorm_env || (sel_long_ & 2) != 0) && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr &&
             strata::core::tail_skip_rank() > 0) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
@@ -3851,6 +3852,29 @@ void Verifier::refresh_ar() {
     }
 }
 
+// QuantLab 12/02: the window graph variant (sel_long_) of a window whose context ends at `end` cells.  Bit 0: STRATA_SELECT_LONG past
+// select_long_at().  Bit 1: the tail skip's renormalisation (route_tail_renorm) past tail_renorm_min_kv() cells (STRATA_ROUTE_TAIL_RENORM_MIN_KV,
+// or a request's strata_tune tail_renorm_kv).  A shorter context takes the same graphs as without the variable: no renorm kernel, the plain
+// skip's speed and bits.  A captured renorm kernel carries the rank, so bit 1 only at the rank its graphs are captured with (rn_rank_: the
+// first such window's; a request at another rank keeps the plain skip).  Not with STRATA_ROUTE_TAIL_RENORM=1: every window renormalises then.
+int Verifier::window_variant(int64_t end) {
+    int v = select_long_on() && end >= select_long_at() ? 1 : 0;
+#if !defined(STRATA_GPU_METAL)
+    static const bool renorm_all = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
+    const long long at = strata::core::tail_renorm_min_kv();
+    const int rank = strata::core::tail_skip_rank();
+    if (at >= 0 && end >= at && rank > 0 && !renorm_all) {
+        if (rn_rank_ < 0) {
+            rn_rank_ = rank;
+            std::fprintf(stderr, "strata verify: QuantLab: the tail skip's renormalisation from %lld context cells on (rank %d): "
+                                 "those windows take their own graphs\n", at, rank);
+        }
+        if (rn_rank_ == rank) v |= 2;
+    }
+#endif
+    return v;
+}
+
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
@@ -4312,7 +4336,7 @@ bool Verifier::chain_overlap() const {
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     prelaunched_ = 0;
-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
+    sel_long_ = window_variant(pos0 + T);   // the variant the previous stage captured (QuantLab 12/02: with the renorm bit)
     cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];   // #871: the variant the previous stage refreshed
     if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
@@ -4442,7 +4466,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
+    sel_long_ = window_variant(pos0 + T);   // (QuantLab 12/02: bit 1, the renorm past STRATA_ROUTE_TAIL_RENORM_MIN_KV)
     if (!capture(T, err) || !capture_commit(err)) return false;
     const bool chain = chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
@@ -6476,7 +6500,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         err = "verify: synchronizing before dropping the window graphs failed";
         return false;
     }
-    for (int s = 0; s < 2; ++s)
+    for (int s = 0; s < 4; ++s)   // (QuantLab 12/02: 4 - the renorm variants too)
         for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
                 if (*e != nullptr) {
@@ -7308,7 +7332,11 @@ bool Verifier::capture_all(std::string& err) {
     } no_evict(no_window_eviction_);
     // STRATA_SELECT_LONG: both select variants (see select_long_at): pl_launch takes the one its window's context
     // needs, and nothing can be captured once pipelined windows are in flight.  Without it only [0]
-    for (int sl = 0; sl < (select_long_on() ? 2 : 1); ++sl) {
+    // (QuantLab 12/02: and the renorm variants, bit 1, when STRATA_ROUTE_TAIL_RENORM_MIN_KV is set by now - window_variant)
+    const long long rn_at = strata::core::tail_renorm_min_kv();
+    const bool rn_too = rn_at >= 0 && (window_variant(rn_at) & 2) != 0;
+    for (int sl = 0; sl < 4; ++sl) {
+        if (((sl & 1) != 0 && !select_long_on()) || ((sl & 2) != 0 && !rn_too)) continue;
         sel_long_ = sl;
         for (int T = 1; T <= max_t_; ++T)
             if (!capture(T, err)) return false;
@@ -7368,7 +7396,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_ || T > strata::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
-    const int sl = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant this window's context pays off with
+    int sl = window_variant(pos0 + T);   // the variant this window's context pays off with
+    if ((sl & 2) != 0 && exec_[sl][T] == nullptr) sl &= 1;   // QuantLab 12/02: no renorm graphs (capture_all ran before a request asked): the plain skip
     if (exec_[sl][T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;

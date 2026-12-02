@@ -13130,8 +13130,7 @@ int main(int argc, char** argv) {
                     if (rp->mapped(c))
                         if (const strata::core::VmmChunk h = rp->unmap(c)) kvg.spare.push_back(h);
             }
-            if (gave > 0 &&
-                cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (gave > 0 && res_put(d_res) != cudaSuccess) {   // QuantLab 12/02: res_put waits for its copy (a verify window reads d_res next)
                 std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
@@ -17049,6 +17048,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP=%d is ON: a missed expert that every token of a verify window routes at rank %d or "
                                  "lower is skipped (answers differ slightly); it is off when STRATA_ROUTE_TAIL_SKIP is not set or is 0\n",
                          strata::core::tail_skip_rank(), strata::core::tail_skip_rank());
+        if (strata::core::tail_skip_rank() > 0 && !all_experts_resident && strata::core::tail_renorm_min_kv() >= 0)   // QuantLab 12/02
+            std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_RENORM_MIN_KV=%lld: a verify window whose context reaches %lld cells renormalises "
+                                 "the router weights the tail skip drops; a shorter context takes the plain skip's graphs\n",
+                         strata::core::tail_renorm_min_kv(), strata::core::tail_renorm_min_kv());
         // Issue #4870 + Track 6A + #6509 (v0.2.20): coverage-based adaptive defaults.
         // - Mid-coverage (15%..65% of total layer-experts): faster 2 / 192 / 0.92 curve (+8% hit rate; decode +6..9% on an RTX A4000 (CUDA), but
         //   up to 8% slower on an RX 7900 XT, slower in 10 of 13 cells, #6791), so since 0.2.21 it is on for the CUDA build and off for the HIP build;
@@ -21671,6 +21674,8 @@ int main(int argc, char** argv) {
             double req_pipe = -1.0;   // --prefill-pipe for this request (setup's calibration of a layer split)
             int req_aux_cpus = -1;   // aux_cpus=0|1: --aux-cpus for this request (-1 = the start-up value)
             int req_tail_skip = -1;   // QuantLab 11/10 tail_skip=R (0..9): STRATA_ROUTE_TAIL_SKIP for this request (-1 = the start-up value)
+            bool req_tail_renorm_set = false;   // QuantLab 12/02 tail_renorm_kv=N: STRATA_ROUTE_TAIL_RENORM_MIN_KV for this request (N < 0: never)
+            long long req_tail_renorm_kv = -1;
             // #2228: img_keys=<hex>,<hex>,... (GENI): each picture's key from the server (its normalized bytes' hash),
             // in prompt order.  With them the conversation cache matches a picture by its key and grid, not by its
             // embedding floats, so a picture encoded again with other bits still matches.  Absent: the embeddings' hash.
@@ -21733,6 +21738,7 @@ int main(int argc, char** argv) {
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "tail_skip") req_tail_skip = std::clamp(std::atoi(tok.c_str() + eq + 1), 0, 9);   // QuantLab 11/10
+                    else if (key == "tail_renorm_kv") { req_tail_renorm_kv = std::strtoll(tok.c_str() + eq + 1, nullptr, 10); req_tail_renorm_set = true; }   // QuantLab 12/02
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "img_keys") {
                         req_img_keys.clear();
@@ -24692,6 +24698,16 @@ int main(int argc, char** argv) {
                     strata::core::set_tail_skip_rank(want);
                     std::fprintf(stderr, "strata serve: route tail skip rank %d for this request (start-up %d)\n",
                                  strata::core::tail_skip_rank(), tail_start);
+                }
+            }
+            {   // QuantLab 12/02 tail_renorm_kv=N: the context from which this request's verify windows renormalise what the tail skip drops
+                // (N < 0: never); a request without it gets the start-up value (STRATA_ROUTE_TAIL_RENORM_MIN_KV) back
+                static const long long rn_start = strata::core::tail_renorm_min_kv();
+                const long long want = req_tail_renorm_set ? (req_tail_renorm_kv < 0 ? -1 : req_tail_renorm_kv) : rn_start;
+                if (want != strata::core::tail_renorm_min_kv()) {
+                    strata::core::set_tail_renorm_min_kv(want);
+                    std::fprintf(stderr, "strata serve: route tail renormalisation from %lld context cells for this request (-1: never; start-up %lld)\n",
+                                 strata::core::tail_renorm_min_kv(), rn_start);
                 }
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests

@@ -27,6 +27,15 @@ int main() {
     assert(tail_skip_rank_from_text("7x") == 7);
     assert(tail_skip_rank_from_text(" 7") == 7);
 
+    // QuantLab 12/02 STRATA_ROUTE_TAIL_RENORM_MIN_KV: a whole number >= 0 is itself (0: every window); anything else is -1 (never)
+    using strata::core::tail_renorm_min_kv_from_text;
+    assert(tail_renorm_min_kv_from_text(nullptr) == -1);
+    for (const char* never : {"", "-1", "-65536", "off", "abc", " "})
+        assert(tail_renorm_min_kv_from_text(never) == -1);
+    assert(tail_renorm_min_kv_from_text("0") == 0);
+    assert(tail_renorm_min_kv_from_text("32768") == 32768);
+    assert(tail_renorm_min_kv_from_text("65536") == 65536);
+
     std::cout << "tail_skip_default_test: ok\n";
     return 0;
 }
