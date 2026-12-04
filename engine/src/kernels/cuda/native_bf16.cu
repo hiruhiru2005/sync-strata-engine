@@ -1,4 +1,5 @@
 #include "strata/core/bw_dense_defaults.hpp"
+#include "strata/core/geometry.hpp"   // QuantLab 12/04: the router-shaped read's width from the compiled shape
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "s26_tsum.cuh"
@@ -58,6 +59,13 @@ __device__ __forceinline__ void mmvf_chk_note(float a, float b, int blk, int t, 
     }
 }
 
+// QuantLab 12/04 (Melc = Qwen4-35B-A3B): the router-shaped read (BW-DENSE, STRATA_SMALL_UNR bit 0) at the compiled hidden width:
+// Flash-Next 2560 = 5 passes of 256 threads x one weight pair, as before; q4_lite 2048 = 4 passes.  Each thread still takes its
+// pairs t, t + 256, ... in ascending order, so the fast read stays bitwise the plain loop.
+constexpr int kUnrN = (int) strata::core::kCompiledGeometry.n_embd;
+constexpr int kUnrP = kUnrN / 2 / 256;
+static_assert(kUnrN % 512 == 0, "the router-shaped read takes whole passes of 256 weight pairs");
+
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in, int fast) {
@@ -69,15 +77,15 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     if (t < 32) partials[t] = 0.0f;
     __syncthreads();
     float acc = 0.0f;
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
-        // STRATA_SMALL_UNR bit 0: the router-shaped single-column read, five passes of one weight pair each (all in range), constant
-        // trip count so the weight and activation loads of the five passes are in flight together.  The same FMAs in the same order.
-        uint32_t wv[5];
-        float2 xv[5];
+    if (BLOCK_SIZE == 256 && fast != 0 && n_in == kUnrN) {
+        // STRATA_SMALL_UNR bit 0: the router-shaped single-column read, kUnrP passes of one weight pair each (all in range; Flash-Next
+        // five), constant trip count so the weight and activation loads of the passes are in flight together.  The same FMAs in the same order.
+        uint32_t wv[kUnrP];
+        float2 xv[kUnrP];
 #pragma unroll
-        for (int qq = 0; qq < 5; ++qq) { wv[qq] = weights2[t + qq * BLOCK_SIZE]; xv[qq] = inputs2[t + qq * BLOCK_SIZE]; }
+        for (int qq = 0; qq < kUnrP; ++qq) { wv[qq] = weights2[t + qq * BLOCK_SIZE]; xv[qq] = inputs2[t + qq * BLOCK_SIZE]; }
 #pragma unroll
-        for (int qq = 0; qq < 5; ++qq) {
+        for (int qq = 0; qq < kUnrP; ++qq) {
             acc = __fmaf_rn(f32_from_bf16((uint16_t) wv[qq]), xv[qq].x, acc);
             acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv[qq] >> 16)), xv[qq].y, acc);
         }
@@ -139,20 +147,21 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
         wpre[q] = pair < n_in / 2 ? __ldg(weights2 + pair) : 0u;
     }
     pdl_wait();
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
-        // BW-DENSE (STRATA_SMALL_UNR bit 0): the router-shaped read (2560 inputs, 256 threads: five passes of one weight pair each, all
-        // in range) with constant trip counts, so the activation loads of every pass are in flight together instead of one memory
-        // latency a pass.  The same FMAs in the same order (pass ascending, w0 then w1): bitwise the loop below.
-        float2 xin[NT][5];
+    if (BLOCK_SIZE == 256 && fast != 0 && n_in == kUnrN) {
+        // BW-DENSE (STRATA_SMALL_UNR bit 0): the router-shaped read (kUnrN inputs, 256 threads: kUnrP passes of one weight pair each,
+        // all in range; Flash-Next 2560 / five, q4_lite 2048 / four - QuantLab 12/04) with constant trip counts, so the activation
+        // loads of every pass are in flight together instead of one memory latency a pass.  The same FMAs in the same order (pass
+        // ascending, w0 then w1): bitwise the loop below.
+        float2 xin[NT][kUnrP];
 #pragma unroll
-        for (int qq = 0; qq < 5; ++qq)
+        for (int qq = 0; qq < kUnrP; ++qq)
 #pragma unroll
             for (int k = 0; k < NT; ++k)
                 if (EXACT_T || k < n_tok) xin[k][qq] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * BLOCK_SIZE));
 #pragma unroll
-        for (int qq = 0; qq < 5; ++qq) {
+        for (int qq = 0; qq < kUnrP; ++qq) {
             uint32_t weight;
-            if constexpr (PRE >= 5) weight = wpre[qq];
+            if constexpr (PRE >= kUnrP) weight = wpre[qq];
             else weight = __ldg(weights2 + t + qq * BLOCK_SIZE);
             const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll

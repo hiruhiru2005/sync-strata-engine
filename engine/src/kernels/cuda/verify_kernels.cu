@@ -116,12 +116,17 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
     float acc[MAX_T];
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
-    if (fast != 0 && n == 2560) {
-        // BW-DENSE (STRATA_SMALL_UNR bit 1): the same ten passes (j = lane + 32 jj, all < n / 8 = 320) with a constant trip count, so the
+    // QuantLab 12/04 (Melc = Qwen4-35B-A3B): the passes from the compiled hidden width (Flash-Next 2560 / 8 / 32 = ten, as before;
+    // q4_lite 2048 = eight); each lane still takes j = lane, lane + 32, ... ascending: bitwise the loop below
+    constexpr int kAbN = (int) strata::core::kCompiledGeometry.n_embd;
+    constexpr int kAbP = kAbN / 8 / 32;
+    static_assert(kAbN % 256 == 0, "the gdn_ab fast read takes whole passes of 32 lanes x 8 values");
+    if (fast != 0 && n == kAbN) {
+        // BW-DENSE (STRATA_SMALL_UNR bit 1): the same kAbP passes (j = lane + 32 jj, all < n / 8) with a constant trip count, so the
         // compiler can issue the weight and activation loads of several passes before the first FMA chain; the same FMAs in the same
         // order (pass ascending, token inside): bitwise the loop below.
 #pragma unroll
-        for (int jj = 0; jj < 10; ++jj) {
+        for (int jj = 0; jj < kAbP; ++jj) {
             const int j = lane + 32 * jj;
             const uint4 wv = __ldg(w4 + j);
             const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);

@@ -231,6 +231,18 @@ RouteResidentCfg& route_resident_cfg() {
     (void) parsed;
     return c;
 }
+// QuantLab 12/04 (Melc = Qwen4-35B-A3B): the native router for every (experts, top-k) shape it takes.  Flash-Next's 512 x 10
+// goes through the very call it always did (native_router_top10_multi, one row included); Qwen4-35B-A3B's 256 x 8 through
+// native_router_topk (route_topk<256, 8>, the same contract: a softmax over the experts, the top k, renormalised by their sum).
+// So the batched router, the shared-expert gate in its launch (S26 LFUSE) and the QL prefetch guesses (E0 / E2) and their
+// statistics run for both, where they were 512 x 10 only before (they fell back to moe_route_window / no guess).
+inline bool ql_native_router_takes(int64_t ne, int64_t k) {
+    return strata::kernels::native_router_enabled() && strata::kernels::native_router_topk_supported((int) ne, (int) k);
+}
+inline void ql_native_router_topk_multi(const float* logits, int32_t* ids, float* w, int64_t ne, int64_t k, int n, cudaStream_t s) {
+    if (ne == 512 && k == 10) strata::kernels::native_router_top10_multi(logits, ids, w, n, s);
+    else strata::kernels::native_router_topk(logits, ids, w, (int) ne, (int) k, n, s);
+}
 inline bool g_lfuse_gate() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_GATE"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_lfuse_pair() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_PAIR"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv("STRATA_VERIFY_QDEDUP"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
@@ -2240,7 +2252,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // QuantLab (11/26, review #11): not in a two-group window with STRATA_QL_PF_QUEUE - the host copies nothing ahead there
         // (fetch_window: PF_LAND is raised at once), so E0's guess was only work on the side stream
         if (pf_m_ > 0 && pf_ids_ != nullptr && !batch_rec_ && !(ql_pf_queue() && G > 1) && n >= 1 && n <= kFusedGrMaxT &&
-            NE == 512 && K == 10 && native_router_enabled()) {
+            ql_native_router_takes(NE, K)) {   // (QuantLab 12/04: was 512 x 10 only)
             const WeightRef* wr = v.get("ffn_gate_inp.weight");
             if (wr != nullptr) {
                 if (ql_pf_prio()) note_prio_fork(cs, true);   // QuantLab (11/23) STRATA_QL_PF_PRIO: where E0 leaves cs
@@ -2264,7 +2276,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (ql_pf_e1()) pf_in = mixed_ + (size_t) tb * N;   // QuantLab (11/23) STRATA_QL_PF_SRC=e1: read before the join
                     else fused_gr_read_multi(fa, n, pf_xn_, pf_cs_);
                     bf16_gemv_fp32_mmvf_multi(pf_in, N, (const uint16_t*) wr->data, pf_logits_, NE, N, NE, n, pf_cs_);
-                    native_router_top10_multi(pf_logits_, pf_ids_ + tb * K, pf_w_ + tb * K, n, pf_cs_);
+                    ql_native_router_topk_multi(pf_logits_, pf_ids_ + tb * K, pf_w_ + tb * K, NE, K, n, pf_cs_);
                     // QuantLab (11/23): the ids by a kernel into the mapped buffer and the flag after them (no memcpy node:
                     // the 0.1.4 form stopped Windows windows, #267); STRATA_QL_PF_MEMCPY=1 keeps that form
                     static const bool pf_memcpy = [] { const char* e = std::getenv("STRATA_QL_PF_MEMCPY"); return e != nullptr && e[0] == '1'; }();
@@ -2296,7 +2308,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Both through this layer's router matrix; the logits go to the mapped buffer, the host ranks them.
         if (qe_logits_ != nullptr && h_qe_ != nullptr && n >= 1 && n <= kFusedGrMaxT) {
             const WeightRef* wr = v.get("ffn_gate_inp.weight");
-            if (wr != nullptr && native_router_enabled() && NE == 512 && K == 10) {
+            if (wr != nullptr && ql_native_router_takes(NE, K)) {   // (QuantLab 12/04: was 512 x 10 only)
                 FusedGrArgs fa[kFusedGrMaxT];
                 for (int t = tb; t < te; ++t) {
                     FusedGrArgs& a = fa[t - tb];
@@ -3161,7 +3173,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
+        // (QuantLab 12/04: every shape the native router takes - 512 x 10 and 256 x 8 - where it was 512 x 10 only)
+        const bool native_batch = dec_batch && n > 1 && w_router != nullptr && ql_native_router_takes(NE, K);
+        if (native_batch) {
             try {
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
@@ -3170,7 +3184,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                ql_native_router_topk_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, NE, K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
             // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole
@@ -3188,7 +3202,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
-        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
+        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) native_batch, (long) sg_ready, (long) (g_route_prior() > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
@@ -3433,7 +3447,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // m_pf_flag_ (ring + G per group), which then need not rise in step order with E0's at the first layer; with
             // STRATA_QL_PF_QUEUE the host copies nothing ahead there anyway.  (A two-group window: E0 at its first layer only.)
             if (ql_pf_e2() && G == 1 && pf_m_ > 0 && pf_ids_ != nullptr && h_pf_flag_ != nullptr && !batch_rec_ && l + 1 < le_ &&
-                n >= 1 && n <= kFusedGrMaxT && NE == 512 && K == 10 && native_router_enabled()) {
+                n >= 1 && n <= kFusedGrMaxT && ql_native_router_takes(NE, K)) {   // (QuantLab 12/04: was 512 x 10 only)
                 const LayerView vn(wt, l + 1);
                 if (const WeightRef* wr1 = vn.get("ffn_gate_inp.weight"); wr1 != nullptr) {
                     if (!branch(pf_fork_, cs, pf_cs_, "fork (prefetch e2)")) return false;
@@ -3441,7 +3455,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const size_t bank = (size_t) ((l + 1) & 1) * (size_t) max_t_ * (size_t) K;
                     try {
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wr1->data, pf_logits_, NE, N, NE, n, pf_cs_);
-                        native_router_top10_multi(pf_logits_, pf_ids_ + tb * K, pf_w_ + tb * K, n, pf_cs_);
+                        ql_native_router_topk_multi(pf_logits_, pf_ids_ + tb * K, pf_w_ + tb * K, NE, K, n, pf_cs_);
                         strata::kernels::ids_to_mapped_flag((int32_t*) m_pf_ids_ + bank + (size_t) tb * K, pf_ids_ + tb * K,
                                                                 (int) (n * K), m_pf_flag_, ring + (uint32_t) G, pf_cs_);
                     } catch (const std::exception& e) { err = "verify ql prefetch e2: " + std::string(e.what()); return false; }

@@ -5,6 +5,7 @@
 // split-K down + partial-folding up (opt-in via STRATA_GR_RDNA=1 or STRATA_HIP_FAST_DEC=1 on gfx11).
 // Ported from MIT Strata-rdna3 with CU-count-safe persistent fusion gating and WDDM-safe wall_clock64() spin guards
 // (rdna3_wddm_guard.hpp), operating directly on 0.2.18 FusedGrArgs (BF16 and s_down/s_up per-32 FP32-scale int8).
+#include "strata/core/geometry.hpp"   // QuantLab 12/04: kCompiledGeometry for rdna_gr_enabled()
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -553,6 +554,13 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
 }  // namespace
 
 bool rdna_gr_enabled() {
+    // QuantLab 12/04 (Melc = Qwen4-35B-A3B): these kernels are written for Flash-Next's hyper-connection shape (N, HC, LR
+    // above).  A build for another shape (q4_lite: 2048 / 4 / 256) never takes them - it reads through the generic fused
+    // read (fused_gr.cu, from the compiled geometry), as the CUDA build does; reading 2048 / 256 weights as 2560 / 320 gave
+    // wrong values and reads past the weights (upstream PR #7774's report: RDNA3, the MTP accepting nothing).
+    if constexpr (N != (int) strata::core::kCompiledGeometry.n_embd || HC != (int) strata::core::kCompiledGeometry.hc ||
+                  LR != (int) strata::core::kCompiledGeometry.hc_lr)
+        return false;
     static const int env = [] {
         if (const char* v = std::getenv("STRATA_GR_RDNA")) return v[0] == '1' ? 1 : 0;
         if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;
