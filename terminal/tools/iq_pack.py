@@ -608,6 +608,49 @@ def read_json(path: pathlib.Path):
         return None
 
 
+def dense_only(a, src: pathlib.Path, out: pathlib.Path, model: Model) -> int:
+    """QuantLab 12/04 (Melc = Qwen4-35B-A3B, --dense-only): the pack's dense half from a trunk GGUF that holds no routed
+    experts (they are rounded apart and written by <work>/tools/build_r1q2_pack.py): index.txt, dense.bin and
+    conversions.json as index_standalone writes them, tokenizer/, and a native_experts.txt SKELETON - the v3 header with
+    the router's expert count and one 5-column row per trunk layer with placeholder formats ("l 0 0 0 0"), which
+    build_r1q2_pack.py --src-pack fills (formats, offset, blob size) when it writes experts.bin.  The skeleton alone is no
+    runnable pack: the engine refuses format 0."""
+    T = {n: w[1] for n, w in model.where.items()}
+    if any(is_expert(n) for n in T):
+        print("--dense-only: this GGUF holds routed experts (blk.N.ffn_*_exps.weight); pack it without --dense-only")
+        return 1
+    meta = model.files[0].metadata
+    arch = meta.get("general.architecture")
+    n_layers = int(meta["%s.block_count" % arch]) - int(meta.get("%s.nextn_predict_layers" % arch, 0) or 0)
+    if "blk.0.ffn_gate_inp.weight" not in T:
+        print("--dense-only: no blk.0.ffn_gate_inp.weight, so the expert count is unknown")
+        return 1
+    n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])
+    if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
+        print("--dense-only: the routers disagree on the expert count")
+        return 1
+    for stale in ("experts.bin", "experts.bin.src.json", "hadamard.txt"):
+        if (out / stale).exists():
+            print("--dense-only: %s/%s is from another packing; move it away first" % (out, stale))
+            return 1
+    rc = index_standalone(src, out, model, a.compat_bf16)
+    if rc:
+        return rc
+    if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():
+        subprocess.run([sys.executable, str(HERE / "strata_tokenizer.py"), "--gguf", str(src), "--out", str(out)],
+                       check=True)   # writes <out>/tokenizer/
+    text = ("# strata native experts v3: layer gu_type d_type offset blob_bytes (n_expert %d, total 0) - QuantLab "
+            "--dense-only: %s holds no routed experts; build_r1q2_pack.py --src-pack fills these rows\n"
+            % (n_expert, src.name)) + "".join("%d 0 0 0 0\n" % l for l in range(n_layers))
+    tmp = out / "native_experts.txt.tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fo:
+        fo.write(text)
+    tmp.replace(out / "native_experts.txt")   # the completion marker, last (as main)
+    print("--dense-only: %d layers, n_expert %d: index.txt, dense.bin, conversions.json, tokenizer/ and the "
+          "native_experts.txt skeleton" % (n_layers, n_expert))
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
@@ -619,9 +662,14 @@ def main() -> int:
                          "(rounds weights; leaves experts and the PLE table unchanged)")
     ap.add_argument("--experts-bin", action="store_true",
                     help="also write experts.bin (the engine otherwise reads the experts from the GGUF itself)")
+    ap.add_argument("--dense-only", action="store_true",
+                    help="QuantLab: a trunk GGUF without routed experts - the dense half and a native_experts.txt "
+                         "skeleton for build_r1q2_pack.py --src-pack (Melc)")
     a = ap.parse_args()
     if a.compat_bf16 and a.base:
         ap.error("--compat-bf16 cannot reuse --base dense weights")
+    if a.dense_only and (a.base or a.skip_experts or a.experts_bin):
+        ap.error("--dense-only takes no --base, --skip-experts or --experts-bin")
     # setup.py runs this with STRATA_EXIT_WITH_PARENT=1: when setup is cancelled or killed (the app quit during "Prepare and load") the packer ends
     # with it instead of writing on for minutes. What it had written is the resumable part (experts.bin.tmp + its sidecar, dense.bin.tmp).
     from exit_with_parent import exit_with_parent
@@ -638,6 +686,8 @@ def main() -> int:
     model = Model(src)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
+    if a.dense_only:   # QuantLab 12/04 (Melc): the routed experts are written by build_r1q2_pack.py
+        return dense_only(a, src, out, model)
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
     got = expert_layout(model, src)
     if isinstance(got, str):
