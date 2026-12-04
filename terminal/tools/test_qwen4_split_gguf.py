@@ -10,6 +10,7 @@ canonical pair with the source rows, byte for byte - the parts are slices, never
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import sys
 import tempfile
@@ -113,6 +114,10 @@ class TrunkView(unittest.TestCase):
             hc = vals["blk.0.hc_attn_down_inject.weight"]
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_down.weight"].data), hc[:LR])
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_inject.weight"].data), hc[LR:])
+            # QuantLab 12/04: on Windows a file that a reader still has memory-mapped cannot be removed, so the reader goes
+            # before the temporary folder does (WinError 32 in TemporaryDirectory's cleanup otherwise)
+            del t, r
+            gc.collect()
 
 
 if __name__ == "__main__":
