@@ -111,7 +111,8 @@ int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 template <bool IL>
 __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restrict__ gu, block_q8_1_mmq* __restrict__ y,
                                                            int64_t rows) {
-    constexpr int64_t n_ff = 640, ne0 = 1024;   // the padded row: pad512(640)
+    // QuantLab 12/04 (Melc): the compiled expert width (Flash-Next 640 -> the padded row 1024, as before; q4_lite 512 -> 512)
+    constexpr int64_t n_ff = strata::prefill::fused::kMoeFF, ne0 = (n_ff + 511) / 512 * 512;   // the padded row: pad512(n_ff)
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= ne0) return;
     const int64_t r = blockIdx.x;

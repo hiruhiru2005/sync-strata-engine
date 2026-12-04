@@ -57,7 +57,9 @@ int pattn_mode() {
 namespace {
 
 constexpr int HD = 256;
-constexpr int G = 12;
+// QuantLab 12/04 (Melc, upstream PR #7774): the query heads per K/V head from the compiled shape (Flash-Next 24/2 = 12, as
+// before; q4_lite / Qwen4-35B-A3B 16/2 = 8)
+constexpr int G = (int) (strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv);
 static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
               G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
               "qsa_pattn is compiled for core/geometry.hpp");
@@ -336,9 +338,16 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPoolsK<KC> p, co
                 v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
                 v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
             }
-            const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
-            const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-            const float ww[G] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
+            float ww[G];
+            if constexpr (G == 12) {   // Flash-Next: the three float4 reads as before (the same code for that build)
+                const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
+                const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
+                ww[0] = w0.x, ww[1] = w0.y, ww[2] = w0.z, ww[3] = w0.w, ww[4] = w1.x, ww[5] = w1.y;
+                ww[6] = w1.z, ww[7] = w1.w, ww[8] = w2.x, ww[9] = w2.y, ww[10] = w2.z, ww[11] = w2.w;
+            } else {   // QuantLab 12/04 (upstream PR #7774): any other G (q4_lite: 8) reads the row one float at a time
+#pragma unroll
+                for (int h = 0; h < G; ++h) ww[h] = spt[cl][h];
+            }
 #pragma unroll
             for (int h = 0; h < G; ++h) {
                 a[0][h] = fmaf(ww[h], v0, a[0][h]);

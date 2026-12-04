@@ -19,6 +19,10 @@ inline constexpr ModelGeometry kCompiledGeometry = [] {
     g.n_expert_used = 8;
     g.n_ff = 512;
     g.n_ff_shexp = 512;
+    // QuantLab 12/04 (Melc, upstream PR #7774): Qwen4-35B-A3B ships its single MTP layer inside the model file as blk.40
+    // (nextn_predict_layers=1).  The trunk is 40 layers; the MTP block is loaded separately (tools/mtp_qwen4_rt.py).
+    // File layout only: compiled_geometry_mismatch does not compare it.
+    g.n_mtp_layers = 1;
     return g;
 }();
 
