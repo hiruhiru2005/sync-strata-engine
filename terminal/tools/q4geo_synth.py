@@ -52,6 +52,8 @@ EXACT_PARTS: set = set()   # --exact-parts router,f32,q8 (--exact-bf16 = all thr
 TOKENIZER_FROM = None   # --tokenizer-from FILE: the tokenizer.* keys (vocabulary, merges, special tokens, chat template) and the PLE token ids of a real GGUF, so a Terminal/server can encode text for the synthetic model
 EXACT_BF16 = False   # --exact-bf16: every F32 tensor holds BF16-representable values and the Q8_0 scale is a power of two, so the pack's
                      # --compat-bf16 conversion (router, shared-expert gate, HC down/up, ...) is lossless and llama.cpp sees the engine's weights
+NO_EXPERTS = False   # QuantLab 12/04 --no-experts: no blk.N.ffn_{gate,up,down}_exps.weight (the routers stay): a trunk for iq_pack.py
+                     # --dense-only, whose routed experts come from <work>/tools/build_r1q2_pack.py (Melc's trellis pack)
 
 # Flash-Next's values for every field a shape does not name
 FLASH = dict(n_embd=2560, n_layers=48, n_head=24, n_head_kv=2, head_dim=256, n_rot=64, ssm_state=128, ssm_k_heads=16,
@@ -333,6 +335,8 @@ def write_gguf(path: pathlib.Path, s: dict, vocab: int, recipe: str, seed: int, 
     rng = np.random.default_rng(seed)
     w = metadata(s, vocab, name)
     tl = all_tensors(s, vocab)
+    if NO_EXPERTS:   # QuantLab 12/04: the routed experts left out (the other tensors' random values then differ from the full file's)
+        tl = [x for x in tl if not x[0].endswith("_exps.weight")]
     plan = []
     for n, sh, role in tl:
         layer = int(n.split(".")[1]) if n.startswith("blk.") else -1
@@ -429,7 +433,11 @@ def main() -> int:
                     help="PLE head sizes of 16 small primes (a table of ~1.6M rows, ~50 MB) instead of Flash-Next's 320001536 rows (28 GB): the hash moduli are read from the file, so the engine runs it; "
                          "for hosts where the sparse 28 GB table cannot be written (Windows)")
     ap.add_argument("--set", default="", help="comma list of field=value overrides of the shape (a bisection of one field), e.g. n_ff=1024,hc_lr=384")
+    ap.add_argument("--no-experts", action="store_true",
+                    help="QuantLab: leave the routed expert tensors out (the routers stay): a trunk for iq_pack.py --dense-only")
     a = ap.parse_args()
+    global NO_EXPERTS
+    NO_EXPERTS = a.no_experts
     global EXACT_BF16
     EXACT_BF16 = a.exact_bf16
     global EXACT_PARTS
