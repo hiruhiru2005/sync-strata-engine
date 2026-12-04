@@ -27,12 +27,21 @@ void rdna_gr_init();
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, PR = LR + HC;
+// QuantLab 12/04 (Melc = Qwen4-35B-A3B): the shape is the compiled geometry's - Flash-Next 2560 / 4 / 320, the numbers that were written
+// here (so its device code is unchanged), q4_lite 2048 / 4 / 256.  kRdnaShape: the shapes these kernels take (rdna_gr_enabled() is
+// false for any other: the generic fused read then, as before this change for every non-Flash-Next build).
+constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc, D = N * HC,
+              LR = (int) strata::core::kCompiledGeometry.hc_lr, PR = LR + HC;
 constexpr int H = N / 2;
 constexpr int TH = 256, WV = TH / 32;
 constexpr int HQ = H / 8 / 32;
 constexpr int UC = 16;
 constexpr int UB = N / UC;
+constexpr int UU = LR / 32;   // up: the 8-value chunks of lo a thread takes (four threads a row; Flash-Next 10, q4_lite 8)
+// four threads a row and UC columns x HC streams a block; whole 32-value lo groups; whole 256-value down chunks; the fused read's
+// down blocks cover the up blocks (Flash-Next 168 >= 160, q4_lite 136 >= 128)
+constexpr bool kRdnaShape = HC == 4 && UC * HC * 4 == TH && LR % 32 == 0 && H % 256 == 0 && N % UC == 0 &&
+                            (LR / (2 * WV) + 1) * 2 * HC >= UB;
 
 unsigned* g_gr_bar[64] = {};
 int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
@@ -376,22 +385,22 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     const int t = threadIdx.x;
     const int rr = t >> 2, q = t & 3;
     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
-    uint4 w[10];
-    uint2 w8[10];
-    float d8[10];
+    uint4 w[UU];
+    uint2 w8[UU];
+    float d8[UU];
     if constexpr (Q8) {
         const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
         const float* su = m.a[0].s_up;
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) {
+        for (int u = 0; u < UU; ++u) {
             w8[u] = ntload2(w2 + q + 4 * u);
             d8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
         }
     } else {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) w[u] = ntload(w4 + q + 4 * u);
+        for (int u = 0; u < UU; ++u) w[u] = ntload(w4 + q + 4 * u);
     }
     float rv[T], wn = m.a[0].w_norm[i];
 #pragma unroll
@@ -431,7 +440,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
 #pragma unroll
-        for (int u = 0; u < 10; ++u) {
+        for (int u = 0; u < UU; ++u) {
             const int j = (q + 4 * u) * 8;
             if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
@@ -522,7 +531,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     if (sb) gpu_stamp(sb, si, st);
     if (m.a[0].s_down != nullptr && m.a[0].s_up != nullptr) {
         const bool fused_req = gr_fused_requested();
-        constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
+        constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks (Flash-Next; q4_lite 136)
         if (fused_req && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
             if (g_gr_can_fuse[dev] == 0) {
                 int cus = 0, per = 0;
@@ -554,12 +563,11 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
 }  // namespace
 
 bool rdna_gr_enabled() {
-    // QuantLab 12/04 (Melc = Qwen4-35B-A3B): these kernels are written for Flash-Next's hyper-connection shape (N, HC, LR
-    // above).  A build for another shape (q4_lite: 2048 / 4 / 256) never takes them - it reads through the generic fused
-    // read (fused_gr.cu, from the compiled geometry), as the CUDA build does; reading 2048 / 256 weights as 2560 / 320 gave
-    // wrong values and reads past the weights (upstream PR #7774's report: RDNA3, the MTP accepting nothing).
-    if constexpr (N != (int) strata::core::kCompiledGeometry.n_embd || HC != (int) strata::core::kCompiledGeometry.hc ||
-                  LR != (int) strata::core::kCompiledGeometry.hc_lr)
+    // QuantLab 12/04 (Melc = Qwen4-35B-A3B): the kernels above were written for Flash-Next's hyper-connection shape (2560 / 4 /
+    // 320 written in), and reading q4_lite's 2048 / 256 weights that way gave wrong values and read past the weights (upstream PR
+    // #7774's report: RDNA3, the MTP accepting nothing).  They now take the compiled geometry (the up kernel's chunk count UU =
+    // LR / 32 was its one written-in number); a geometry they cannot take (kRdnaShape) reads through the generic fused read.
+    if constexpr (!kRdnaShape)
         return false;
     static const int env = [] {
         if (const char* v = std::getenv("STRATA_GR_RDNA")) return v[0] == '1' ? 1 : 0;
