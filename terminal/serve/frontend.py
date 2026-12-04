@@ -65,6 +65,9 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
+        # 12/04 engine 3 (Melc = Qwen4-35B-A3B): the Qwen4 template's own list of the reasoning levels it takes
+        # (tokenizer-compat/chat_template.jinja of Qwen/Qwen4-35B-A3B at 849378c8): xhigh, high, low and off - no medium
+        self._is_qwen4 = "('xhigh', 'high', 'low', 'off')" in self.source
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -183,14 +186,22 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 
 
 _EFFORT_QWEN = dict(EFFORT)
+# 12/04 engine 3 (Melc = Qwen4-35B-A3B; the manager 16:55: medium -> high): the Qwen4 template knows xhigh, high (its default), low and off,
+# and enable_thinking=false for off; it refuses medium (and any other word), so medium maps onto high, the level between low and xhigh.
+_EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+                 "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 _FAMILY: str | None = None
 
 
 def use_family(family: str | None) -> None:
-    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini."""
+    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Qwen4 (Melc), Hy4-Flash, or
+    Inkling-2-Mini."""
     global _FAMILY
     _FAMILY = family
     EFFORT.clear()
+    if family == "qwen4":
+        EFFORT.update(_EFFORT_QWEN4)
+        return
     if family == "hy4":
         from serve import hy4_dialect
         EFFORT.update(hy4_dialect.EFFORT)

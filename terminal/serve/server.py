@@ -9987,7 +9987,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else None)
+        # 12/04 engine 3 (Melc = Qwen4-35B-A3B): a Qwen4 template (frontend.ChatTemplate._is_qwen4) takes its own reasoning levels
+        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else
+                       "qwen4" if getattr(svc.template, "_is_qwen4", False) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
