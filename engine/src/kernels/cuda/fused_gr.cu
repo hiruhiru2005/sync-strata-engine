@@ -595,6 +595,10 @@ template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
 __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
     constexpr int RPW = HC * UPM_COLS / WARPS;    // 8 rows per warp: row r = warp + WARPS i -> stream i / 2
     static_assert(RPW == 8 && UPM_COLS == 2 * WARPS && HC == 4, "geometry");   // the tail of 8 chunks (LR == 320) is checked where the kernel is launched (up75_on)
+    // QuantLab 12/04 (Melc = Qwen4-35B-A3B): a row's chunks past the warp's 32 - Flash-Next 8 (LR 320: the tail below, as before), q4_lite 0
+    // (LR 256: no tail, as gr_up_multi_kernel has none there: lane < LR / 8 - 32 is never true).  Any other hc_lr is not launched (up75_on).
+    constexpr int TAIL = LR / 8 - 32;
+    if constexpr (TAIL != 8 && TAIL != 0) return;
     __shared__ __align__(16) float lo[MAX_T][LR];
     __shared__ float g[MAX_T][HC][UPM_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -612,7 +616,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
             const int r = 4 * bt + i, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
             wa[i] = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + lane);
         }
-        {
+        if constexpr (TAIL == 8) {
             const int r = 4 * bt + ti, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
             wt = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + 32 + tj);
         }
@@ -623,15 +627,21 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
 #pragma unroll 1
         for (int k = 0; k < T; ++k) {
             const float4* la = reinterpret_cast<const float4*>(lo[k] + lane * 8);
-            const float4* lb = reinterpret_cast<const float4*>(lo[k] + (32 + tj) * 8);
-            const float tb = dot8u(unpack8(wt), lb[0], lb[1]);
+            float tb = 0.0f;
+            if constexpr (TAIL == 8) {
+                const float4* lb = reinterpret_cast<const float4*>(lo[k] + (32 + tj) * 8);
+                tb = dot8u(unpack8(wt), lb[0], lb[1]);
+            }
             const float4 x0 = la[0], x1 = la[1];
             float p[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float b = __shfl_sync(0xffffffffu, tb, i * 8 + tj);
+                float b = 0.0f;
+                if constexpr (TAIL == 8) b = __shfl_sync(0xffffffffu, tb, i * 8 + tj);   // (the statement order of before for LR 320)
                 float acc = dot8u(unpack8(wa[i]), x0, x1);
-                if (lane < 8) acc += b;
+                if constexpr (TAIL == 8) {
+                    if (lane < 8) acc += b;
+                }
                 p[i] = acc;
             }
 #pragma unroll
@@ -1581,7 +1591,8 @@ bool qfuse_hc_local() {
 // Turing: gr_up75_kernel for 3+ tokens (bitwise gr_up_multi_kernel; fused_gr_bench cold on an RTX 2080 Ti, up incl. a
 // stamp: T 3 27.3 -> 24.6 us, T 4 33.2 -> 28.7, T 6 46.6 -> 36.6); STRATA_GR_UP75=0 / 1 forces it off / on
 bool up75_on() {
-    if (LR != 320) return false;   // the kernel holds the row's last 8 chunks 4 rows to a uint4: a tail of exactly 8 chunks
+    // the kernel holds the row's last 8 chunks 4 rows to a uint4: a tail of exactly 8 chunks (LR 320); QuantLab 12/04: or none (LR 256, q4_lite)
+    if (LR / 8 - 32 != 8 && LR / 8 - 32 != 0) return false;
 #if defined(__HIPCC__)
     return false;
 #else
