@@ -3988,8 +3988,13 @@ static int hc_q8_bf16tc_mode() {
 }
 
 // QuantLab (complete build, 11/30): the int8 read below is written for Flash-Next's geometry (n_embd 2560, 4 streams, hc_lr 320);
-// with another compiled geometry it is built but never runs (fused_gr_i8_supported() false: no projection is repacked)
-constexpr bool kQlI8Geometry = N == 2560 && HC == 4 && LR == 320;
+// with another compiled geometry it is built but never runs (fused_gr_i8_supported() false: no projection is repacked).
+// QuantLab 12/04 (Melc = Qwen4-35B-A3B, q4_lite: n_embd 2048, hc_lr 256): every count below is the geometry's (the down's row
+// groups LR / 32 and chunks D / 512, the up's lo blocks a lane LR / 64), so it takes any geometry of 4 streams, whole 512-value
+// chunks a stream and whole Q8_0 blocks a lane half, up to Flash-Next's hc_lr (the registers and LDS it was sized for).
+// Flash-Next's counts are the same as before (10 / 20 / 5).  The read changes the output (int8 activations): Melc's is
+// KL-checked with its pack, as Flash-Next's was.
+constexpr bool kQlI8Geometry = HC == 4 && N % 512 == 0 && LR % 64 == 0 && LR >= 64 && LR <= 320;
 // ================================ QuantLab (11/9) STRATA_QL_HC_I8=1: the Q8_0 read with int8 activations ================
 // ncu on the RTX 3080 (fused_gr_bench, T 4): gr_down_q8 18.4 us and gr_up_q8 24.6 us for 7 MB of weights (DRAM 25% and
 // 15%, 70-78% of the cycles without an eligible warp): every 4 weights cost two 16-bit loads, a byte unpack, 4 int-to-
@@ -4010,8 +4015,10 @@ constexpr int I8_ROWS = (THREADS / 16) * I8_RPH;                      // 32: one
 constexpr int I8_RG = LR / I8_ROWS;                                   // 10 row groups (+1: the inject rows)
 constexpr int I8_NB = LR * (D / 32);                                  // Q8_0 blocks in down (and in up)
 constexpr int I8_UPD = 4;                                             // up: columns per warp (x 4 streams x 2 lanes)
-static_assert(!kQlI8Geometry || (I8_ROWS == 32 && I8_KC == 2 * THREADS && N % I8_KC == 0 && LR == 10 * 32 && N % I8_UPD == 0 &&
-              HC * I8_UPD * 2 == 32), "the int8 read's geometry");
+constexpr int I8_UB = LR / 64;                                        // up: lo blocks a lane (two lanes a row; Flash-Next 5)
+constexpr int I8_UH = LR / 2;                                         // up: lo values a lane half (Flash-Next 160)
+static_assert(!kQlI8Geometry || (I8_ROWS == 32 && I8_KC == 2 * THREADS && N % I8_KC == 0 && LR % 64 == 0 && N % I8_UPD == 0 &&
+              HC * I8_UPD * 2 == 32 && I8_UB * 2 * 32 == LR), "the int8 read's geometry");
 __device__ unsigned g_i8_cnt[I8_RG + 1];   // per row group: the blocks done (the last one resets it)
 int g_ql_q8_i8 = 0;                        // fused_gr_set_q8_i8: the projections are split (fused_gr_q8_split)
 
@@ -4237,14 +4244,14 @@ __global__ void __launch_bounds__(32) gr_up_i8_kernel(GrMulti m, const uint32_t*
     const int d = blockIdx.x * I8_UPD + dd, i = c * N + d;
     const uint8_t* qs = m.a[0].q8_up;
     const unsigned short* sc = reinterpret_cast<const unsigned short*>(qs + (size_t) I8_NB * 32);
-    uint4 w[5][2];
-    float dw[5];
+    uint4 w[I8_UB][2];
+    float dw[I8_UB];
 #pragma unroll
-    for (int b = 0; b < 5; ++b) {   // this lane's half of row i: lo blocks 5 h .. 5 h + 4
-        const uint4* p = reinterpret_cast<const uint4*>(qs + (size_t) i * LR + 160 * h + 32 * b);
+    for (int b = 0; b < I8_UB; ++b) {   // this lane's half of row i: lo blocks I8_UB h .. I8_UB h + I8_UB - 1 (Flash-Next 5 h .. 5 h + 4)
+        const uint4* p = reinterpret_cast<const uint4*>(qs + (size_t) i * LR + I8_UH * h + 32 * b);
         w[b][0] = __ldg(p);
         w[b][1] = __ldg(p + 1);
-        dw[b] = __half2float(__ushort_as_half(__ldg(sc + (size_t) i * (LR / 32) + 5 * h + b)));
+        dw[b] = __half2float(__ushort_as_half(__ldg(sc + (size_t) i * (LR / 32) + I8_UB * h + b)));
     }
     float rv[H], bo[H], ip[H];   // the epilogue's inputs for this lane's tokens after the pair sum (h H + jj)
 #pragma unroll
@@ -4266,8 +4273,8 @@ __global__ void __launch_bounds__(32) gr_up_i8_kernel(GrMulti m, const uint32_t*
     for (int k = 0; k < T; ++k) {
         float acc = 0.0f;
 #pragma unroll
-        for (int b = 0; b < 5; ++b) {
-            const int blk = 5 * h + b;
+        for (int b = 0; b < I8_UB; ++b) {
+            const int blk = I8_UB * h + b;
             const uint4 x0 = *reinterpret_cast<const uint4*>(&sq[k * (LR / 4) + 8 * blk]);
             const uint4 x1 = *reinterpret_cast<const uint4*>(&sq[k * (LR / 4) + 8 * blk + 4]);
             acc = fmaf((float) i8_dot32(w[b][0], w[b][1], x0, x1), dw[b] * sd[k * (LR / 32) + blk], acc);
@@ -4622,14 +4629,14 @@ __device__ __forceinline__ void i8h_up(const GrMulti& m, const uint32_t* __restr
     const int d = (ub * W + warp) * I8_UPD + dd, i = c * N + d;
     const uint8_t* qs = m.a[0].q8_up;
     const unsigned short* sc = reinterpret_cast<const unsigned short*>(qs + (size_t) I8_NB * 32);
-    uint4 w[5][2];
-    float dw[5];
+    uint4 w[I8_UB][2];
+    float dw[I8_UB];
 #pragma unroll
-    for (int b = 0; b < 5; ++b) {
-        const uint4* p = reinterpret_cast<const uint4*>(qs + (size_t) i * LR + 160 * h + 32 * b);
+    for (int b = 0; b < I8_UB; ++b) {
+        const uint4* p = reinterpret_cast<const uint4*>(qs + (size_t) i * LR + I8_UH * h + 32 * b);
         w[b][0] = __ldg(p);
         w[b][1] = __ldg(p + 1);
-        dw[b] = __half2float(__ushort_as_half(__ldg(sc + (size_t) i * (LR / 32) + 5 * h + b)));
+        dw[b] = __half2float(__ushort_as_half(__ldg(sc + (size_t) i * (LR / 32) + I8_UB * h + b)));
     }
     float rv[H], bo[H], ip[H];
 #pragma unroll
@@ -4672,8 +4679,8 @@ __device__ __forceinline__ void i8h_up(const GrMulti& m, const uint32_t* __restr
     for (int k = 0; k < T; ++k) {
         float acc = 0.0f;
 #pragma unroll
-        for (int b = 0; b < 5; ++b) {
-            const int blk = 5 * h + b;
+        for (int b = 0; b < I8_UB; ++b) {
+            const int blk = I8_UB * h + b;
             const uint4 x0 = *reinterpret_cast<const uint4*>(&sq[k * (LR / 4) + 8 * blk]);
             const uint4 x1 = *reinterpret_cast<const uint4*>(&sq[k * (LR / 4) + 8 * blk + 4]);
             acc = fmaf((float) i8_dot32(w[b][0], w[b][1], x0, x1), dw[b] * sd[k * (LR / 32) + blk], acc);
@@ -4732,14 +4739,14 @@ __global__ void __launch_bounds__(32 * S) gr_up_i8ts_kernel(GrMulti m, const uin
     const int d = blockIdx.x * I8_UPD + dd, i = c * N + d;
     const uint8_t* qs = m.a[0].q8_up;
     const unsigned short* sc = reinterpret_cast<const unsigned short*>(qs + (size_t) I8_NB * 32);
-    uint4 w[5][2];
-    float dw[5];
+    uint4 w[I8_UB][2];
+    float dw[I8_UB];
 #pragma unroll
-    for (int b = 0; b < 5; ++b) {
-        const uint4* p = reinterpret_cast<const uint4*>(qs + (size_t) i * LR + 160 * h + 32 * b);
+    for (int b = 0; b < I8_UB; ++b) {
+        const uint4* p = reinterpret_cast<const uint4*>(qs + (size_t) i * LR + I8_UH * h + 32 * b);
         w[b][0] = __ldg(p);
         w[b][1] = __ldg(p + 1);
-        dw[b] = __half2float(__ushort_as_half(__ldg(sc + (size_t) i * (LR / 32) + 5 * h + b)));
+        dw[b] = __half2float(__ushort_as_half(__ldg(sc + (size_t) i * (LR / 32) + I8_UB * h + b)));
     }
     float rv[H], bo[H], ip[H];
 #pragma unroll
@@ -4762,8 +4769,8 @@ __global__ void __launch_bounds__(32 * S) gr_up_i8ts_kernel(GrMulti m, const uin
         const int k = k0 + kk < T ? k0 + kk : T - 1;   // (a warp past the last token computes a copy it never writes)
         float acc = 0.0f;
 #pragma unroll
-        for (int b = 0; b < 5; ++b) {
-            const int blk = 5 * h + b;
+        for (int b = 0; b < I8_UB; ++b) {
+            const int blk = I8_UB * h + b;
             const uint4 x0 = *reinterpret_cast<const uint4*>(&sq[k * (LR / 4) + 8 * blk]);
             const uint4 x1 = *reinterpret_cast<const uint4*>(&sq[k * (LR / 4) + 8 * blk + 4]);
             acc = fmaf((float) i8_dot32(w[b][0], w[b][1], x0, x1), dw[b] * sd[k * (LR / 32) + blk], acc);
