@@ -8264,6 +8264,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+#if defined(STRATA_HAVE_DFLASH2)
+            // Deliver this stage's prompt taps before handing off the chunk.
+            // The drafter's landing waits for every stage that supplies taps.
+            if (tap_rows > 0 && on_taps) {
+                if (const cudaError_t status = cudaStreamSynchronize(m.cs); status != cudaSuccess) {
+                    err = std::string("prefill: DFlash2 prompt taps: ") + cudaGetErrorString(status);
+                    return false;
+                }
+                if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
+            }
+#endif
             // Wait only for the DIRECT successor's previous chunk. That successor
             // may already have forwarded its older chunk to later GPUs.
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
