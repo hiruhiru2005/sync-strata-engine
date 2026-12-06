@@ -3,9 +3,11 @@
 #include "strata/kernels/kv_q4.hpp"
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -65,6 +67,7 @@ struct Fixture {
     std::vector<void*> device, host;
     std::array<void*,5> sources{};
     std::array<size_t,5> sizes{};
+    bool hchunk = false;   // QuantLab (12/06): the host copy is in chunks (qsa_kv_host_attach)
 
     template<class T> void alloc(T*& p, size_t n, bool pinned = false) {
         if (!n) return;
@@ -79,7 +82,7 @@ struct Fixture {
             cuda_check(cudaMalloc(&raw, n)); device.push_back(raw); p = static_cast<T*>(raw);
         }
     }
-    Fixture(int fmt, int mode, bool single_host = false) {
+    Fixture(int fmt, int mode, bool single_host = false, int64_t host_chunk = 0) {
         auto& st = state;
         st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
         st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
@@ -92,6 +95,15 @@ struct Fixture {
             sizes = {rows*per, rows*kv_q4_bytes_per_head((int)g.head_dim), rows*(g.head_dim/64)*2, 0,
                      (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
         std::array<void*,4> mapped{};
+        if (mode && host_chunk) {
+            // QuantLab (12/06): the host copy in chunks of `host_chunk` cells (qsa_kv_host_attach: what qsa_state_init
+            // builds for --kv-resident under qsa_set_kv_host_chunked); fill() and fill_after() write it chunk by chunk
+            const uint64_t rb[4] = {sizes[0]/rows, sizes[1]/rows, sizes[2]/rows, sizes[3]/rows};
+            unsigned long long* tab=nullptr;
+            alloc(tab,size_t((st.max_cells+host_chunk-1)/host_chunk)*4*sizeof(unsigned long long));
+            check(qsa_kv_host_attach(st,rb,st.max_cells,(int)g.n_head_kv,host_chunk,tab),"a host copy in chunks for the fixture");
+            hchunk=true;
+        } else
         if (mode && single_host) {
             size_t total=0;
             for (size_t i=0;i<4;++i) total+=sizes[i];
@@ -108,18 +120,31 @@ struct Fixture {
                 at+=sizes[i];
             }
         }
-        if (fmt==3) {
+        if (fmt==3 && mode) {
+            // QuantLab (12/06): K8V4 streamed (--kv k8v4 --kv-resident, the long-context type's form) - the slots in VRAM,
+            // the authoritative copy on the host
+            const size_t vper=kv_q4_bytes_per_head((int)g.head_dim), sper=(g.head_dim/64)*2;
+            alloc(st.k_q,slot_rows*per); alloc(st.v_q4,slot_rows*vper); alloc(st.k_scale,slot_rows*sper);
+            if (hchunk) {}
+            else if (single_host) {
+                st.host.k_q=static_cast<int8_t*>(mapped[0]); st.host.v_q4=static_cast<uint8_t*>(mapped[1]);
+                st.host.k_scale=static_cast<uint16_t*>(mapped[2]);
+            } else {
+                alloc(st.host.k_q,sizes[0],true); alloc(st.host.v_q4,sizes[1],true); alloc(st.host.k_scale,sizes[2],true);
+            }
+            sources[0]=st.host.k_q; sources[1]=st.host.v_q4; sources[2]=st.host.k_scale;
+        } else if (fmt==3) {
             alloc(st.k_q,sizes[0]); alloc(st.v_q4,sizes[1]); alloc(st.k_scale,sizes[2]);
             sources[0]=st.k_q; sources[1]=st.v_q4; sources[2]=st.k_scale;
         } else if (fmt==kKvQ4) {
             alloc(st.k_q4,slot_rows*per); alloc(st.v_q4,slot_rows*per);
-            if (mode && single_host) {st.host.k_q4=static_cast<uint8_t*>(mapped[0]); st.host.v_q4=static_cast<uint8_t*>(mapped[1]);}
+            if (hchunk) {} else if (mode && single_host) {st.host.k_q4=static_cast<uint8_t*>(mapped[0]); st.host.v_q4=static_cast<uint8_t*>(mapped[1]);}
             else if (mode) {alloc(st.host.k_q4,sizes[0],true); alloc(st.host.v_q4,sizes[1],true);}
             sources[0]=mode?st.host.k_q4:st.k_q4; sources[1]=mode?st.host.v_q4:st.v_q4;
         } else if (fmt==kKvInt8) {
             alloc(st.k_q,slot_rows*per); alloc(st.v_q,slot_rows*per);
             alloc(st.k_scale,slot_rows*(g.head_dim/64)*2); alloc(st.v_scale,slot_rows*(g.head_dim/64)*2);
-            if (mode && single_host) {
+            if (hchunk) {} else if (mode && single_host) {
                 st.host.k_q=static_cast<int8_t*>(mapped[0]); st.host.v_q=static_cast<int8_t*>(mapped[1]);
                 st.host.k_scale=static_cast<uint16_t*>(mapped[2]); st.host.v_scale=static_cast<uint16_t*>(mapped[3]);
             } else if (mode) {
@@ -130,7 +155,7 @@ struct Fixture {
             sources[2]=mode?st.host.k_scale:st.k_scale; sources[3]=mode?st.host.v_scale:st.v_scale;
         } else {
             alloc(st.k_pool,slot_rows*per); alloc(st.v_pool,slot_rows*per);
-            if (mode && single_host) {st.host.k_pool=static_cast<uint16_t*>(mapped[0]); st.host.v_pool=static_cast<uint16_t*>(mapped[1]);}
+            if (hchunk) {} else if (mode && single_host) {st.host.k_pool=static_cast<uint16_t*>(mapped[0]); st.host.v_pool=static_cast<uint16_t*>(mapped[1]);}
             else if (mode) {alloc(st.host.k_pool,sizes[0],true); alloc(st.host.v_pool,sizes[1],true);}
             sources[0]=mode?st.host.k_pool:st.k_pool; sources[1]=mode?st.host.v_pool:st.v_pool;
         }
@@ -150,25 +175,34 @@ struct Fixture {
         for (size_t i=0;i<sources.size();++i) {
             std::vector<uint8_t> data(sizes[i]);
             for (size_t j=0;j<data.size();++j) data[j]=(uint8_t)(salt+i*31+j*7+j/257);
-            if (!data.empty()) cuda_check(cudaMemcpy(sources[i],data.data(),data.size(),cudaMemcpyDefault));
+            if (data.empty()) continue;
+            if (hchunk && i<4)   // QuantLab (12/06): chunk by chunk, by the CPU's addresses of the chunks
+                check(qsa_kv_host_chunk_visit(state,(int)i,0,data.size(),[&](uint8_t* q,size_t n,size_t at) {
+                          std::memcpy(q,data.data()+at,n); return true; },true),"fill a host copy in chunks");
+            else cuda_check(cudaMemcpy(sources[i],data.data(),data.size(),cudaMemcpyDefault));
         }
     }
     void fill_after(uint8_t salt, int64_t first_dirty) {
         for (size_t i=0;i<sources.size();++i) {
             const size_t offset = i == 4 ? size_t(first_dirty/4)*g.idx_key_dim*4
                                          : (sizes[i]/size_t(state.max_cells))*size_t((first_dirty/4)*4);
-            if (sizes[i] > offset)
-                cuda_check(cudaMemset(static_cast<uint8_t*>(sources[i])+offset, salt, sizes[i]-offset));
+            if (sizes[i] <= offset) continue;
+            if (hchunk && i<4)
+                check(qsa_kv_host_chunk_visit(state,(int)i,offset,sizes[i]-offset,[&](uint8_t* q,size_t n,size_t) {
+                          std::memset(q,salt,n); return true; },true),"dirty a host copy in chunks");
+            else cuda_check(cudaMemset(static_cast<uint8_t*>(sources[i])+offset, salt, sizes[i]-offset));
         }
     }
-    ~Fixture() { for (void* p:device) cudaFree(p); for (void* p:host) cudaFreeHost(p); }
+    // (a host copy in chunks: every one is handed back with the first fixture that goes - fixtures with chunks go together)
+    ~Fixture() { if (hchunk) qsa_kv_host_reset(); for (void* p:device) cudaFree(p); for (void* p:host) cudaFreeHost(p); }
 };
 bool equal(const ConversationKv& a,const ConversationKv& b) {
     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
 }
 
-void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
-    Fixture main(fmt,1,true), draft(fmt,2,true);
+// QuantLab (12/06) host_chunk: the two host copies in chunks of that many cells (0: the one allocation, as before)
+void full_swap(int fmt, size_t a_tokens, size_t b_tokens, int64_t host_chunk = 0) {
+    Fixture main(fmt,1,true,host_chunk), draft(fmt,2,true,host_chunk);
     auto& g=main.g;
     g.n_layers=4; g.n_expert=256;
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
@@ -257,11 +291,23 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
               "return to A before testing the opt-in path");
         incoming=expected_b;
     }
+    if (host_chunk) {
+        // QuantLab (12/06): a host copy in chunks has no one mapping to step outside of; its form of the refusal is a
+        // chunk the two conversations need that is not placed.  Placed again (zeroed), A goes back into them.
+        cuda_check(cudaDeviceSynchronize());
+        check(qsa_kv_host_shrink(0)>0 && qsa_kv_host_cells()==host_chunk &&
+              !conversation_snapshot_swap_prepare(plan,incoming,view_a,ss,g,&draft.state,block,err),
+              "refuse an exchange over chunks that are not placed");
+        check(qsa_kv_host_grow(96) && qsa_kv_host_cells()==96 &&
+              conversation_snapshot_restore(expected_a,ss,g,draft.state,err)==ConversationRestore::restored,
+              "the chunks placed again, A back in them");
+    } else {
     auto* alias_base=main.state.host_device_base;
     main.state.host_device_base=alias_base+1;
     check(!conversation_snapshot_swap_prepare(plan,incoming,view_a,ss,g,&draft.state,block,err),
           "refuse a host alias outside the recorded mapping");
     main.state.host_device_base=alias_base;
+    }
     const size_t index_bytes=main.state.idx_pooled_allocation_bytes;
     main.state.idx_pooled_allocation_bytes=0;
     check(!conversation_snapshot_swap_prepare(plan,incoming,view_a,ss,g,&draft.state,block,err),
@@ -301,8 +347,15 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
         size_t full_kv = 0;
         for (const auto& kv : expected_a.kv)
             full_kv += kv.k.size() + kv.v.size() + kv.k_scale.size() + kv.v_scale.size();
-        check(full_kv > 0 && exchange_allocated_bytes > 0 && exchange_allocated_bytes <= plan.additional_bytes &&
-              plan.additional_bytes - exchange_allocated_bytes < full_kv,
+        // QuantLab (12/06): over a host copy in chunks the exchange's range check keeps the parts' runs in a few small
+        // vectors (swap_ranges_valid_chunked); they are no K/V bytes and are not in the plan's bound, so this much is
+        // allowed for them here (the flat copy: nothing, as before)
+        const size_t book = host_chunk ? size_t(4096) : 0;
+        std::fprintf(stderr, "  exchange, format %d, host chunks of %lld cells: allocated %zu B, the plan's bound %zu B, "
+                             "a full K/V image %zu B\n", fmt, (long long) host_chunk, exchange_allocated_bytes,
+                     plan.additional_bytes, full_kv);
+        check(full_kv > 0 && exchange_allocated_bytes > 0 && exchange_allocated_bytes <= plan.additional_bytes + book &&
+              plan.additional_bytes + book - exchange_allocated_bytes < full_kv,
               "transient allocation upper bound leaves no room for a third full K/V image");
     }
     check(main.state.host_cpu_base==active_main && draft.state.host_cpu_base==active_draft &&
@@ -356,8 +409,135 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
           "failure restoring B after exchange is fatal, not a fallback");
 }
 
-void full_session(int fmt, int mode, int experts) {
-    Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,2);
+// QuantLab (12/06): the host copy in chunks (the dynamic host K/V: --kv-resident under qsa_set_kv_host_chunked).  96 cells
+// in chunks of 32, so every extent past 32 crosses a chunk's end and 65 and 96 cross two.  The checks of main()'s loop
+// for the flat copy, and against a flat fixture holding the same bytes: the two images are the same, each state restores
+// the other's image, and the direct copy goes both ways.  Then the chunks past a shorter conversation go back
+// (qsa_kv_host_shrink) and are placed again (qsa_kv_host_grow): zeroed, and a restore into them is exact.
+void host_chunks(int fmt, int mode) {
+    const bool index=mode!=2;
+    Fixture flat(fmt,mode), f(fmt,mode,false,32);
+    check(f.state.kv_host_chunked>=0 && flat.state.kv_host_chunked<0 && qsa_kv_host_chunk_cells()==32 &&
+          qsa_kv_host_cells()==96, "chunks: the fixture's host copy is three chunks, all placed");
+    for (int64_t upto : {0,1,31,32,33,63,64,65,96}) {
+        std::string err;
+        flat.fill(13); f.fill(13);
+        ConversationKv a,af,b,restored,back;
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_save(a,f.state,f.g,upto,index,err),"chunks: save A");
+        check(conversation_kv_save(af,flat.state,flat.g,upto,index,err) && equal(a,af),
+              "chunks: the image is the flat copy's image");
+        check(a.bytes()==conversation_kv_bytes(f.state,f.g,upto,index),"chunks: size estimate equals snapshot payload");
+        f.fill(177);
+        check(conversation_kv_save(b,f.state,f.g,upto,index,err),"chunks: save B");
+        check(upto==0 || !equal(a,b),"chunks: fixture changes state");
+        check(conversation_kv_restore(af,f.state,f.g,upto,index,err),"chunks: restore the flat copy's image over B");
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_save(restored,f.state,f.g,upto,index,err) && equal(a,restored),
+              "chunks: A/B/A byte-exact K/V and indexer state");
+        uint64_t fingerprint=0;
+        check(conversation_kv_verify(a,f.state,f.g,upto,index,fingerprint,err),
+              "chunks: verify restored authoritative and resident bytes");
+        flat.fill(177);
+        check(conversation_kv_restore(a,flat.state,flat.g,upto,index,err),"chunks: the flat copy restores the chunks' image");
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_save(back,flat.state,flat.g,upto,index,err) && equal(a,back),"chunks: ... byte-exact");
+        {
+            // disk save streams the same bytes as the captured image, a read across a chunk's end included
+            SessionKvSource src;
+            check(conversation_kv_source(src,f.state,f.g,upto,index,err),"chunks: K/V source for a disk save");
+            const std::array<const ConversationBuffer*,5> parts={&a.k,&a.v,&a.k_scale,&a.v_scale,&a.pooled};
+            for (size_t i=0;i<5;++i) {
+                check(src.sizes[i]==parts[i]->size(),"chunks: K/V source part size");
+                std::vector<uint8_t> got(src.sizes[i]), want(src.sizes[i]);
+                const size_t third=src.sizes[i]/3;   // two reads, neither at a chunk's end
+                check(src.read(i,0,got.data(),third) && src.read(i,third,got.data()+third,src.sizes[i]-third),
+                      "chunks: K/V source reads");
+                check(parts[i]->read(want.data(),0,want.size()) && got==want,"chunks: K/V source bytes equal the image");
+            }
+        }
+        if (upto>0) {
+            // the direct copy between two states (no host image), both ways
+            flat.fill(91);
+            check(conversation_kv_copy(f.state,flat.state,f.g,upto,index,err),"chunks: direct copy to the flat copy");
+            cuda_check(cudaDeviceSynchronize());
+            ConversationKv c1,c2;
+            check(conversation_kv_save(c1,flat.state,flat.g,upto,index,err) && equal(a,c1),"chunks: ... byte-exact");
+            f.fill(91);
+            check(conversation_kv_copy(flat.state,f.state,f.g,upto,index,err),"chunks: direct copy from the flat copy");
+            cuda_check(cudaDeviceSynchronize());
+            check(conversation_kv_save(c2,f.state,f.g,upto,index,err) && equal(a,c2),"chunks: ... byte-exact");
+        }
+        if (upto>4) {
+            // a prefix of the image only (a borrowed prefix), ending in an earlier chunk
+            const int64_t part=upto/2;
+            ConversationKv want,got;
+            check(conversation_kv_save(want,f.state,f.g,part,index,err),"chunks: the prefix as a whole restore leaves it");
+            f.fill(201);
+            check(conversation_kv_restore_prefix(a,f.state,f.g,upto,part,index,err),"chunks: restore a prefix");
+            cuda_check(cudaDeviceSynchronize());
+            check(conversation_kv_save(got,f.state,f.g,part,index,err) && equal(want,got),"chunks: the prefix byte-exact");
+        }
+        if (mode==2 && upto>0) {
+            check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"chunks: restore A for the ring");
+            cuda_check(cudaDeviceSynchronize());
+            const auto s=qsa_real_shapes();
+            const int64_t b1=(upto+s.page_size-1)/s.page_size,b0=std::max<int64_t>(0,b1-f.state.n_slots);
+            const size_t block=kv_block_bytes(s,fmt)/2;
+            const size_t code_block=fmt==kKvInt8 ? s.page_size*s.n_head_kv*s.head_dim : block;
+            const void* slots=fmt==kKvQ4?(void*)f.state.k_q4:fmt==kKvInt8?(void*)f.state.k_q:(void*)f.state.k_pool;
+            std::vector<uint8_t> got(code_block);
+            for (int64_t page=b0;page<b1;++page) {
+                cuda_check(cudaMemcpy(got.data(),(const uint8_t*)slots+(page%f.state.n_slots)*code_block,code_block,cudaMemcpyDeviceToHost));
+                std::vector<uint8_t> expected(code_block);
+                check(a.k.read(expected.data(), page*code_block, code_block),"chunks: read the expected draft page");
+                check(got == expected,"chunks: the draft ring holds the restored pages, read from the chunks");
+            }
+        }
+    }
+    {
+        std::string err;
+        ConversationKv a,a33,restored,part;
+        f.fill(13);
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_save(a,f.state,f.g,96,index,err) && conversation_kv_save(a33,f.state,f.g,33,index,err),
+              "chunks: save the whole copy, and its first 33 cells");
+        const uint64_t full=qsa_kv_host_placed_bytes();
+        check(full>0 && full==qsa_kv_host_full_bytes() && qsa_kv_host_need(96)==0,"chunks: nothing left to place at the full size");
+        const uint64_t third=qsa_kv_host_shrink(33);   // 33 cells: two chunks stay
+        check(third>0 && qsa_kv_host_cells()==64 && qsa_kv_host_placed_bytes()+third==full && qsa_kv_host_need(96)==third,
+              "chunks: the third chunk goes back");
+        check(qsa_kv_host_shrink(33)==0,"chunks: nothing more to hand back at the same size");
+        check(!conversation_kv_restore(a,f.state,f.g,96,index,err) && conversation_kv_restore(a33,f.state,f.g,33,index,err),
+              "chunks: two chunks hold 33 cells, not 96");
+        cuda_check(cudaDeviceSynchronize());
+        const uint64_t second=qsa_kv_host_shrink(0);
+        check(second>0 && qsa_kv_host_cells()==32 && qsa_kv_host_shrink(0)==0,"chunks: never the first chunk");
+        check(!conversation_kv_restore(a,f.state,f.g,96,index,err) && !conversation_kv_restore(a33,f.state,f.g,33,index,err),
+              "chunks: a restore past the placed chunks is refused");
+        check(!conversation_kv_save(part,f.state,f.g,33,index,err),"chunks: a save past the placed chunks fails closed");
+        check(conversation_kv_restore_prefix(a,f.state,f.g,96,32,index,err),"chunks: a prefix inside the placed chunk restores");
+        cuda_check(cudaDeviceSynchronize());
+        check(!qsa_kv_host_chunk_visit(f.state,0,0,f.sizes[0],[](uint8_t*,size_t,size_t) { return true; },true),
+              "chunks: a visit over a chunk that is not placed is refused");
+        check(qsa_kv_host_grow(96) && qsa_kv_host_cells()==96 && qsa_kv_host_placed_bytes()==full,"chunks: placed again");
+        for (int i=0;i<4;++i) {
+            if (!f.sizes[i]) continue;
+            const size_t cell=f.sizes[i]/96;
+            check(qsa_kv_host_chunk_visit(f.state,i,32*cell,64*cell,[](uint8_t* q,size_t n,size_t) {
+                      return std::all_of(q,q+n,[](uint8_t x) { return x==0; }); },true),"chunks: a chunk placed again is zero");
+        }
+        check(conversation_kv_restore(a,f.state,f.g,96,index,err),"chunks: restore into the chunks placed again");
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_save(restored,f.state,f.g,96,index,err) && equal(a,restored),"chunks: exact after shrink and grow");
+        uint64_t fingerprint=0;
+        check(conversation_kv_verify(a,f.state,f.g,96,index,fingerprint,err),"chunks: verify after shrink and grow");
+    }
+}
+
+// QuantLab (12/06) host_chunk: as full_swap's (a streamed session's host copy and the draft ring's, in chunks)
+void full_session(int fmt, int mode, int experts, int64_t host_chunk = 0) {
+    Fixture main(fmt,mode,false,host_chunk), draft(fmt==3?kKvInt8:fmt,2,false,host_chunk);
     auto& g=main.g;
     g.n_layers=4; g.n_expert=experts;
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
@@ -754,5 +934,22 @@ int main() {
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+    // QuantLab (12/06): the host copy in chunks (the dynamic host K/V; qsa_kv_host_attach) - 96 cells in chunks of 32, so
+    // the fixtures' 65 tokens cross two chunk ends: the K/V level against a flat copy with the same bytes (host_chunks),
+    // the whole-session exchange, and the whole session (the disk save and the streamed restore included).  And K8V4
+    // streamed - the long-context type's own form (--kv k8v4 --kv-resident) - with the flat copy and in chunks.
+    for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {1,2}) host_chunks(fmt,mode);
+    host_chunks(3,1);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (!std::getenv("STRATA_PARK_ASYNC") && !std::getenv("STRATA_CKPT_ASYNC") &&
+        !std::getenv("STRATA_SNAPSHOT_VERIFY") && !std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") &&
+        !std::getenv("STRATA_CKPT_REREAD"))
+        for (int fmt : {kKvF16,kKvInt8,kKvQ4})
+            for (const auto& lengths : std::array<std::array<size_t,2>,3>{{{65,65},{81,37},{37,81}}})
+                full_swap(fmt,lengths[0],lengths[1],32);
+#endif
+    for (int fmt : {kKvF16,kKvInt8,kKvQ4}) full_session(fmt,1,256,32);
+    full_session(3,1,256);
+    full_session(3,1,256,32);
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

@@ -248,4 +248,50 @@ inline bool conversation_buffer_exchange(ConversationBuffer& parked, uint8_t* ac
     return true;
 }
 
+// QuantLab (12/06): the same for bytes [first, first + count) of the two alone, `active` addressing byte `first`.  An
+// active side that is not one run of memory (a host K/V copy in chunks, conversation_snapshot.cpp) is exchanged a run
+// at a time, in order, with the result of one call over the whole: every byte is exchanged, or moved one way, by its
+// own offset alone.
+inline bool conversation_buffer_exchange_range(ConversationBuffer& parked, uint8_t* active, size_t first, size_t count,
+                                               size_t active_bytes, size_t parked_bytes,
+                                               uint8_t* scratch, size_t block_bytes, bool& written) {
+    const size_t end = std::max(active_bytes, parked_bytes);
+    if (!scratch || !block_bytes || (!active && count) || parked.size() < end || first > end || count > end - first)
+        return false;
+    auto copy = [](void* dst, const void* src, size_t bytes) {
+        constexpr size_t step = size_t(1) << 20;
+        auto* d = static_cast<uint8_t*>(dst);
+        const auto* s = static_cast<const uint8_t*>(src);
+        for (size_t at = 0; at < bytes;) {
+            const size_t n = std::min(step, bytes - at);
+            std::memcpy(d + at, s + at, n);
+            at += n;
+            progress_beat();
+        }
+    };
+    const size_t last = first + count, common = std::min(std::min(active_bytes, parked_bytes), last);
+    for (size_t at = first; at < common;) {
+        const size_t n = std::min(block_bytes, common - at);
+        copy(scratch, active + (at - first), n);
+        if (!parked.visit(at, n, [&](uint8_t* p, size_t run, size_t pos) {
+                written = true;
+                copy(active + (pos - first), p, run);
+                copy(p, scratch + (pos - at), run);
+                return true;
+            })) return false;
+        at += n;
+    }
+    for (size_t at = std::max(first, common); at < last;) {
+        const size_t n = std::min(block_bytes, last - at);
+        if (!parked.visit(at, n, [&](uint8_t* p, size_t run, size_t pos) {
+                written = true;
+                if (active_bytes > parked_bytes) copy(p, active + (pos - first), run);
+                else copy(active + (pos - first), p, run);
+                return true;
+            })) return false;
+        at += n;
+    }
+    return true;
+}
+
 } // namespace strata::core

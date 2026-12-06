@@ -79,17 +79,92 @@ struct Pools {   // one K/V pool set of `pages` pages
     }
 };
 
+// QuantLab (12/06) the host copy in chunks (kv_chunks.hpp, KvHostTab) as layer.cpp places it: one pinned block per
+// chunk of cells (here the last chunk first, so no chunk follows its neighbour in memory), the device table of biased
+// bases for the kernels and the same values in host memory for the DMA copies.
+struct ChunkedHost {
+    k::KvHostPools first;                 // chunk 0's arrays: what the engine passes beside the table (presence only)
+    k::KvHostTab tab;                     // the device table
+    k::KvHostChunks hc;                   // its values in host memory
+    std::vector<unsigned long long> e;    // [chunk][array]
+    std::vector<uint8_t*> cpu;            // per chunk: its block as the CPU sees it
+    uint64_t row_bytes[k::kKvChunkArrays] = {}, sub[k::kKvChunkArrays] = {}, block_bytes = 0;
+    int shift = 0;
+    int64_t n_chunks = 0, rows = 0;       // rows per chunk
+    void alloc(int64_t pages, const k::QsaShapes& s, int fmt, int64_t chunk_cells) {
+        const uint64_t q4 = k::kv_q4_bytes_per_head((int) s.head_dim), sc = (uint64_t) (s.head_dim / 64) * 2;
+        if (fmt == k::kKvHybrid) { row_bytes[k::kKvcK] = (uint64_t) s.head_dim; row_bytes[k::kKvcV] = q4; row_bytes[k::kKvcKs] = sc; }
+        else if (fmt == k::kKvQ4) row_bytes[k::kKvcK] = row_bytes[k::kKvcV] = q4;
+        else if (fmt == k::kKvInt8) { row_bytes[k::kKvcK] = row_bytes[k::kKvcV] = (uint64_t) s.head_dim; row_bytes[k::kKvcKs] = row_bytes[k::kKvcVs] = sc; }
+        else row_bytes[k::kKvcK] = row_bytes[k::kKvcV] = (uint64_t) s.head_dim * 2;
+        rows = chunk_cells * s.n_head_kv;
+        while (((int64_t) 1 << shift) < rows) ++shift;
+        if (((int64_t) 1 << shift) != rows || chunk_cells % s.page_size != 0) {
+            std::fprintf(stderr, "a chunk of %lld cells is not whole pages with a power-of-two row count\n", (long long) chunk_cells);
+            std::exit(2);
+        }
+        for (int a = 0; a < k::kKvChunkArrays; ++a) {
+            sub[a] = block_bytes;
+            block_bytes += ((uint64_t) rows * row_bytes[a] + 255) / 256 * 256;
+        }
+        n_chunks = (pages * s.page_size + chunk_cells - 1) / chunk_cells;
+        e.assign((size_t) n_chunks * k::kKvChunkArrays, 0);
+        cpu.assign((size_t) n_chunks, nullptr);
+        for (int64_t c = n_chunks - 1; c >= 0; --c) {
+            void* h = nullptr;
+            void* d = nullptr;
+            ck(cudaHostAlloc(&h, (size_t) block_bytes + 64, cudaHostAllocMapped), "hostalloc (chunk)");
+            std::memset(h, 0, (size_t) block_bytes + 64);
+            ck(cudaHostGetDevicePointer(&d, h, 0), "devptr (chunk)");
+            cpu[(size_t) c] = (uint8_t*) h;
+            for (int a = 0; a < k::kKvChunkArrays; ++a)
+                if (row_bytes[a] != 0)
+                    e[(size_t) c * k::kKvChunkArrays + a] = (unsigned long long) (uintptr_t) d + sub[a] -
+                                                            ((unsigned long long) c << shift) * row_bytes[a];
+        }
+        unsigned long long* t = dalloc<unsigned long long>(e.size());
+        ck(cudaMemcpy(t, e.data(), e.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice), "chunk table");
+        tab.tab = t; tab.shift = shift;
+        hc.tab = e.data(); hc.shift = shift; hc.n_chunks = n_chunks;
+        const auto at0 = [&](int a) { return (uintptr_t) e[(size_t) a]; };   // chunk 0: its bias is 0
+        if (fmt == k::kKvHybrid) { first.k_q = (int8_t*) at0(k::kKvcK); first.k_scale = (uint16_t*) at0(k::kKvcKs); first.v_q4 = (uint8_t*) at0(k::kKvcV); }
+        else if (fmt == k::kKvQ4) { first.k_q4 = (uint8_t*) at0(k::kKvcK); first.v_q4 = (uint8_t*) at0(k::kKvcV); }
+        else if (fmt == k::kKvInt8) { first.k_q = (int8_t*) at0(k::kKvcK); first.v_q = (int8_t*) at0(k::kKvcV); first.k_scale = (uint16_t*) at0(k::kKvcKs); first.v_scale = (uint16_t*) at0(k::kKvcVs); }
+        else { first.k_pool = (uint16_t*) at0(k::kKvcK); first.v_pool = (uint16_t*) at0(k::kKvcV); }
+    }
+    // bytes [at, at + n) of array a's identity layout, read from the chunks by the CPU
+    void read(int a, uint64_t at, uint64_t n, uint8_t* out) const {
+        const uint64_t piece = (uint64_t) rows * row_bytes[a];
+        for (uint64_t done = 0; done < n;) {
+            const uint64_t off = at + done, c = off / piece, within = off % piece, len = std::min<uint64_t>(n - done, piece - within);
+            std::memcpy(out + done, cpu[(size_t) c] + sub[a] + within, (size_t) len);
+            done += len;
+        }
+    }
+};
+// The device array of a pool bundle that the chunk table calls `a` (kv_chunks.hpp's order), null if the format has none.
+const void* array_of(const k::KvHostPools& p, int fmt, int a) {
+    if (fmt == k::kKvHybrid) return a == k::kKvcK ? (const void*) p.k_q : a == k::kKvcV ? (const void*) p.v_q4 : a == k::kKvcKs ? (const void*) p.k_scale : nullptr;
+    if (fmt == k::kKvQ4) return a == k::kKvcK ? (const void*) p.k_q4 : a == k::kKvcV ? (const void*) p.v_q4 : nullptr;
+    if (fmt == k::kKvInt8) return a == k::kKvcK ? (const void*) p.k_q : a == k::kKvcV ? (const void*) p.v_q : a == k::kKvcKs ? (const void*) p.k_scale : (const void*) p.v_scale;
+    return a == k::kKvcK ? (const void*) p.k_pool : a == k::kKvcV ? (const void*) p.v_pool : nullptr;
+}
+
 void append(const Pools& pl, const int32_t* table, const int32_t* step, const float* kc, const float* vc,
-            const k::QsaShapes& s, int fmt, const k::KvHostPools* host) {
+            const k::QsaShapes& s, int fmt, const k::KvHostPools* host, const k::KvHostTab* hch = nullptr) {
     if (fmt == k::kKvHybrid) {   // exactly as qsa_layer: each half folded onto its own pool, host copy by halves
         const k::KvHostPools hk = host ? k::kv_hybrid_k_half(*host) : k::KvHostPools{},
                              hv = host ? k::kv_hybrid_v_half(*host) : k::KvHostPools{};
+        k::KvHostTab tk = hch ? *hch : k::KvHostTab{}, tv = tk;   // (the halves' arrays of the chunk table, as layer.cpp folds them)
+        tk.a_k = tk.a_v = k::kKvcK; tk.a_ks = tk.a_vs = k::kKvcKs;
+        tv.a_k = tv.a_v = k::kKvcV; tv.a_ks = tv.a_vs = k::kKvcVs;
         k::kv_append_q8_step(pl.p.k_q, pl.p.k_q, pl.p.k_scale, pl.p.k_scale, table, step, kc, kc, s, nullptr,
-                             host ? &hk : nullptr);
-        k::kv_append_q4_step(pl.p.v_q4, pl.p.v_q4, table, step, vc, vc, s, nullptr, host ? &hv : nullptr);
-    } else if (fmt == k::kKvQ4) k::kv_append_q4_step(pl.p.k_q4, pl.p.v_q4, table, step, kc, vc, s, nullptr, host);
-    else if (fmt == k::kKvInt8) k::kv_append_q8_step(pl.p.k_q, pl.p.v_q, pl.p.k_scale, pl.p.v_scale, table, step, kc, vc, s, nullptr, host);
-    else k::kv_append_step(pl.p.k_pool, pl.p.v_pool, table, step, kc, vc, s, nullptr, host);
+                             host ? &hk : nullptr, nullptr, hch ? &tk : nullptr);
+        k::kv_append_q4_step(pl.p.v_q4, pl.p.v_q4, table, step, vc, vc, s, nullptr, host ? &hv : nullptr, nullptr,
+                             hch ? &tv : nullptr);
+    } else if (fmt == k::kKvQ4) k::kv_append_q4_step(pl.p.k_q4, pl.p.v_q4, table, step, kc, vc, s, nullptr, host, nullptr, hch);
+    else if (fmt == k::kKvInt8) k::kv_append_q8_step(pl.p.k_q, pl.p.v_q, pl.p.k_scale, pl.p.v_scale, table, step, kc, vc, s, nullptr, host, nullptr, hch);
+    else k::kv_append_step(pl.p.k_pool, pl.p.v_pool, table, step, kc, vc, s, nullptr, host, nullptr, hch);
 }
 
 // A selection like qsa_block_topk's: ascending cells, whole blocks, the tail block's cells, and one partial block.
@@ -114,7 +189,7 @@ std::vector<int32_t> selection(int64_t n_kv, int64_t width, std::mt19937& rng) {
     return ids;
 }
 
-bool run(int fmt) {
+bool run(int fmt, int64_t chunk_cells = 0) {   // QuantLab (12/06) chunk_cells > 0: the host copy in chunks of that many cells
     const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
@@ -124,9 +199,14 @@ bool run(int fmt) {
     std::normal_distribution<float> nd(0.f, 1.f);
 
     Pools ref, slots, host;
+    ChunkedHost hostc;
     ref.alloc(n_blocks, s, fmt, false);
     slots.alloc(n_slots, s, fmt, false);
-    host.alloc(n_blocks, s, fmt, true);
+    if (chunk_cells > 0) hostc.alloc(n_blocks, s, fmt, chunk_cells);
+    else host.alloc(n_blocks, s, fmt, true);
+    const k::KvHostPools& hostp = chunk_cells > 0 ? hostc.first : host.p;
+    const k::KvHostTab* hch = chunk_cells > 0 ? &hostc.tab : nullptr;
+    const k::KvHostChunks* hcc = chunk_cells > 0 ? &hostc.hc : nullptr;
     int32_t* ident = dalloc<int32_t>(n_blocks);
     {
         std::vector<int32_t> t(n_blocks);
@@ -163,7 +243,7 @@ bool run(int fmt) {
         ck(cudaMemcpy(vc, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "v");
         ck(cudaMemcpy(step, st, sizeof(st), cudaMemcpyHostToDevice), "step");
         append(ref, ident, step, kc, vc, s, fmt, nullptr);
-        append(slots, m.page_table, step, kc, vc, s, fmt, &host.p);
+        append(slots, m.page_table, step, kc, vc, s, fmt, &hostp, hch);
         if (pos % 131 != 130 && pos != N - 1) continue;
         // a batch: n_q queries at the last n_q positions (as a verify window), each with its own selection
         const int n_q = 1 + (int) (rng() % NQ);
@@ -182,7 +262,7 @@ bool run(int fmt) {
         ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "steps");
         ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "q");
         k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, n_q, nullptr);
-        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
+        k::kv_stream_resolve(m, slots.attn(m.page_table), hostp, fmt, ids, steps, n_q, cap, s, nullptr, hch);
         k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, nullptr);
         ck(cudaDeviceSynchronize(), "batch");
         ck(cudaMemcpy(a.data(), out_ref, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "a");
@@ -218,7 +298,7 @@ bool run(int fmt) {
         ring.alloc(R, s, fmt, false);
         int32_t* rt = dalloc<int32_t>(n_blocks);
         k::kv_ring_table(rt, n_blocks, R, nullptr);
-        k::kv_ring_restore(ring.attn(rt), host.p, fmt, b0, b1, R, s, nullptr);
+        k::kv_ring_restore(ring.attn(rt), hostp, fmt, b0, b1, R, s, nullptr, hcc);
         const int64_t width = cap;
         std::vector<int32_t> hids((size_t) cap), hst = {(int32_t) (N - 1), (int32_t) N, (int32_t) (N / 4), (int32_t) width};
         for (int64_t i = 0; i < width; ++i) hids[i] = (int32_t) (N - width + i);   // the window's last cells
@@ -233,6 +313,63 @@ bool run(int fmt) {
         std::printf("  %s ring restore: %s\n", name, ok ? "identical" : "DIFFERS");
         if (!ok) ++bad;
     }
+    // QuantLab (12/06) 5. the host copy in chunks holds, byte for byte, the identity layout the resident pool has (the
+    //    appends' chunk lookup); and the two other host-side copies cut at the chunks' ends: a stage of every block
+    //    equals the resident pool, an unstage of blocks [u0, u1) from the resident pool lands on those bytes only.
+    if (chunk_cells > 0) {
+        const size_t rows_blk = (size_t) (H * s.page_size);
+        std::vector<uint8_t> dev, hst;
+        const auto pull = [&](const Pools& pl, int ar, size_t n) {
+            dev.resize(n);
+            ck(cudaMemcpy(dev.data(), array_of(pl.p, fmt, ar), n, cudaMemcpyDeviceToHost), "array");
+        };
+        int diff = 0;
+        for (int ar = 0; ar < k::kKvChunkArrays; ++ar) {
+            if (hostc.row_bytes[ar] == 0) continue;
+            const size_t n = (size_t) n_blocks * rows_blk * (size_t) hostc.row_bytes[ar];
+            pull(ref, ar, n);
+            hst.resize(n);
+            hostc.read(ar, 0, n, hst.data());
+            if (std::memcmp(dev.data(), hst.data(), n) != 0) ++diff;
+        }
+        std::printf("  %s chunked host copy against the resident pool: %s\n", name, diff ? "DIFFERS" : "identical");
+        if (diff) ++bad;
+
+        Pools stg;
+        stg.alloc(n_blocks, s, fmt, false);
+        k::kv_stage_from_host(stg.attn(ident), hostc.first, fmt, n_blocks, s, nullptr, hcc);
+        ck(cudaDeviceSynchronize(), "stage");
+        diff = 0;
+        for (int ar = 0; ar < k::kKvChunkArrays; ++ar) {
+            if (hostc.row_bytes[ar] == 0) continue;
+            const size_t n = (size_t) n_blocks * rows_blk * (size_t) hostc.row_bytes[ar];
+            pull(stg, ar, n);
+            hst.resize(n);
+            hostc.read(ar, 0, n, hst.data());
+            if (std::memcmp(dev.data(), hst.data(), n) != 0) ++diff;
+        }
+        std::printf("  %s stage from the chunked host copy: %s\n", name, diff ? "DIFFERS" : "identical");
+        if (diff) ++bad;
+
+        ChunkedHost back;
+        back.alloc(n_blocks, s, fmt, chunk_cells);
+        const int64_t u0 = 300, u1 = n_blocks - 77;   // (neither is a chunk's end)
+        k::kv_unstage_to_host(ref.attn(ident), back.first, fmt, u0, u1, s, nullptr, &back.hc);
+        ck(cudaDeviceSynchronize(), "unstage");
+        diff = 0;
+        for (int ar = 0; ar < k::kKvChunkArrays; ++ar) {
+            if (back.row_bytes[ar] == 0) continue;
+            const size_t len = rows_blk * (size_t) back.row_bytes[ar], n = (size_t) n_blocks * len;
+            pull(ref, ar, n);
+            hst.resize(n);
+            back.read(ar, 0, n, hst.data());
+            if (std::memcmp(dev.data() + (size_t) u0 * len, hst.data() + (size_t) u0 * len, (size_t) (u1 - u0) * len) != 0) ++diff;
+            for (size_t i = 0; i < (size_t) u0 * len; ++i) if (hst[i] != 0) { ++diff; break; }
+            for (size_t i = (size_t) u1 * len; i < n; ++i) if (hst[i] != 0) { ++diff; break; }
+        }
+        std::printf("  %s unstage to a chunked host copy: %s\n", name, diff ? "DIFFERS" : "identical");
+        if (diff) ++bad;
+    }
     return bad == 0;
 }
 }  // namespace
@@ -241,6 +378,12 @@ int main() {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
     if (!a || !b || !c || !d) ++g_fail;
+    // QuantLab (12/06): the same with the host copy in chunks (KV_HOST_CHUNK_CELLS cells a chunk; 1024: 40 chunks)
+    int64_t cc = 1024;
+    if (const char* v = std::getenv("KV_HOST_CHUNK_CELLS"); v != nullptr && std::atoll(v) > 0) cc = std::atoll(v);
+    std::printf("kv_stream_parity: the host copy in chunks of %lld cells\n", (long long) cc);
+    const bool e = run(k::kKvInt8, cc), f = run(k::kKvF16, cc), g = run(k::kKvQ4, cc), h = run(k::kKvHybrid, cc);
+    if (!e || !f || !g || !h) ++g_fail;
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

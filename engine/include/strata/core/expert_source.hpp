@@ -1042,7 +1042,11 @@ public:
     // past its start-up size).  Only places change; every expert's bytes are the files'.  Off by default.
     /// `usage`: the decayed routing count (n_layers x n_expert; null: the copy's order), `host_res`: >= 0 = in VRAM.
     /// `idle`: between requests.  Returns whether the table changed.
-    bool ql_el_tick(const float* usage, const int32_t* host_res, bool idle);
+    /// QuantLab (12/06) `ask_bytes` (the dynamic host K/V, generate.cpp hkv_ensure): not 0 - the give-back runs now, for
+    /// this many bytes, without the wait for LOW_S of short RAM (same thread, same conditions; nothing else changes).
+    bool ql_el_tick(const float* usage, const int32_t* host_res, bool idle, uint64_t ask_bytes = 0);
+    /// QuantLab (12/06): pages a give-back queued are still going back to the system (the worker's decommit).
+    bool ql_el_giving() const { return el_decommit_jobs_.load() != 0; }
     /// QuantLab (11/29) STRATA_QL_DYN_FLEX=1: before a prompt that lends the prompt path its slots (a chunked read of
     /// STRATA_QL_DYN_FLEX_PROMPT tokens or more, default 8192), the ring gives its RAM back first, so the prompt's buffers
     /// find it; it grows again between requests.  Nothing when off.

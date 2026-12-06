@@ -6605,7 +6605,7 @@ bool FileExpertSource::el_verify(size_t index) {
     return ok;
 }
 
-bool FileExpertSource::ql_el_tick(const float* usage, const int32_t* host_res, bool idle) {
+bool FileExpertSource::ql_el_tick(const float* usage, const int32_t* host_res, bool idle, uint64_t ask_bytes) {
     dyn_flex_tick(idle);   // QuantLab (11/29) STRATA_QL_DYN_FLEX: the ring first (it needs no RAM_ELASTIC)
     if (!el_tried_) el_start();
     if (!el_on_) return false;
@@ -6617,7 +6617,8 @@ bool FileExpertSource::ql_el_tick(const float* usage, const int32_t* host_res, b
         done_any = !el_done_.empty();
     }
     const int64_t ls = el_low_since_.load(), hs = el_high_since_.load();
-    const bool low = ls != 0 && now - ls >= c.low_ms && el_decommit_jobs_.load() == 0;
+    // (QuantLab 12/06: or asked for now - `ask_bytes`, the K/V's RAM copy needs a chunk the system is short of)
+    const bool low = (ask_bytes != 0 || (ls != 0 && now - ls >= c.low_ms)) && el_decommit_jobs_.load() == 0;
     const bool high = !low && hs != 0 && now - hs >= c.high_ms && now - el_last_release_ >= c.cool_ms && !el_dead_.empty() &&
                       el_reads_inflight_ == 0 && usage != nullptr;
     // QuantLab (11/16) plan B: between requests, with the RAM plentiful and no page work or read in flight, the registration
@@ -6635,7 +6636,7 @@ bool FileExpertSource::ql_el_tick(const float* usage, const int32_t* host_res, b
         std::lock_guard<std::mutex> lk(ram_mu_);
         if (!ram_jobs_.empty()) return false;
     }
-    const char* when = idle ? " (between requests)" : "";
+    const char* when = ask_bytes != 0 ? " (asked by the K/V's RAM copy)" : idle ? " (between requests)" : "";
     bool changed = false;
     std::vector<std::pair<uint64_t, uint64_t>> runs;
     if (done_any) {   // the reads that have landed take their places, unless the GPU or the copy has the expert now
@@ -6694,7 +6695,7 @@ bool FileExpertSource::ql_el_tick(const float* usage, const int32_t* host_res, b
     }
     if (low) {   // the least used experts of the pageable part go back to the files (one in VRAM as well first)
         const double avail = (double) el_avail_.load() / kElGiB;
-        const double want = std::min(c.step_gib, std::max(c.target_gib - avail, 0.0625));
+        const double want = ask_bytes != 0 ? (double) ask_bytes / kElGiB : std::min(c.step_gib, std::max(c.target_gib - avail, 0.0625));
         const uint64_t need = (uint64_t) (want * kElGiB);
         if (el_unpin_ && complement_pin_limit_ > 0) {   // plan B: too little outside the registration - make it shorter
             uint64_t givable = 0;
@@ -6752,14 +6753,14 @@ bool FileExpertSource::ql_el_tick(const float* usage, const int32_t* host_res, b
         }
         el_released_ += n;
         el_last_release_ = now;
-        el_low_since_.store(now);   // another LOW_S of short RAM before the next give-back
+        if (ask_bytes == 0 || ls != 0) el_low_since_.store(now);   // another LOW_S of short RAM before the next give-back
         el_high_since_.store(0);
         changed = changed || n > 0;
         static bool said_empty = false;
         if (n == 0 && said_empty) {}
         else std::fprintf(stderr, "strata ql ram elastic: %s%s available %.2f GiB (commit %.2f) for %.1f s: %lld experts (%.2f GiB, %lld of "
                              "them in VRAM too) go back to the files; the copy holds %.2f -> %.2f GiB (%.2f at the start)\n",
-                     el_clock().c_str(), when, avail, (double) el_commit_.load() / kElGiB, (double) (now - ls) / 1000.0,
+                     el_clock().c_str(), when, avail, (double) el_commit_.load() / kElGiB, ls != 0 ? (double) (now - ls) / 1000.0 : 0.0,
                      (long long) n, (double) got / kElGiB, (long long) n_vram, (double) before / kElGiB, (double) el_live_ / kElGiB,
                      (double) el_start_live_ / kElGiB);
         if (n == 0) said_empty = true;

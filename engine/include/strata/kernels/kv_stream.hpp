@@ -62,6 +62,16 @@ inline KvHostPools kv_hybrid_v_half(const KvHostPools& h) {
     return r;
 }
 
+/// QuantLab (12/06) a host copy in chunks (kv_chunks.hpp, KvHostTab) as the host-side copies below see it: the chunk
+/// table's values in HOST memory - `tab[chunk * kKvChunkArrays + array]`, the device table's biased bases (0: the chunk
+/// is not placed) - with 1 << shift rows a chunk.  Null `tab`: the flat host copy, as before.  The KvHostPools passed
+/// beside it then names chunk 0's arrays (the presence checks) and is not used as a base.
+struct KvHostChunks {
+    const unsigned long long* tab = nullptr;
+    int shift = 0;
+    int64_t n_chunks = 0;
+};
+
 /// The residency map of a streamed layer, all device memory at fixed addresses (the graphs bake them in).
 struct KvStreamMap {
     int32_t* page_table = nullptr;  ///< (n_blocks,) block -> slot, or -1
@@ -85,9 +95,10 @@ void kv_stream_reset(const KvStreamMap& m, void* stream);
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).
+/// QuantLab (12/06) `hch`: the host copy's chunk table (null or empty: the flat host copy and the copy kernel it had).
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
-                       void* stream);
+                       void* stream, const KvHostTab* hch = nullptr);
 
 /// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxGroups distinct streamed slots in
 /// one resolve launch (`grid = ng`) and one copy launch (`grid = (copy_x, ng)`). Every group in `g` MUST name a
@@ -97,6 +108,7 @@ struct KvResolveGroups {
     KvStreamMap  map[kKvResolveMaxGroups] = {};
     QsaAttnPools slots[kKvResolveMaxGroups] = {};
     KvHostPools  host[kKvResolveMaxGroups] = {};
+    KvHostTab    htab[kKvResolveMaxGroups] = {};   ///< QuantLab (12/06): each group's host chunk table (empty: flat)
     int fmt[kKvResolveMaxGroups] = {};
     int first[kKvResolveMaxGroups] = {};
     int ntok[kKvResolveMaxGroups] = {};
@@ -111,19 +123,21 @@ void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void*
 
 /// Copy blocks [b0, b1) of the host copy into the pool pages `page_table` names (host-side table `phys(b)`
 /// computed as `b % n_slots`: the ring restore). Not capturable.
+/// QuantLab (12/06) `hc` (here and in the two copies below): a host copy in chunks - the copies are then cut at the
+/// chunks' ends too (a chunk holds whole blocks).  Every chunk of the range must be placed.
 void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
-                     int64_t n_slots, const QsaShapes& s, void* stream);
+                     int64_t n_slots, const QsaShapes& s, void* stream, const KvHostChunks* hc = nullptr);
 
 /// Copy the first `n_blocks` blocks of the host copy into a fully resident (identity-layout) pool: the prompt
 /// path's staging of one layer. Not capturable (DMA).
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream);
+                        const QsaShapes& s, void* stream, const KvHostChunks* hc = nullptr);
 
 /// #579 #613 (HIP A/B, STRATA_KV_HOST_DMA=1): the reverse of kv_stage_from_host for blocks [b0, b1) - the staging
 /// pool's blocks into the host copy, by DMA, so the prompt path's append need not write host memory from a kernel.
 /// Not capturable.
 void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
-                        const QsaShapes& s, void* stream);
+                        const QsaShapes& s, void* stream, const KvHostChunks* hc = nullptr);
 
 struct KvStreamCounters {
     uint64_t misses = 0, lookups = 0, calls = 0;

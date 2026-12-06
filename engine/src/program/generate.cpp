@@ -8815,6 +8815,18 @@ int main(int argc, char** argv) {
 #endif
             strata::core::ExpertCache::set_vmm(on);
         }
+        // QuantLab (12/06, the user via the manager): the dynamic host K/V (hkv_start / hkv_ensure / hkv_trim below).  With
+        // KV streaming (--kv-resident) the K/V's copy in pinned RAM is a table of chunks (layer.cpp), so that the chunks no
+        // conversation reaches yet can go back to the system: one GPU, no batch slots (they carve their own K/V), no peer
+        // device.  Elsewhere, and with STRATA_QL_KV_HOST_DYN=0, it is the one flat allocation it was.
+        {
+            const char* hv = std::getenv("STRATA_QL_KV_HOST_DYN");
+            bool host_dyn = o.kv_resident > 0 && !multi_gpu && o.batch == 0 && o.peer_device < 0 && !(hv != nullptr && hv[0] == '0');
+#if defined(STRATA_GPU_METAL)
+            host_dyn = false;   // (no pinned host copy there)
+#endif
+            strata::core::qsa_set_kv_host_chunked(host_dyn);
+        }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
@@ -8828,6 +8840,16 @@ int main(int argc, char** argv) {
                                  "%.2f GiB of pinned RAM\n",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // QuantLab (12/06): the RAM copy's form
+            if (strata::core::qsa_kv_host_chunk_cells() > 0)
+                std::fprintf(stderr, "strata generate: QuantLab: the K/V's RAM copy is in chunks of %lld cells (the dynamic host "
+                                     "K/V: the chunks past the conversations' cells go back to the system once the load is "
+                                     "over; STRATA_QL_KV_HOST_DYN=0: off)\n",
+                             (long long) strata::core::qsa_kv_host_chunk_cells());
+            else
+                std::fprintf(stderr, "strata generate: QuantLab: the K/V's RAM copy is one flat allocation (the dynamic host K/V "
+                                     "is off: a layer split, batch slots, a peer device, or STRATA_QL_KV_HOST_DYN=0)\n");
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -12749,6 +12771,183 @@ int main(int argc, char** argv) {
         // stalled at top_cap; a prompt read then halves its chunk down to 256 until the pressure eases.
         int64_t top_cap_vpr = 0;
     } kvg;
+    // ---- QuantLab (12/06, the user via the manager): the dynamic host K/V.  With KV streaming (--kv-resident) the K/V's
+    // copy in pinned RAM was one allocation for every cell of --max-context, whatever a conversation's length (1M cells:
+    // 9.00 GiB with the drafter's).  As a table of chunks (layer.cpp, qsa_set_kv_host_chunked) the start still pins all
+    // of it, in the order it always did - the expert copy's registration and STRATA_QL_RAM_ELASTIC find the RAM they
+    // found before - and then gives back the chunks no conversation reaches yet (hkv_start).  A request places the chunks
+    // its cells need before anything of it is done (hkv_ensure: refused alone when the RAM is not there), a decode window
+    // the ones it is about to write (the answer ends as at the context's end when it cannot), and a request that needs
+    // far fewer gives the rest back (hkv_trim).  Separate from the elastic K/V above (kvg: the VRAM side, never on with
+    // --kv-resident).  The placed cells' bytes and addresses never change: every kernel reads the table, and chunk 0 -
+    // whose arrays the states' pointers are - never goes.
+    struct HostKv {
+        bool on = false;
+        int64_t cells = 0, full = 0;      // what every RAM copy holds now; with every chunk placed
+        int64_t chunk = 0, ahead = 0;     // cells a chunk; the next chunk is placed this many cells before it is needed
+        int64_t soft_cells = -1;          // a chunk placed ahead of need was refused at this size: not again until needed
+        Clock::time_point soft_again{};   // ... or this time has come
+        int64_t asked_cells = -1;         // the elastic RAM copy was asked to give at this size (ahead of need: once for a size)
+        int64_t grows = 0, trims = 0, refused = 0, asked = 0;
+        double grow_ms = 0, grow_ms_max = 0, trim_ms = 0;
+        uint64_t start_bytes = 0;         // pinned at start, before the first give-back
+        // the page-locked RAM the prompt path took after its init goes back (Prefill::release_lazy_page_locked; set where the serve
+        // path's Prefill is): the bytes
+        std::function<uint64_t()> lazy_back;
+        int64_t lazy_n = 0;
+        uint64_t lazy_bytes = 0;
+    } hkv;
+    // the cells past a window's own that the drafter may write (mtp.cpp: its ring is the window + 4 * max_t + 64), and the
+    // margin past a prompt that holds its first window too
+    auto hkv_reach = [&]() -> int64_t { return 64 + 4 * (int64_t) mtp.max_t(); };
+    auto hkv_margin = [&]() -> int64_t { return 256 + hkv_reach() + (int64_t) o.spec; };
+    // Once, when the load is over (everything that sizes itself by the RAM it finds has done so): the chunks past `keep`
+    // cells go back.  Nothing runs on the device and no park reads the copy (D3).
+    auto hkv_start = [&](int64_t keep) {
+        if (hkv.on) return;
+        hkv.chunk = strata::core::qsa_kv_host_chunk_cells();
+        if (hkv.chunk <= 0) return;   // the flat copy, or no copy
+        hkv.on = true;
+        hkv.ahead = std::min<int64_t>(8192, hkv.chunk / 8);
+        hkv.full = strata::core::qsa_kv_host_cells();   // every chunk is placed at start
+        hkv.start_bytes = strata::core::qsa_kv_host_placed_bytes();
+        strata::core::conversation_park_join();
+        (void) cudaDeviceSynchronize();
+        const Clock::time_point t0 = Clock::now();
+        const uint64_t back = strata::core::qsa_kv_host_shrink(std::min<int64_t>(hkv.full, std::max<int64_t>(0, keep) + hkv.ahead));
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        hkv.cells = strata::core::qsa_kv_host_cells();
+        std::fprintf(stderr, "strata: QuantLab: the dynamic host K/V: %.2f of the %.2f GiB pinned for the K/V's RAM copy went "
+                             "back to the system in %.0f ms; %.2f GiB stay (%lld of %lld cells, in chunks of %lld); a longer "
+                             "conversation takes its chunks as it grows\n",
+                     (double) back / 1073741824.0, (double) hkv.start_bytes / 1073741824.0, ms,
+                     (double) strata::core::qsa_kv_host_placed_bytes() / 1073741824.0, (long long) hkv.cells,
+                     (long long) hkv.full, (long long) hkv.chunk);
+    };
+    // `cells` are placed in every RAM copy, and the next chunk `ahead` cells before it is needed (D4).  The K/V takes its
+    // RAM itself (D5); the elastic RAM copy is asked to give some back - `give`, after `quiesce`, from this thread - only
+    // when the system is short of it: less available than the chunks take and 1 GiB (the copy's own LOW line), or an
+    // allocation the driver refused, which is then tried once more.  False: the cells are not there (all or nothing: every
+    // copy holds what it held).  A chunk that was only due ahead of need and could not be placed is not a failure.
+    auto hkv_ensure = [&](int64_t cells, const std::function<void()>& quiesce,
+                          const std::function<bool(uint64_t)>& give) -> bool {
+        if (!hkv.on) return true;
+        cells = std::min(cells, hkv.full);
+        if (cells + hkv.ahead <= hkv.cells || hkv.cells >= hkv.full) return true;
+        const bool must = cells > hkv.cells;
+        if (!must && hkv.soft_cells == hkv.cells && Clock::now() < hkv.soft_again) return true;
+        const int64_t want = std::min(hkv.full, cells + hkv.ahead);
+        const uint64_t need = strata::core::qsa_kv_host_need(want);
+        const Clock::time_point t0 = Clock::now();
+        bool asked = false, gave = false;
+        // (a chunk that is only due ahead of need asks once for a size: a refusal that stays - the driver's own limit, not
+        // the RAM - must not take the experts' RAM copy apart piece by piece while the answer nears the chunk's end)
+        auto ask = [&] {
+            asked = true;
+            if (!give || (!must && hkv.asked_cells == hkv.cells)) return;
+            hkv.asked_cells = hkv.cells;
+            quiesce();
+            gave = give(need);
+            if (gave) ++hkv.asked;
+        };
+        // The K/V before the page-locked RAM the prompt path takes after its init (hkv.lazy_back): the layer-major walk keeps its
+        // residual rows between prompts (0.5-0.7 GiB after a 126K-token prompt) and the upload ring its slots (4 x 46 MiB there).
+        // Windows page-locks only so much for a process, and a start whose experts' RAM copy takes all of it leaves next to nothing
+        // (12/06: the last 64 MiB block of 7.31 GiB was the one refused).  With the flat copy the K/V was page-locked before these,
+        // which were refused then; taken while this copy was short they stand in a chunk's way - at the far end of a long context of
+        // all places.  So they go back first: before the elastic RAM copy is asked for anything when the system is short (the experts
+        // in RAM serve the decode, these only the next long prompt), and when the driver refused a chunk, which is then tried again
+        // without them.  The prompt path asks for them again when it next needs them, and does without where it gets none, as before.
+        uint64_t lazy = 0;
+        const auto short_of = [&] {
+            const auto mem = strata::core::sample_host_memory();
+            return mem && mem->available < need + (1ull << 30);
+        };
+        if (short_of()) {
+            if (hkv.lazy_back) lazy = hkv.lazy_back();
+            if (lazy == 0 || short_of()) ask();
+        }
+        uint64_t got = 0;   // the most a refused try had placed before its refusal: what could be pinned then
+        const auto grow = [&](int64_t to) {
+            if (strata::core::qsa_kv_host_grow(to)) return true;
+            got = std::max(got, strata::core::qsa_kv_host_refused_after());
+            return false;
+        };
+        bool ok = grow(want);
+        if (!ok && lazy == 0 && hkv.lazy_back) {
+            lazy = hkv.lazy_back();
+            if (lazy > 0) ok = grow(want);
+        }
+        if (!ok && !asked) {
+            ask();
+            ok = grow(want);
+        }
+        if (!ok && must && want > cells) ok = grow(cells);   // without the chunk ahead
+        if (lazy > 0) {
+            ++hkv.lazy_n;
+            hkv.lazy_bytes += lazy;
+            std::fprintf(stderr, "strata: QuantLab: the dynamic host K/V: %.2f GiB of page-locked RAM the prompt path held (its layer-major "
+                                 "rows, its upload slots) went back for the K/V's RAM copy; the prompt path asks for them again when it next "
+                                 "needs them\n", (double) lazy / 1073741824.0);
+        }
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (ok) {
+            const int64_t was = hkv.cells;
+            hkv.cells = strata::core::qsa_kv_host_cells();
+            hkv.soft_cells = -1;
+            hkv.asked_cells = -1;
+            ++hkv.grows;
+            hkv.grow_ms += ms;
+            hkv.grow_ms_max = std::max(hkv.grow_ms_max, ms);
+            std::fprintf(stderr, "strata: QuantLab: the dynamic host K/V grew from %lld to %lld cells in %.0f ms (%.2f GiB pinned "
+                                 "now)%s\n", (long long) was, (long long) hkv.cells, ms,
+                         (double) strata::core::qsa_kv_host_placed_bytes() / 1073741824.0,
+                         gave ? "; the elastic RAM copy gave RAM back for it" : "");
+            return true;
+        }
+        ++hkv.refused;
+        if (!must) {
+            if (hkv.soft_cells != hkv.cells)   // (said once for a size)
+                std::fprintf(stderr, "strata: QuantLab: the dynamic host K/V: the next chunk (%.2f GiB) could not be pinned ahead of "
+                                     "need (%.0f ms); %lld cells are placed, it is tried again when they run out\n",
+                             (double) need / 1073741824.0, ms, (long long) hkv.cells);
+            hkv.soft_cells = hkv.cells;
+            hkv.soft_again = Clock::now() + std::chrono::seconds(10);
+            return true;
+        }
+        {
+            const auto mem = strata::core::sample_host_memory();
+            std::fprintf(stderr, "strata: QuantLab: the dynamic host K/V cannot grow from %lld to %lld cells: %.2f GiB more pinned RAM "
+                                 "was refused (%.0f ms%s); %.2f GiB of it could be pinned before the refusal, with %.2f GiB of RAM "
+                                 "available now\n", (long long) hkv.cells, (long long) cells, (double) need / 1073741824.0, ms,
+                         asked && give ? (gave ? "; the elastic RAM copy gave what it could" : "; the elastic RAM copy had nothing to give") : "",
+                         (double) got / 1073741824.0, mem ? (double) mem->available / 1073741824.0 : -1.0);
+        }
+        return false;
+    };
+    // A request that needs far fewer cells than the copies hold: the chunks past them go back (D3: `quiesce`, the park
+    // joined, the table's entries cleared and the device synchronized before a block is freed - qsa_kv_host_shrink).
+    // As kvg_trim: only when two chunks or more would go, so a conversation near a chunk's end does not move one back and
+    // forth.  `hold`: the cells kept whatever this request needs (STRATA_KV_GROW_HOLD=1: the longest parked conversation).
+    auto hkv_trim = [&](int64_t cells, int64_t hold, const std::function<void()>& quiesce) {
+        if (!hkv.on) return;
+        const int64_t want = std::min(hkv.full, std::max(cells, hold) + hkv.ahead);
+        const int64_t target = std::min(hkv.full, (want + hkv.chunk - 1) / hkv.chunk * hkv.chunk);
+        if (hkv.cells < target + 2 * hkv.chunk) return;
+        quiesce();
+        strata::core::conversation_park_join();
+        const Clock::time_point t0 = Clock::now();
+        const uint64_t back = strata::core::qsa_kv_host_shrink(target);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        hkv.cells = strata::core::qsa_kv_host_cells();
+        hkv.soft_cells = -1;
+        hkv.asked_cells = -1;
+        ++hkv.trims;
+        hkv.trim_ms += ms;
+        std::fprintf(stderr, "strata: QuantLab: the dynamic host K/V gave %.2f GiB back to the system in %.0f ms: %lld cells stay "
+                             "(%.2f GiB pinned)\n", (double) back / 1073741824.0, ms, (long long) hkv.cells,
+                     (double) strata::core::qsa_kv_host_placed_bytes() / 1073741824.0);
+    };
     // Pools made elastic at session init map only their first cells, so they grow whenever the session is elastic: a
     // cache that cannot give slots (no VMM range, residency table or expert source, or a top at or under the floor)
     // only means the K/V grows from new VRAM (kv_grow_rules.hpp).  Before, such a start left the pools at their first
@@ -18336,6 +18535,20 @@ int main(int argc, char** argv) {
                 cudaDeviceSynchronize();
             }
         };
+        // QuantLab (12/06): the dynamic host K/V's `give` (hkv_ensure): the system is short of the RAM a chunk needs, so the
+        // elastic RAM copy (STRATA_QL_RAM_ELASTIC) is asked to give that much back - from this thread, where ql_el_tick
+        // runs, under its conditions (hkv_ensure's quiesce has landed everything first) - and the pages it queued are waited
+        // for with no lock held, 2 s at most (D5).  False: the copy is not elastic here, or had nothing to give now.
+        auto hkv_give = [&](uint64_t bytes) -> bool {
+            if (!ql_ram_elastic_env() || !pending.empty() || (ajob && astate != AState::Idle) || srcp != &src ||
+                !src.complement_ready() || multi_gpu || peer.valid() || remote_opt || o.batch != 0)
+                return false;
+            const bool gave = src.ql_el_tick(drive.d.usage.empty() ? nullptr : drive.d.usage.data(), host_res.data(), false, bytes);
+            const Clock::time_point t0 = Clock::now();
+            while (src.ql_el_giving() && Clock::now() - t0 < std::chrono::seconds(2))
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return gave;
+        };
         // --pipeline-windows 2: the loop has drained (nothing in flight on either card): what waits for a gap goes now,
         // and the round in flight goes on unfenced (a_pl_idle unset) from the next tick, the next request's drain.  The
         // job's work is the host's alone, so the wait for it ends.
@@ -18853,6 +19066,33 @@ int main(int argc, char** argv) {
         }
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
+        // QuantLab (12/06): a chunk of the K/V's RAM copy comes before the page-locked RAM the prompt path takes after its init (hkv_ensure)
+        hkv.lazy_back = [&]() -> uint64_t { return sp.release_lazy_page_locked(); };
+        // QuantLab (12/06): the layer-major walk's rows as the flat copy's start leaves them.  Upstream's walk keeps its residual rows in
+        // page-locked RAM and reads on the chunk walk where it gets none.  A start whose experts' copy took all the page-locked RAM
+        // Windows gives a process leaves it none - with the flat copy for good.  The RAM the chunks give back below would hand the walk
+        // its rows again and move long prompts onto it: on the 12 GB card of 12/06, 126K tokens read at 1948-2628 tok/s that way (nine reads) and at
+        // 3055 on the chunk walk the flat copy's start leaves them on.  So what this start finds now, with the whole K/V still placed,
+        // stays: no rows where the start's own test above found none (pf_lm_takeover), or where 8192 tokens' rows - the small-card
+        // rule's target, that test's size - are refused now (the branches that did not run the test).
+        bool hkv_rows_off = pf_lm_takeover;
+        if (!hkv_rows_off && strata::core::qsa_kv_host_chunk_cells() > 0) {
+            void* h = nullptr;
+            if (strata::prefill::Prefill::test_lm_rows_refused() ||
+                cudaHostAlloc(&h, (size_t) strata::prefill::Prefill::layer_major_rows_bytes(8192), cudaHostAllocDefault) != cudaSuccess) {
+                (void) cudaGetLastError();
+                hkv_rows_off = true;
+            } else {
+                (void) cudaFreeHost(h);
+            }
+        }
+        hkv_start(0);   // QuantLab (12/06): the dynamic host K/V gives back the chunks no conversation reaches yet
+        if (hkv.on && hkv_rows_off) {
+            strata::prefill::Prefill::set_lm_rows_refused(true);
+            std::fprintf(stderr, "strata: QuantLab: the dynamic host K/V: this start found no page-locked RAM for the layer-major walk's rows "
+                                 "with the whole K/V placed, so the walk goes without them as with the flat copy (the RAM the chunks gave "
+                                 "back does not move a prompt onto another walk)\n");
+        }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         // integrated gfx11 (kfd_quiet.hpp, LOAD): one staged copy each way on the null stream (the stream of the lent refill and of
         // the cache's blocking fills), from and into pageable memory, so that the runtime makes its staging buffer and copy path now,
@@ -21434,6 +21674,12 @@ int main(int argc, char** argv) {
                             }
                         }
                         // the elastic K/V (--kv-grow) maps only the cells it has grown to: make room for the file's cells
+                        // QuantLab (12/06): the dynamic host K/V the same way - the RAM copy's chunks for the file's cells
+                        if (!hkv_ensure((int64_t) layout.live.ids.size() + hkv_margin(), adapt_quiesce, hkv_give)) {
+                            file.close();
+                            refuse("not enough memory: the K/V's RAM copy cannot grow to the saved conversation", strata::core::SessionError::memory);
+                            continue;
+                        }
                         if (!kvg_ensure((int64_t) layout.live.ids.size() + 256, adapt_quiesce)) {
                             file.close();
                             refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
@@ -21575,6 +21821,11 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     // the elastic K/V (--kv-grow) maps only the cells it has grown to: make room for the file's cells
+                    // QuantLab (12/06): the dynamic host K/V the same way - the RAM copy's chunks for the file's cells
+                    if (!hkv_ensure((int64_t) image.live.ids.size() + hkv_margin(), adapt_quiesce, hkv_give)) {
+                        refuse("not enough memory: the K/V's RAM copy cannot grow to the saved conversation", strata::core::SessionError::memory);
+                        continue;
+                    }
                     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
                         refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
                         continue;
@@ -21931,6 +22182,16 @@ int main(int argc, char** argv) {
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
+            // QuantLab (12/06): the dynamic host K/V - this prompt's cells and its first window's are placed in the RAM copy
+            // before anything of the request is done.  When they cannot be, this request alone is refused: the session, the
+            // parked conversations and the engine stay as they are.
+            if (hkv.on && !hkv_ensure(n + hkv_margin(), adapt_quiesce, hkv_give)) {
+                std::printf("ERR not enough memory for this prompt: the K/V's RAM copy cannot grow to its %lld tokens (%lld cells "
+                            "are placed); the engine keeps running - free some RAM or use a shorter conversation\n",
+                            (long long) n, (long long) hkv.cells);
+                std::fflush(stdout);
+                continue;
+            }
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
             std::array<uint64_t, 3> compact_before{}, full_before{};
@@ -22491,6 +22752,19 @@ int main(int argc, char** argv) {
                     err.clear();
                 }
             }
+            // QuantLab (12/06): the dynamic host K/V - a parked conversation is restored whole, and it may be longer than this
+            // prompt.  When the RAM copy cannot grow to it, the snapshot goes back to the cache and the prompt is read again
+            // (as #2409 above; the prompt's own cells are placed already)
+            if (incoming && hkv.on && !hkv_ensure((int64_t) incoming->live.ids.size() + hkv_margin(), kv_quiesce, hkv_give)) {
+                std::fprintf(stderr, "strata serve: conversation cache: skip restore (the K/V's RAM copy cannot grow to the parked "
+                                     "conversation's %zu tokens: not enough memory); rereading the prompt\n",
+                             incoming->live.ids.size());
+                auto retry = std::move(*incoming);
+                incoming.reset();
+                if (!conversations.put(std::move(retry)))
+                    std::fprintf(stderr, "strata serve: conversation cache: could not return the skipped snapshot\n");
+                err.clear();
+            }
             // Preserve the outgoing branch before any checkpoint rewind, reset,
             // or incoming restore overwrites the positional state it requires.
             // pin=N: this request resumes exactly at the pinned shared prefix of the conversation the session holds
@@ -22887,6 +23161,12 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     return 1;
                 }
+            }
+            // QuantLab (12/06): the dynamic host K/V the same way - the RAM copy's chunks far past this request's cells go back
+            // to the system (the outgoing session is parked, a parked one restored: nothing past this prompt is anyone's)
+            if (hkv.on) {
+                static const bool hkv_hold = [] { const char* v = std::getenv("STRATA_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
+                hkv_trim(n + hkv_margin(), hkv_hold ? conversations.longest_tokens() + hkv_margin() : 0, kv_quiesce);
             }
             // QuantLab (11/18): the VRAM pressure at a request's start: a step down at once when VRAM is short, a step
             // back once it has stayed free
@@ -26143,6 +26423,15 @@ int main(int argc, char** argv) {
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
+                // QuantLab (12/06): the dynamic host K/V - the cells this window writes, and the drafter's beyond them, are
+                // placed in the RAM copy before the window is built (the next chunk a little before it is needed).  A copy
+                // that cannot grow ends the answer here as the context's end above does (finish "length"): nothing of this
+                // window has run, the conversation stays whole
+                if (hkv.on && p + T + hkv_reach() + hkv.ahead > hkv.cells && !hkv_ensure(p + T + hkv_reach(), adapt_quiesce, hkv_give)) {
+                    std::fprintf(stderr, "strata serve: the K/V's RAM copy cannot grow past %lld cells (not enough memory): the "
+                                         "answer ends here, as at the context's end\n", (long long) hkv.cells);
+                    break;
+                }
                 window[0] = x;
                 for (int i = 1; i < T_mtp; ++i)
                     window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
@@ -27272,6 +27561,9 @@ int main(int argc, char** argv) {
                             if (cst != nullptr && cst->kv_chunked >= 0)
                                 hash_ok = hash_ok && strata::core::qsa_kv_chunk_visit(*cst, part, off, (uint64_t) ((e - a) * per_cell),
                                     [&](uint8_t* q, size_t m, size_t) { h = hash_dev(q, m, h); return hash_ok; });
+                            else if (cst != nullptr && cst->kv_mode != 0 && cst->kv_host_chunked >= 0)   // QuantLab (12/06): the RAM copy in chunks
+                                hash_ok = hash_ok && strata::core::qsa_kv_host_chunk_visit(*cst, part, off, (uint64_t) ((e - a) * per_cell),
+                                    [&](uint8_t* q, size_t m, size_t) { h = hash_dev(q, m, h); return hash_ok; });
                             else
                                 h = hash_dev((const uint8_t*) pool + off, (size_t) ((e - a) * per_cell), h);
                         }
@@ -28075,6 +28367,12 @@ int main(int argc, char** argv) {
         kvg_start(xcache.slots());
         if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
     }
+    // QuantLab (12/06): the dynamic host K/V of a one-shot run - once the prompt is read, the RAM copy keeps the chunks of every
+    // cell the run can reach (nothing grows inside its loop) and the rest goes back.  Not before the prompt: the prompt path takes
+    // its page-locked RAM with the whole K/V placed, as with the flat copy, so the prompt is read the way the flat copy reads it
+    // (where a start page-locked all Windows gives a process, the chunks' RAM would hand the layer-major walk its rows: the serve
+    // path's READY)
+    hkv_start(std::min<int64_t>(o.max_context, n_prompt + std::min<int64_t>((int64_t) o.max_new, o.max_context)) + hkv_margin());
     for (int64_t pos = pos_start;; ++pos) {
         // plan v0.3 P6: a native pack's last prompt token is the first verify window (T = 1)
         if (native_pack) { spec_pos = pos; break; }
@@ -29355,6 +29653,14 @@ int main(int argc, char** argv) {
             std::printf("%-24s %lld cells in VRAM, %lld grows, %lld trims, %lld experts given up, %lld refilled\n",
                         "  elastic K/V", (long long) kvg.cells, (long long) kvg.grows, (long long) kvg.trims,
                         (long long) kvg.evicted, (long long) kvg.refilled);
+        if (hkv.on)   // QuantLab (12/06)
+            std::printf("%-24s %lld of %lld cells placed (%.2f of %.2f GiB), %lld grows (%.0f ms, %.0f the longest), %lld trims "
+                        "(%.0f ms), %lld refused, %lld asked of the RAM copy, %lld times the prompt path's page-locked RAM went back (%.2f GiB)\n",
+                        "  dynamic host K/V", (long long) hkv.cells, (long long) hkv.full,
+                        (double) strata::core::qsa_kv_host_placed_bytes() / 1073741824.0, (double) hkv.start_bytes / 1073741824.0,
+                        (long long) hkv.grows, hkv.grow_ms, hkv.grow_ms_max, (long long) hkv.trims, hkv.trim_ms,
+                        (long long) hkv.refused, (long long) hkv.asked, (long long) hkv.lazy_n,
+                        (double) hkv.lazy_bytes / 1073741824.0);
         if (tgraph.captured && tgraph.calls > 0) {
             const double per = (double) tgraph.calls;
             std::printf("%-24s wait for rings %.3f  pool %.3f ms/token  (%lld flushes over %lld positions)\n",

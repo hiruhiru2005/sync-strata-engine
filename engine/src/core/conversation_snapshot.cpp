@@ -101,7 +101,25 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 template <class F>
 bool part_runs(const QsaState& st, const std::array<void*, 5>& p, size_t i, size_t at, size_t n, F&& f) {
     if (i < 4 && st.kv_chunked >= 0) return qsa_kv_chunk_visit(st, (int) i, (uint64_t) at, (uint64_t) n, f);
+    // QuantLab (12/06): the authoritative host copy in chunks (--kv-resident, qsa_kv_host_chunk_visit) - a run per chunk,
+    // as the device aliases them (`p` being pools(st): the host copy of a streamed or ring state)
+    if (i < 4 && st.kv_host_chunked >= 0 && p[i] == pools(st)[i])
+        return qsa_kv_host_chunk_visit(st, (int) i, (uint64_t) at, (uint64_t) n, f);
     return f(static_cast<uint8_t*>(p[i]) + at, n, size_t(0));
+}
+// QuantLab (12/06): the same for the host-memcpy paths (STRATA_PARK_HOST_MEMCPY), which address the host copy from the
+// CPU - the flat copy's one run, as before; a copy in chunks by the CPU's addresses of its chunks
+template <class F>
+bool host_part_runs(const QsaState& st, const std::array<void*, 5>& p, size_t i, size_t at, size_t n, F&& f) {
+    if (i < 4 && st.kv_host_chunked >= 0) return qsa_kv_host_chunk_visit(st, (int) i, (uint64_t) at, (uint64_t) n, f, true);
+    return f(static_cast<uint8_t*>(p[i]) + at, n, size_t(0));
+}
+// A host copy in chunks holds the cells its placed chunks hold: the caller places them (qsa_kv_host_grow) before a
+// conversation is restored into the state.
+bool host_placed(const QsaState& st, int64_t cells, std::string& error) {
+    if (st.kv_host_chunked < 0 || cells <= qsa_kv_host_cells()) return true;
+    error = "conversation snapshot: the K/V's host copy is not placed for these cells";
+    return false;
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
@@ -465,8 +483,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
             }
             if (sizes[i] > keep && !dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({p, static_cast<const uint8_t*>(src[i]) + at, n});
-                    return true;
+                    // (12/06: a span per chunk of a host copy in chunks; the flat copy's one span, as before)
+                    return host_part_runs(st, src, i, at, n, [&](uint8_t* q, size_t m, size_t rel) {
+                        host_spans.push_back({p + rel, q, m});
+                        return true;
+                    });
                 })) return false;
             if (reused_bytes) *reused_bytes += keep;
             continue;
@@ -585,8 +606,9 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
         auto shapes = strata::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
         const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
+        const strata::kernels::KvHostChunks hc = qsa_kv_host_chunks(st);   // QuantLab (12/06): in chunks (null tab: flat)
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
-                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
+                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr, &hc);
     }
     const auto status = cudaGetLastError();
     if (status == cudaSuccess) return true;
@@ -653,6 +675,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         error = "conversation snapshot: direct K/V copy between different layouts";
         return false;
     }
+    if (!host_placed(from, upto, error) || !host_placed(to, upto, error)) return false;   // QuantLab (12/06)
     // The same bytes conversation_kv_save + conversation_kv_restore move, without the host image: each part
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
@@ -694,6 +717,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!host_placed(st, upto, error)) return false;   // QuantLab (12/06): a host copy in chunks, placed by the caller
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     std::array<size_t,5> sizes{}, off{};
@@ -711,8 +735,10 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         for (size_t i = 0; i < 4; ++i) {
             if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
             if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
-                    return true;
+                    return host_part_runs(st, dst, i, at, n, [&](uint8_t* q, size_t m, size_t rel) {   // (12/06: per chunk)
+                        host_spans.push_back({q, p + rel, m});
+                        return true;
+                    });
                 })) return false;
         }
         parallel_host_memcpy(host_spans);
@@ -739,6 +765,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
     Layout l{};   // the prefix's extent; validation above checked the image against the captured one
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (!host_placed(st, upto, error)) return false;   // QuantLab (12/06): a host copy in chunks, placed by the caller
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     for (size_t i = 0; i < src.size(); ++i)
@@ -759,8 +786,10 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         for (size_t i = 0; i < 4; ++i) {
             if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
             if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
-                    return true;
+                    return host_part_runs(st, dst, i, at, n, [&](uint8_t* q, size_t m, size_t rel) {   // (12/06: per chunk)
+                        host_spans.push_back({q, p + rel, m});
+                        return true;
+                    });
                 })) return false;
         }
         parallel_host_memcpy(host_spans);
@@ -800,11 +829,95 @@ bool swap_overlap(const void* a, size_t an, const void* b, size_t bn) {
     return x < y + bn && y < x + an;
 }
 
+// QuantLab (12/06): swap_ranges_valid (below) for a plan with a host copy in chunks (--kv-resident,
+// qsa_kv_host_chunk_visit).  A part of such a copy is a run per chunk in both address spaces, not one range, so each of
+// swap_ranges_valid's checks, in its order, runs over the parts' runs; a flat copy's part is one run, the range the
+// checks below see.
+struct SwapRun {
+    const void* p;
+    size_t n;
+};
+bool swap_ranges_valid_chunked(const ConversationSwapPlan& plan, const uint8_t* scratch, size_t scratch_bytes,
+                               std::string& error) {
+    auto bad = [&] { error = "conversation swap: overlapping or invalid address range"; return false; };
+    if (scratch_bytes && !swap_range(scratch, scratch_bytes)) return bad();
+    const size_t L = plan.layers.size();
+    // dev[l][p]: part p of layer l as the device addresses it (p == 4: the device index); cpu[l][p], p < 4: as the CPU does
+    std::vector<std::array<std::vector<SwapRun>, 5>> dev(L), cpu(L);
+    for (size_t l = 0; l < L; ++l) {
+        const auto& x = plan.layers[l];
+        const auto xd = pools(*x.state);
+        for (size_t p = 0; p < 5; ++p) {
+            const size_t n = std::max(x.active_bytes[p], x.incoming_bytes[p]);
+            if (p < 4 && x.state->kv_host_chunked >= 0) {
+                if (n == 0) continue;
+                for (const bool c : {false, true})
+                    if (!qsa_kv_host_chunk_visit(*x.state, (int) p, 0, n, [&](uint8_t* q, size_t m, size_t) {
+                            (c ? cpu : dev)[l][p].push_back({q, m});
+                            return swap_range(q, m);
+                        }, c)) return bad();
+            } else {
+                if (!swap_range(xd[p], n) || (p < 4 && !swap_range(x.active[p], n))) return bad();
+                dev[l][p].push_back({xd[p], n});
+                if (p < 4) cpu[l][p].push_back({x.active[p], n});
+            }
+        }
+    }
+    auto hit = [](const std::vector<SwapRun>& a, const void* b, size_t bn) {
+        for (const auto& r : a)
+            if (swap_overlap(r.p, r.n, b, bn)) return true;
+        return false;
+    };
+    auto cross = [&](const std::vector<SwapRun>& a, const std::vector<SwapRun>& b) {
+        for (const auto& r : b)
+            if (hit(a, r.p, r.n)) return true;
+        return false;
+    };
+    for (size_t l = 0; l < L; ++l)
+        for (size_t p = 0; p < 5; ++p) {
+            if (scratch_bytes && (hit(dev[l][p], scratch, scratch_bytes) ||
+                                  (p < 4 && hit(cpu[l][p], scratch, scratch_bytes)))) return bad();
+            for (size_t m = 0; m < L; ++m)
+                for (size_t q = 0; q < 5; ++q) {
+                    if ((l != m || p != q) && cross(dev[l][p], dev[m][q])) return bad();
+                    if (p < 4 && q < 4 && (l != m || p != q) && cross(cpu[l][p], cpu[m][q])) return bad();
+                    if (p < 4 && q == 4 && cross(cpu[l][p], dev[m][q])) return bad();
+                }
+        }
+    // Include the new outgoing pooled buffers as well as every incoming part.
+    for (size_t l = 0; l < L; ++l) {
+        const auto xb = swap_buffers(*plan.layers[l].image);
+        for (size_t p = 0; p < 6; ++p) {
+            const ConversationBuffer& a = p == 5 ? plan.layers[l].pooled : *xb[p];
+            if (!a.visit_allocations([&](const uint8_t* ap, size_t an, size_t ai) {
+                strata::core::progress_beat();
+                if (!swap_range(ap, an) || swap_overlap(ap, an, scratch, scratch_bytes)) return false;
+                for (size_t m = 0; m < L; ++m) {
+                    const auto yb = swap_buffers(*plan.layers[m].image);
+                    for (size_t q = 0; q < 5; ++q)
+                        if (hit(dev[m][q], ap, an) || (q < 4 && hit(cpu[m][q], ap, an))) return false;
+                    for (size_t q = 0; q < 6; ++q) {
+                        const ConversationBuffer& b = q == 5 ? plan.layers[m].pooled : *yb[q];
+                        if (!b.visit_allocations([&](const uint8_t* bp, size_t bn, size_t bi) {
+                            if (!swap_range(bp, bn)) return false;
+                            return (l == m && p == q && ai == bi) || !swap_overlap(ap, an, bp, bn);
+                        })) return false;
+                    }
+                }
+                return true;
+            })) return bad();
+        }
+    }
+    return true;
+}
+
 // Check full allocated segment capacities, not merely the currently used bytes.
 // Device aliases are compared in their own address space; they may have the
 // same numeric value as their corresponding CPU mapping on a UVA platform.
 bool swap_ranges_valid(const ConversationSwapPlan& plan, const uint8_t* scratch, size_t scratch_bytes,
                        std::string& error) {
+    for (const auto& x : plan.layers)   // QuantLab (12/06): a host copy in chunks - the same checks over its runs
+        if (x.state->kv_host_chunked >= 0) return swap_ranges_valid_chunked(plan, scratch, scratch_bytes, error);
     auto bad = [&] { error = "conversation swap: overlapping or invalid address range"; return false; };
     if (scratch_bytes && !swap_range(scratch, scratch_bytes)) return bad();
     for (size_t l = 0; l < plan.layers.size(); ++l) {
@@ -902,6 +1015,25 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
             return false;
         }
         layer.format = a.format; layer.cells = a.cells; layer.pooled_rows = a.pooled_rows; layer.page_size = a.page_size;
+        if (st.kv_host_chunked >= 0) {
+            // QuantLab (12/06): a host copy in chunks - a part is a run per chunk, translated chunk by chunk where it is
+            // used (the range checks, the exchange).  Here: every chunk the two conversations need is placed, and
+            // `active` is the part's first byte as the CPU addresses it.
+            if (!host_placed(st, std::max(active_tokens, incoming_tokens), error)) return false;
+            for (size_t i = 0; i < 4; ++i) {
+                const size_t n = std::max(layer.active_bytes[i], layer.incoming_bytes[i]);
+                if (!n) continue;
+                if (!qsa_kv_host_chunk_visit(st, (int) i, 0, n, [&](uint8_t* q, size_t m, size_t at) {
+                        if (at == 0) layer.active[i] = q;
+                        return swap_range(q, m);
+                    }, true)) {
+                    error = "conversation swap: a chunk of the host copy is not placed";
+                    return false;
+                }
+            }
+            plan.layers.push_back(std::move(layer));
+            continue;
+        }
         const auto aliases = pools(st);
         const uintptr_t cpu = reinterpret_cast<uintptr_t>(st.host_cpu_base);
         const uintptr_t base = reinterpret_cast<uintptr_t>(st.host_device_base);
@@ -993,6 +1125,17 @@ bool conversation_kv_swap_exchange(ConversationSwapPlan& plan, const ModelGeomet
     for (auto& layer : plan.layers) {
         const auto buffers = swap_buffers(*layer.image);
         for (size_t i = 0; i < 4; ++i) {
+            if (layer.state->kv_host_chunked >= 0) {   // QuantLab (12/06): a host copy in chunks - a chunk at a time, in order
+                const size_t n = std::max(layer.active_bytes[i], layer.incoming_bytes[i]);
+                if (n != 0 && !qsa_kv_host_chunk_visit(*layer.state, (int) i, 0, n, [&](uint8_t* q, size_t m, size_t at) {
+                        return conversation_buffer_exchange_range(*buffers[i], q, at, m, layer.active_bytes[i],
+                                                                  layer.incoming_bytes[i], scratch, block_bytes, written);
+                    }, true)) {
+                    error = "conversation swap: host exchange failed";
+                    return false;
+                }
+                continue;
+            }
             if (!conversation_buffer_exchange(*buffers[i], layer.active[i], layer.active_bytes[i],
                                               layer.incoming_bytes[i], scratch, block_bytes, written)) {
                 error = "conversation swap: host exchange failed";
@@ -1303,7 +1446,9 @@ bool conversation_kv_stream_target(const SessionFileKv& image, const QsaState& s
     }
     for (size_t i = 0; i < sizes.size(); ++i)
         if (image.parts[i].bytes != (uint64_t) sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
-    // (QuantLab 11/26, C5: a chunked state's parts are written run by run - conversation_stream_restore's sink)
+    // (QuantLab 11/26, C5: a chunked state's parts are written run by run - conversation_stream_restore's sink; 12/06: a
+    // host copy in chunks the same way.  Not checked here whether its chunks are placed: the validation runs this too,
+    // before the caller places them, and the sink refuses a part outside the placed chunks)
     const auto p = pools(st);
     for (size_t i = 0; i < sizes.size(); ++i)
         if (sizes[i] && !p[i]) { error = "conversation snapshot: missing target state buffer"; return false; }

@@ -148,6 +148,14 @@ public:
         return true;
     }
 
+    // QuantLab (12/06): the page-locked bytes the slots hold now (release() gives them back; an upload takes its slot again)
+    size_t pinned_bytes() const {
+        size_t n = 0;
+        for (const Slot& sl : slots_)
+            if (sl.p != nullptr) n += sl.cap;
+        return n;
+    }
+
     void release() {
         for (Slot& sl : slots_) {
             if (sl.pending && sl.ev) cudaEventSynchronize(sl.ev);

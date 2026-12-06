@@ -245,6 +245,11 @@ struct QsaState {
     /// chunk 0's arrays (always placed); readers take each row's base from the chunk table (qsa_attn_pools,
     /// qsa_kv_chunk_tab).
     int32_t kv_chunked = -1;
+    /// QuantLab (12/06) the HOST copy in chunks (qsa_set_kv_host_chunked; --kv-resident): this state's host copy is one
+    /// pinned block per chunk of pages - its index in layer.cpp's registry; -1: one allocation, as before.  `host` then
+    /// holds chunk 0's arrays (always placed) and the three bounds below are chunk 0's block; a cell's address comes
+    /// from the chunk table (qsa_kv_host_tab for the kernels, qsa_kv_host_chunks / qsa_kv_host_chunk_visit on the host).
+    int32_t kv_host_chunked = -1;
     strata::kernels::KvHostPools host;
     // The device aliases in `host` are not necessarily CPU addresses.  These
     // bounds identify the allocation from which those aliases were carved.
@@ -342,6 +347,55 @@ bool qsa_kv_chunk_visit(const QsaState& st, int part, uint64_t at, uint64_t n,
 /// arrays of the K-side and V-side pointers the call passes (K8V4's folded halves pass one array twice).
 strata::kernels::KvChunkTab qsa_kv_chunk_tab(const QsaState& st, int k_arr = strata::kernels::kKvcK,
                                              int v_arr = strata::kernels::kKvcV);
+/// QuantLab (12/06) THE HOST COPY IN CHUNKS (kv_chunks.hpp, KvHostTab): C5's chunks for the pinned host copy of a
+/// streamed state (mode 1) and of the drafter's ring (mode 2).  The copy is one pinned, device-mapped block per chunk of
+/// pages (STRATA_QL_KV_HOST_CHUNK_CELLS cells, default 65536) instead of one allocation for the whole context.  Every
+/// chunk is placed at init, in order, so a start pins what it always pinned; qsa_kv_host_shrink then hands back the
+/// chunks past the cells in use (never the first) and qsa_kv_host_grow places them again as the conversation grows, while
+/// the chunk table, at a fixed address in the session buffer, tells the kernels where each chunk is: the captured graphs
+/// stay valid.  Set before sizing and initializing the session and the drafter.
+void qsa_set_kv_host_chunked(bool enabled);
+bool qsa_kv_host_chunked();
+/// Cells every chunked host copy can hold now (INT64_MAX when none is chunked), and the cells of one chunk (0: none).
+int64_t qsa_kv_host_cells();
+int64_t qsa_kv_host_chunk_cells();
+/// Pinned bytes still to place for every chunked host copy to hold `cells` cells.
+uint64_t qsa_kv_host_need(int64_t cells);
+/// Places them: pinned, zeroed, the table written, then a device synchronize.  Nothing may be running on the device.
+/// false: RAM or the driver refused a block - what this call had placed is handed back first, so every state holds
+/// what it held before the call.
+bool qsa_kv_host_grow(int64_t cells);
+/// The bytes the last refused qsa_kv_host_grow had placed before a block was refused (they went back): how much more could be pinned then.
+uint64_t qsa_kv_host_refused_after();
+/// Hands back the chunks past `cells` cells (never the first): their table entries to 0, a device synchronize, then
+/// the blocks freed.  Returns the bytes handed back.  Nothing may be running on the device, and no host-side reader of
+/// the copy either (conversation_park_join first).
+uint64_t qsa_kv_host_shrink(int64_t cells);
+/// Pinned bytes the chunked host copies hold now, and what they hold at the full context.
+uint64_t qsa_kv_host_placed_bytes();
+uint64_t qsa_kv_host_full_bytes();
+/// A chunked host copy's part `part` (qsa_kv_chunk_visit's order) bytes [at, at + n) of the identity layout as runs:
+/// f(pointer, bytes, offset from `at`), in order - the device's aliases, or with `cpu` the CPU's addresses of the same
+/// bytes.  false: not chunked, out of range, a chunk that is not placed, or f said so.
+bool qsa_kv_host_chunk_visit(const QsaState& st, int part, uint64_t at, uint64_t n,
+                             const std::function<bool(uint8_t*, size_t, size_t)>& f, bool cpu = false);
+/// The table the appends and the resolve of a state with a chunked host copy pass beside `st.host` (null tab: the flat
+/// copy); `k_arr` / `v_arr` as qsa_kv_chunk_tab's.  And the same table as the host-side copies read it (kv_stream.hpp:
+/// kv_ring_restore, kv_stage_from_host, kv_unstage_to_host).
+strata::kernels::KvHostTab qsa_kv_host_tab(const QsaState& st, int k_arr = strata::kernels::kKvcK,
+                                           int v_arr = strata::kernels::kKvcV);
+strata::kernels::KvHostChunks qsa_kv_host_chunks(const QsaState& st);
+/// (tests: conversation_snapshot_test) A host copy in chunks for a state built by hand - what qsa_state_init builds for a
+/// streamed or ring state under qsa_set_kv_host_chunked: `cells` cells of `heads` K/V heads in chunks of `chunk_cells`
+/// (chunk_cells x heads a power of two), each array's row bytes in `row_bytes[kKvChunkArrays]` (0: absent; the state's
+/// format flags say which arrays st.host names), the chunk table at `tab` (device memory, ceil(cells / chunk_cells) x
+/// kKvChunkArrays entries of 8 bytes, the caller's).  Every chunk is placed; st.host, the bounds and
+/// st.kv_host_chunked are set.  false: refused, nothing placed.
+bool qsa_kv_host_attach(QsaState& st, const uint64_t* row_bytes, int64_t cells, int heads, int64_t chunk_cells,
+                        unsigned long long* tab);
+/// (tests) Every host copy in chunks handed back and forgotten (the tables, still the callers', are zeroed first): the
+/// states that had one are not to be used again.
+void qsa_kv_host_reset();
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.

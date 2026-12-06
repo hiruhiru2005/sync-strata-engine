@@ -172,7 +172,8 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const strata::kernels::KvHostPools* host = nullptr,
                const strata::kernels::KvHostPools* stage = nullptr,
-               const strata::kernels::KvChunkTab* ch = nullptr);
+               const strata::kernels::KvChunkTab* ch = nullptr,
+               const strata::kernels::KvHostTab* hch = nullptr);   // QuantLab (12/06) hch: the host copy's chunk table
 
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);

@@ -382,8 +382,21 @@ public:
     uint64_t layer_major_tables_bytes(int64_t s, int64_t chunk) const;
     /// Test hook STRATA_TEST_LM_ROWS_REFUSED=1: the rows' page-locked RAM is taken as refused (the takeover without a machine that refuses it).
     static bool test_lm_rows_refused();
+    /// QuantLab (12/06): from here on the walk's residual rows are taken as refused (true), as the hook above does.  The dynamic host K/V
+    /// sets it at a start that found no page-locked RAM for them with the whole K/V placed: with the flat copy that stays so for good and
+    /// long prompts read on the chunk walk, and the RAM the chunks give back must not move them onto the other walk (12/06, a 12 GB
+    /// card: 126K tokens read at 1948-2628 tok/s in nine reads on the walk with its rows in pinned RAM, at 3055 and 3044 on the chunk walk).
+    static void set_lm_rows_refused(bool refused);
+    /// The rows are taken as refused: the test hook, or set_lm_rows_refused(true).
+    static bool lm_rows_refused();
     /// The bytes of page-locked RAM the walk's residual rows of `tokens` tokens take (mode "host").
     static uint64_t layer_major_rows_bytes(int64_t tokens);
+    /// QuantLab (12/06): the page-locked RAM the prompt path takes after its init and takes again when it next needs it goes back - the
+    /// layer-major walk's residual rows and the slots of the upload ring; the bytes, 0: it held none.  Between prompts only (nothing of
+    /// the prompt path is running).  The dynamic host K/V asks for it when a chunk of its RAM copy is refused: with the flat copy the
+    /// K/V was page-locked before these, and they were refused where Windows locked no more (the walk then reads without its rows, an
+    /// upload goes up from the caller's memory) - as they are again when they next ask and get none.
+    uint64_t release_lazy_page_locked();
     /// QuantLab pf-smooth: the formats and buffers the layer-major walk needs, independent of a prompt (the start-up test
     /// of the auto walk) - lm_prepare's own tests, in its order, up to the prompt's: false with the reason in `why`.
     bool layer_major_supported(std::string& why);

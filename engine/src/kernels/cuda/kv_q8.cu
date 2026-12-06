@@ -70,8 +70,14 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     }
     if (host.k_q != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        if constexpr (KvHostIn<Chp...>::value) {   // QuantLab (12/06): the host copy in chunks (kv_chunks.hpp, KvHostTab)
+            const KvHostTab hc = kvh_arg(chp...);
+            (is_v ? kvc<true>(host.v_q, hc.tab, hc.shift, hc.a_v, row) : kvc<true>(host.k_q, hc.tab, hc.shift, hc.a_k, row))[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+            if (t == 0) (is_v ? kvc<true>(host.v_scale, hc.tab, hc.shift, hc.a_vs, row) : kvc<true>(host.k_scale, hc.tab, hc.shift, hc.a_ks, row))[row * groups + g] = sbits;
+        } else {
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+        }
     }
 }
 
@@ -207,11 +213,16 @@ bool pre75_q8_gather() {
 
 void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                       const KvHostPools* host, const KvChunkTab* ch) {
+                       const KvHostPools* host, const KvChunkTab* ch, const KvHostTab* hch) {
     validate(s, "kv_append_q8");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
     const KvChunkTab chv = ch ? *ch : KvChunkTab{};
-    if (chv.tab != nullptr)   // (QuantLab 11/30: the chunked instantiation only with a table)
+    const KvHostTab hcv = host && hch ? *hch : KvHostTab{};
+    if (hcv.tab != nullptr && chv.tab == nullptr)   // QuantLab (12/06): the host copy in chunks (kv_chunks.hpp, KvHostTab)
+        kv_append_q8_kernel<false, false><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+        k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size, *host, 0, 0, hcv);
+    else if (chv.tab != nullptr)   // (QuantLab 11/30: the chunked instantiation only with a table)
         kv_append_q8_kernel<false, true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
         (int) s.page_size, host ? *host : KvHostPools{}, 0, 0, chv);
@@ -224,12 +235,18 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
 
 void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                         const int32_t* step, int step_stride, const float* kcur, const float* vcur, int cur_stride,
-                        int n_tok, const QsaShapes& s, void* stream, const KvHostPools* host, const KvChunkTab* ch) {
+                        int n_tok, const QsaShapes& s, void* stream, const KvHostPools* host, const KvChunkTab* ch,
+                        const KvHostTab* hch) {
     validate(s, "kv_append_q8 (steps)");
     if (n_tok < 1) return;
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
     const KvChunkTab chv = ch ? *ch : KvChunkTab{};
-    if (chv.tab != nullptr)   // (QuantLab 11/30: the chunked instantiation only with a table)
+    const KvHostTab hcv = host && hch ? *hch : KvHostTab{};
+    if (hcv.tab != nullptr && chv.tab == nullptr)   // QuantLab (12/06): the host copy in chunks (kv_chunks.hpp, KvHostTab)
+        kv_append_q8_kernel<true, false><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+        k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size, *host, step_stride, cur_stride, hcv);
+    else if (chv.tab != nullptr)   // (QuantLab 11/30: the chunked instantiation only with a table)
         kv_append_q8_kernel<true, true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
         (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride, chv);

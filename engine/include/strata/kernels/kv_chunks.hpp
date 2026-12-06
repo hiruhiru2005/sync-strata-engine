@@ -51,4 +51,28 @@ __device__ __forceinline__ KvChunkTab kvc_arg() { return KvChunkTab{}; }
 __device__ __forceinline__ KvChunkTab kvc_arg(const KvChunkTab& c) { return c; }
 #endif
 
+// QuantLab (12/06) the HOST copy in chunks (KV streaming, --kv-resident; layer.cpp's host pools): the authoritative copy
+// of a streamed state (and of the drafter's ring) is then not one pinned allocation for the whole context but one
+// pinned block per chunk of pages, placed as the conversation grows and handed back when it is short again.  The table
+// and its lookup are KvChunkTab's - tab[(row >> shift) * kKvChunkArrays + array], biased by the chunk's first row, so
+// `base + row * row_elems` is unchanged; `row` here is the HOST copy's row (the identity layout: the cell's own page).
+// A type of its own: a kernel's pack holds one KvChunkTab (the VRAM pools in chunks, C5: only a fully resident state)
+// or one KvHostTab (the host copy in chunks: only a streamed state or a ring) or nothing, never both, and the type says
+// which pools the table folds.  With an empty pack the kernels are the code they were (0.2.23's parameters).
+struct KvHostTab {
+    const unsigned long long* tab = nullptr;
+    int shift = 0;
+    int a_k = kKvcK, a_v = kKvcV, a_ks = kKvcKs, a_vs = kKvcVs;
+};
+/// True for a pack that holds a KvHostTab (the host-chunked instantiation of an append).
+template <class... A> struct KvHostIn { static constexpr bool value = false; };
+template <class... A> struct KvHostIn<KvHostTab, A...> { static constexpr bool value = true; };
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__device__ __forceinline__ KvChunkTab kvc_arg(const KvHostTab&) { return KvChunkTab{}; }   // (the VRAM pools stay flat)
+__device__ __forceinline__ KvHostTab kvh_arg() { return KvHostTab{}; }
+__device__ __forceinline__ KvHostTab kvh_arg(const KvChunkTab&) { return KvHostTab{}; }
+__device__ __forceinline__ KvHostTab kvh_arg(const KvHostTab& c) { return c; }
+#endif
+
 }  // namespace strata::kernels

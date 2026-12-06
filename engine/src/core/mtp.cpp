@@ -1276,22 +1276,23 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         }
         // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
         const strata::kernels::KvChunkTab ckv = strata::core::qsa_kv_chunk_tab(st_);   // QuantLab (11/26, C5)
+        const strata::kernels::KvHostTab hckv = strata::core::qsa_kv_host_tab(st_);   // QuantLab (12/06): the host copy's chunks
         if (!no_batch_kv && st_.kv_q4)
-            kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host, &ckv);
+            kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host, &ckv, &hckv);
         else if (!no_batch_kv && st_.kv_int8)
             kv_append_q8_steps(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step, 4, kcur_, vcur_,
-                               (int) (NKV * HD), T, s, cs, &st_.host, &ckv);
+                               (int) (NKV * HD), T, s, cs, &st_.host, &ckv, &hckv);
         else
             for (int t = 0; t < T; ++t) {
                 if (st_.kv_q4)
                     kv_append_q4_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
-                                      vcur_ + t * NKV * HD, s, cs, &st_.host, &ckv);
+                                      vcur_ + t * NKV * HD, s, cs, &st_.host, &ckv, &hckv);
                 else if (st_.kv_int8)
                     kv_append_q8_step(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step + t * 4,
-                                      kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st_.host, &ckv);
+                                      kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st_.host, &ckv, &hckv);
                 else
                     kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
-                                   vcur_ + t * NKV * HD, s, cs, &st_.host, &ckv);
+                                   vcur_ + t * NKV * HD, s, cs, &st_.host, &ckv, &hckv);
             }
         g_mp.stamp(4, cs);
     } catch (const std::exception& e) {
@@ -1670,7 +1671,8 @@ void MtpDrafter::kv_restore(int64_t upto) {
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
-    strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
+    const strata::kernels::KvHostChunks hc = strata::core::qsa_kv_host_chunks(st_);   // QuantLab (12/06): in chunks (null tab: flat)
+    strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_, &hc);
     cudaStreamSynchronize(cs_);
 }
 
@@ -2433,15 +2435,16 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
         // Each row appends into its own slot's QsaState
         for (int t = 0; t < T; ++t) {
             QsaState& st = *states[t];
+            const strata::kernels::KvHostTab hch = strata::core::qsa_kv_host_tab(st);   // QuantLab (12/06): the host copy's chunks
             if (st.kv_q4)
                 kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
-                                  vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+                                  vcur_ + (size_t) t * NKV * HD, s, cs, &st.host, nullptr, &hch);
             else if (st.kv_int8)
                 kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_d + t * 4,
-                                  kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+                                  kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, s, cs, &st.host, nullptr, &hch);
             else
                 kv_append_step(st.k_pool, st.v_pool, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
-                               vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+                               vcur_ + (size_t) t * NKV * HD, s, cs, &st.host, nullptr, &hch);
         }
     } catch (const std::exception& e) {
         err = std::string("mtp batch front: ") + e.what();

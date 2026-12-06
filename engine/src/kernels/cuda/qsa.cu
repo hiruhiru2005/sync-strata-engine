@@ -139,8 +139,14 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
     }
     if (host.k_pool != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        if constexpr (KvHostIn<Chp...>::value) {   // QuantLab (12/06): the host copy in chunks (kv_chunks.hpp, KvHostTab)
+            const KvHostTab hc = kvh_arg(chp...);
+            kvc<true>(host.k_pool, hc.tab, hc.shift, hc.a_k, row)[row * head_dim + d] = f16_from_f32(kcur[i]);
+            kvc<true>(host.v_pool, hc.tab, hc.shift, hc.a_v, row)[row * head_dim + d] = f16_from_f32(vcur[i]);
+        } else {
         host.k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
         host.v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+        }
     }
 }
 
@@ -630,13 +636,18 @@ const int32_t* step_upload_width(int64_t width, const QsaShapes& s) {
 
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream, const KvHostPools* host,
-                    const KvChunkTab* ch) {
+                    const KvChunkTab* ch, const KvHostTab* hch) {
     validate(s, "kv_append");
     if (step == nullptr) fail("kv_append: step is null");
     // The grid is the head x dim count, which is a CONSTANT - `kv_append` writes one cell.
     const long long n = s.n_head_kv * s.head_dim;
     const KvChunkTab chv = ch ? *ch : KvChunkTab{};
-    if (chv.tab != nullptr)   // (QuantLab 11/30: the chunked instantiation only with a table)
+    const KvHostTab hcv = host && hch ? *hch : KvHostTab{};
+    if (hcv.tab != nullptr && chv.tab == nullptr)   // QuantLab (12/06): the host copy in chunks (kv_chunks.hpp, KvHostTab)
+        kv_append_kernel<false><<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
+        k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+        *host, hcv);
+    else if (chv.tab != nullptr)   // (QuantLab 11/30: the chunked instantiation only with a table)
         kv_append_kernel<true><<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
         k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
         host ? *host : KvHostPools{}, chv);

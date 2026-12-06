@@ -376,8 +376,10 @@ struct KvHostPools;   // kv_stream.hpp
 
 /// The cell's position comes from `step`, so this is the form a graph may contain. With a host copy (KV streaming)
 /// the cell is written there too, and to VRAM only if its block is resident.
+/// QuantLab (12/06) `hch`: the host copy's chunk table (kv_chunks.hpp, KvHostTab; null or empty: the flat host copy).
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                    const KvHostPools* host = nullptr, const KvChunkTab* ch = nullptr);
+                    const KvHostPools* host = nullptr, const KvChunkTab* ch = nullptr,
+                    const KvHostTab* hch = nullptr);
 
 }  // namespace strata::kernels

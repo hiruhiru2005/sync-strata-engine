@@ -61,6 +61,49 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
     return r;
 }
 
+// QuantLab (12/06) a host copy in chunks (kv_chunks.hpp, KvHostTab): run a of runs_of() is this array of the chunk
+// table (the order runs_of() fills them in, per format).
+const int* run_arrays(int fmt) {
+    static const int f16[4] = {kKvcK, kKvcV, 0, 0}, i8[4] = {kKvcK, kKvcV, kKvcKs, kKvcVs}, q4[4] = {kKvcK, kKvcV, 0, 0},
+                     hyb[4] = {kKvcK, kKvcKs, kKvcV, 0};
+    return fmt == kKvHybrid ? hyb : fmt == kKvQ4 ? q4 : fmt == kKvInt8 ? i8 : f16;
+}
+// The copy kernels' view of it: the table, rows per chunk (1 << shift), rows per block and each run's array.
+struct HostChunkRuns {
+    const unsigned long long* tab;
+    int shift, rows;
+    int arr[4];
+};
+HostChunkRuns chunk_runs_of(const KvHostTab& t, int fmt, const QsaShapes& s) {
+    HostChunkRuns h{};
+    h.tab = t.tab;
+    h.shift = t.shift;
+    h.rows = (int) (s.n_head_kv * s.page_size);
+    const int* a = run_arrays(fmt);
+    for (int i = 0; i < 4; ++i) h.arr[i] = a[i];
+    return h;
+}
+// Host side: of the `n` blocks from `b` on, those in b's chunk (a chunk holds whole blocks), and that chunk's entries.
+int64_t chunk_run(const KvHostChunks& hc, const QsaShapes& s, int64_t b, int64_t n, const unsigned long long*& e,
+                  const char* what) {
+    const int64_t rows = s.n_head_kv * s.page_size, c = (b * rows) >> hc.shift;
+    if (b < 0 || c >= hc.n_chunks) {
+        std::fprintf(stderr, "kv_stream: %s: block %lld is past the host copy's %lld chunks\n", what, (long long) b,
+                     (long long) hc.n_chunks);
+        std::exit(1);
+    }
+    e = hc.tab + (size_t) c * kKvChunkArrays;
+    return std::min<int64_t>(n, (((c + 1) << hc.shift) + rows - 1) / rows - b);
+}
+// Byte `off` of an array as the biased base addresses it (`off` = block * the run's bytes: inside the chunk's block).
+uint8_t* chunk_at(const unsigned long long* e, int array, int64_t off, const char* what) {
+    if (e[array] == 0) {
+        std::fprintf(stderr, "kv_stream: %s: a chunk of the host copy is not placed\n", what);
+        std::exit(1);
+    }
+    return reinterpret_cast<uint8_t*>((uintptr_t) (e[array] + (unsigned long long) off));
+}
+
 // Block-wide exclusive prefix sum of one int per thread (RT threads); `total` is the sum over the block.
 __device__ int block_scan(int v, int* warp_sums, int& total) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
@@ -231,6 +274,48 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
     }
 }
 
+// QuantLab (12/06) the two copy kernels above for a host copy in chunks: block b's source is its chunk's biased base
+// (the chunk of its first row) plus the same `b * len`.  Separate kernels: the two above are the code they were.
+struct KvCopyGroupsHc {
+    KvCopyGroups cg;
+    HostChunkRuns hc[kKvResolveMaxGroups];   // (tab null: that group's host copy is flat)
+};
+static_assert(sizeof(KvCopyGroupsHc) <= 2048, "sm_86 4KB kernel param limit");
+
+__global__ void copy_groups_hc_kernel(KvCopyGroupsHc p) {
+    const unsigned g = blockIdx.y;
+    if ((int) g >= p.cg.ng) return;
+    const int need = p.cg.ctl[g][2];
+    if (need <= 0) return;
+    const int32_t* miss_block = p.cg.miss_block[g];
+    const int32_t* miss_slot = p.cg.miss_slot[g];
+    const Runs r = p.cg.runs[g];
+    const HostChunkRuns h = p.hc[g];
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long b = miss_block[k], sl = miss_slot[k];
+        const unsigned long long* e = h.tab != nullptr ? h.tab + (size_t) ((b * h.rows) >> h.shift) * kKvChunkArrays : nullptr;
+        for (int a = 0; a < r.n; ++a) {
+            const uint8_t* base = e != nullptr ? reinterpret_cast<const uint8_t*>(e[h.arr[a]]) : r.src[a];
+            const uint4* src = reinterpret_cast<const uint4*>(base + b * r.len[a]);
+            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+        }
+    }
+}
+
+__global__ void copy_hc_kernel(KvStreamMap m, Runs r, HostChunkRuns h) {
+    const int need = m.ctl[2];
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long b = m.miss_block[k], sl = m.miss_slot[k];
+        const unsigned long long* e = h.tab + (size_t) ((b * h.rows) >> h.shift) * kKvChunkArrays;
+        for (int a = 0; a < r.n; ++a) {
+            const uint4* src = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(e[h.arr[a]]) + b * r.len[a]);
+            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+        }
+    }
+}
+
 __global__ void reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
     for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
@@ -267,7 +352,7 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
-                       void* stream) {
+                       void* stream, const KvHostTab* hch) {
     if (n_q <= 0) return;
     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         std::fprintf(stderr, "kv_stream: a block's scale run must be a multiple of 16 bytes\n");
@@ -283,6 +368,9 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
+    if (hch != nullptr && hch->tab != nullptr)   // QuantLab (12/06): the host copy in chunks
+        copy_hc_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s), chunk_runs_of(*hch, fmt, s));
+    else
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
 }
@@ -300,6 +388,8 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     }
     KvResolveMapGroups mg{};
     KvCopyGroups cg{};
+    HostChunkRuns hcr[kKvResolveMaxGroups] = {};   // QuantLab (12/06): the groups whose host copy is in chunks
+    bool any_hc = false;
     mg.ng = cg.ng = g.ng;
     for (int i = 0; i < g.ng; ++i) {
         if (g.ntok[i] < 1 || g.map[i].n_slots < RT || !g.map[i].page_table || !g.map[i].ctl) {
@@ -321,11 +411,18 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         cg.miss_block[i] = g.map[i].miss_block;
         cg.miss_slot[i] = g.map[i].miss_slot;
         cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
+        if (g.htab[i].tab != nullptr) { hcr[i] = chunk_runs_of(g.htab[i], g.fmt[i], s); any_hc = true; }
     }
     const cudaStream_t cs = (cudaStream_t) stream;
     resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
     const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
+    if (any_hc) {   // QuantLab (12/06)
+        KvCopyGroupsHc p{};
+        p.cg = cg;
+        for (int i = 0; i < g.ng; ++i) p.hc[i] = hcr[i];
+        copy_groups_hc_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(p);
+    } else
     copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
     check("copy groups");
 }
@@ -336,8 +433,22 @@ void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void*
 }
 
 void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
-                     int64_t n_slots, const QsaShapes& s, void* stream) {
+                     int64_t n_slots, const QsaShapes& s, void* stream, const KvHostChunks* hc) {
     const Runs r = runs_of(slots, host, fmt, s);
+    if (hc != nullptr && hc->tab != nullptr) {   // QuantLab (12/06): the host copy in chunks - cut at the chunks' ends too
+        const int* arr = run_arrays(fmt);
+        for (int64_t b = b0; b < b1;) {
+            const int64_t sl = b % n_slots;
+            const unsigned long long* e = nullptr;
+            const int64_t run = chunk_run(*hc, s, b, std::min<int64_t>(b1 - b, n_slots - sl), e, "ring restore");
+            for (int a = 0; a < r.n; ++a)
+                if (cudaMemcpyAsync(r.dst[a] + sl * r.len[a], chunk_at(e, arr[a], b * r.len[a], "ring restore"),
+                                    (size_t) (run * r.len[a]), cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+                    check("ring restore");
+            b += run;
+        }
+        return;
+    }
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
         for (int a = 0; a < r.n; ++a)
@@ -349,9 +460,22 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 }
 
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream) {
+                        const QsaShapes& s, void* stream, const KvHostChunks* hc) {
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
+    if (hc != nullptr && hc->tab != nullptr) {   // QuantLab (12/06): the host copy in chunks - a copy per chunk
+        const int* arr = run_arrays(fmt);
+        for (int64_t b = 0; b < n_blocks;) {
+            const unsigned long long* e = nullptr;
+            const int64_t run = chunk_run(*hc, s, b, n_blocks - b, e, "stage");
+            for (int a = 0; a < r.n; ++a)
+                if (cudaMemcpyAsync(r.dst[a] + b * r.len[a], chunk_at(e, arr[a], b * r.len[a], "stage"),
+                                    (size_t) (run * r.len[a]), cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+                    check("stage");
+            b += run;
+        }
+        return;
+    }
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
                             (cudaStream_t) stream) != cudaSuccess)
@@ -359,9 +483,22 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
 }
 
 void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
-                        const QsaShapes& s, void* stream) {
+                        const QsaShapes& s, void* stream, const KvHostChunks* hc) {
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
+    if (hc != nullptr && hc->tab != nullptr) {   // QuantLab (12/06): the host copy in chunks - a copy per chunk
+        const int* arr = run_arrays(fmt);
+        for (int64_t b = b0; b < b1;) {
+            const unsigned long long* e = nullptr;
+            const int64_t run = chunk_run(*hc, s, b, b1 - b, e, "unstage");
+            for (int a = 0; a < r.n; ++a)
+                if (cudaMemcpyAsync(chunk_at(e, arr[a], b * r.len[a], "unstage"), r.dst[a] + b * r.len[a],
+                                    (size_t) (run * r.len[a]), cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+                    check("unstage");
+            b += run;
+        }
+        return;
+    }
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
                             cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)

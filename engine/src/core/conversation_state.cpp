@@ -1223,6 +1223,11 @@ ConversationRestore conversation_stream_restore(SessionFileStream& file, Session
                 return qsa_kv_chunk_visit(stj, (int) p.part, p.at, n, [&](uint8_t* q, size_t m, size_t rel) {
                            return copy(q, data + rel, m, error);
                        }) || fail(error, "streamed restore: a chunked K/V part out of its blocks");
+            // QuantLab (12/06): ... and a host copy in chunks (--kv-resident), into its chunks
+            if (stj.kv_host_chunked >= 0 && p.part < 4)
+                return qsa_kv_host_chunk_visit(stj, (int) p.part, p.at, n, [&](uint8_t* q, size_t m, size_t rel) {
+                           return copy(q, data + rel, m, error);
+                       }) || fail(error, "streamed restore: a K/V part out of the host copy's chunks");
             return copy(static_cast<uint8_t*>(kv_dst[p.index][p.part]) + p.at, data, n, error);
         }
         return fail(error, "streamed restore: an unknown piece");
