@@ -382,13 +382,15 @@ public:
     uint64_t layer_major_tables_bytes(int64_t s, int64_t chunk) const;
     /// Test hook STRATA_TEST_LM_ROWS_REFUSED=1: the rows' page-locked RAM is taken as refused (the takeover without a machine that refuses it).
     static bool test_lm_rows_refused();
-    /// QuantLab (12/06): from here on the walk's residual rows are taken as refused (true), as the hook above does.  The dynamic host K/V
-    /// sets it at a start that found no page-locked RAM for them with the whole K/V placed: with the flat copy that stays so for good and
-    /// long prompts read on the chunk walk, and the RAM the chunks give back must not move them onto the other walk (12/06, a 12 GB
-    /// card: 126K tokens read at 1948-2628 tok/s in nine reads on the walk with its rows in pinned RAM, at 3055 and 3044 on the chunk walk).
-    static void set_lm_rows_refused(bool refused);
-    /// The rows are taken as refused: the test hook, or set_lm_rows_refused(true).
-    static bool lm_rows_refused();
+    /// QuantLab (12/06): the most page-locked RAM the walk's residual rows may take from here on, in bytes (UINT64_MAX, the default: whatever
+    /// the system gives).  The dynamic host K/V sets it when the load is over to what the start could still page-lock with the whole K/V
+    /// placed (generate.cpp, pin_probe): with the flat copy that is what a prompt's rows find for good - they are page-locked when they fit it
+    /// and refused when they do not - and the RAM the chunks give back must not move a prompt onto another walk (12/06, a 12 GB card: 126K
+    /// tokens read at 1948-2628 tok/s in nine reads on the walk with its rows in pinned RAM, at 3055 and 3044 on the chunk walk).
+    static void set_lm_rows_limit(uint64_t bytes);
+    static uint64_t lm_rows_limit();
+    /// Rows of `bytes` are taken as refused: the test hook, or more than the limit.
+    static bool lm_rows_refused(uint64_t bytes);
     /// The bytes of page-locked RAM the walk's residual rows of `tokens` tokens take (mode "host").
     static uint64_t layer_major_rows_bytes(int64_t tokens);
     /// QuantLab (12/06): the page-locked RAM the prompt path takes after its init and takes again when it next needs it goes back - the

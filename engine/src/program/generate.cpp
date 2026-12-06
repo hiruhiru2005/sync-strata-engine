@@ -19099,29 +19099,36 @@ int main(int argc, char** argv) {
         // QuantLab (12/06): a chunk of the K/V's RAM copy comes before the page-locked RAM the prompt path takes after its init (hkv_ensure)
         hkv.lazy_back = [&]() -> uint64_t { return sp.release_lazy_page_locked(); };
         // QuantLab (12/06): the layer-major walk's rows as the flat copy's start leaves them.  Upstream's walk keeps its residual rows in
-        // page-locked RAM and reads on the chunk walk where it gets none.  A start whose experts' copy took all the page-locked RAM
-        // Windows gives a process leaves it none - with the flat copy for good.  The RAM the chunks give back below would hand the walk
-        // its rows again and move long prompts onto it: on the 12 GB card of 12/06, 126K tokens read at 1948-2628 tok/s that way (nine reads) and at
-        // 3055 on the chunk walk the flat copy's start leaves them on.  So what this start finds now, with the whole K/V still placed,
-        // stays: no rows where the start's own test above found none (pf_lm_takeover), or where 8192 tokens' rows - the small-card
-        // rule's target, that test's size - are refused now (the branches that did not run the test).
-        bool hkv_rows_off = pf_lm_takeover;
-        if (!hkv_rows_off && strata::core::qsa_kv_host_chunk_cells() > 0) {
-            void* h = nullptr;
-            if (strata::prefill::Prefill::test_lm_rows_refused() ||
-                cudaHostAlloc(&h, (size_t) strata::prefill::Prefill::layer_major_rows_bytes(8192), cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                hkv_rows_off = true;
-            } else {
-                (void) cudaFreeHost(h);
-            }
+        // page-locked RAM and goes without them where it gets none.  A start whose experts' copy took about all the page-locked RAM
+        // Windows gives a process leaves it little - with the flat copy for good: a prompt's rows are page-locked when they fit what is
+        // left and refused when they do not.  The RAM the chunks give back below would hand the walk any rows and move long prompts onto
+        // it: on the 12 GB card of 12/06, 126K tokens read at 1948-2628 tok/s that way (nine reads) and at 3055 on the chunk walk the
+        // flat copy's start leaves them on.  So what this start can still page-lock NOW - the whole K/V placed, the hard reserve back,
+        // nothing of the chunks given back yet - stays the rows' limit (Prefill::set_lm_rows_limit): rows up to it are page-locked,
+        // larger ones refused, as the flat copy's are.  Measured the rows' own way (pin_probe: cudaHostAlloc, blocks of 16 MiB then
+        // halves to 1 MiB) up to 1 GiB; a start that can take that much gets no limit (this rule would refuse rows the flat copy took).
+        // One rule for every row size: it replaces the 8192-token test of the first form (engine 2's review of 555c8a1ac).
+        constexpr uint64_t kHkvRowsProbe = 1ull << 30;
+        uint64_t hkv_rows_x = kHkvRowsProbe;
+        double hkv_rows_ms = 0.0;
+        if (strata::core::qsa_kv_host_chunk_cells() > 0) {
+            const Clock::time_point t0 = Clock::now();
+            hkv_rows_x = strata::core::pin_probe(kHkvRowsProbe);
+            hkv_rows_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         }
         hkv_start(0);   // QuantLab (12/06): the dynamic host K/V gives back the chunks no conversation reaches yet
-        if (hkv.on && hkv_rows_off) {
-            strata::prefill::Prefill::set_lm_rows_refused(true);
-            std::fprintf(stderr, "strata: QuantLab: the dynamic host K/V: this start found no page-locked RAM for the layer-major walk's rows "
-                                 "with the whole K/V placed, so the walk goes without them as with the flat copy (the RAM the chunks gave "
-                                 "back does not move a prompt onto another walk)\n");
+        if (hkv.on) {
+            if (hkv_rows_x < kHkvRowsProbe) {
+                strata::prefill::Prefill::set_lm_rows_limit(hkv_rows_x);
+                std::fprintf(stderr, "strata: QuantLab: the dynamic host K/V: with the whole K/V placed this start could still page-lock %llu MiB "
+                                     "(measured in %.0f ms): the layer-major walk's rows are page-locked up to that and refused past it, as with the "
+                                     "flat copy (the RAM the chunks gave back does not move a prompt onto another walk)\n",
+                             (unsigned long long) (hkv_rows_x >> 20), hkv_rows_ms);
+            } else {
+                std::fprintf(stderr, "strata: QuantLab: the dynamic host K/V: with the whole K/V placed this start could still page-lock %llu MiB "
+                                     "or more (measured in %.0f ms): no limit on the layer-major walk's rows\n",
+                             (unsigned long long) (kHkvRowsProbe >> 20), hkv_rows_ms);
+            }
         }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         // integrated gfx11 (kfd_quiet.hpp, LOAD): one staged copy each way on the null stream (the stream of the lent refill and of

@@ -37,6 +37,7 @@
 #include "mmq_resident_sort.hpp"
 #include "wmma_gemm.h"
 #include "strata/core/kv_host_dma.hpp"
+#include "strata/core/pin_budget.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
@@ -90,6 +91,37 @@ bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default 
 }  // namespace strata::kernels
 
 namespace {
+// QuantLab (12/06): the layer-major walk's residual rows (LmBufs::R_host) through the page-lock budget's wrappers
+// (core/pin_budget.hpp), so that the test ceiling (STRATA_TEST_PIN_BUDGET_MIB / STRATA_TEST_PIN_LEFT_KIB) counts them as
+// Windows' ceiling does: a test can then put a prompt's rows below or above what a start can still page-lock.  Without the
+// test ceiling this is cudaHostAlloc(cudaHostAllocDefault) / cudaFreeHost, as it was.
+void lm_rows_free(float*& p, size_t& have) {
+    if (p != nullptr) {
+        auto& s = strata::core::pin_detail::st();
+        std::lock_guard<std::mutex> g(s.mu);
+        strata::core::pin_detail::free_locked(s, p);
+    }
+    p = nullptr;
+    have = 0;
+}
+// (lm_prepare's host_grow for the rows: a block of `want_n` floats, the smaller one freed first; false: none is held)
+bool lm_rows_grow(float*& p, size_t& have, size_t want_n) {
+    if (have >= want_n) return true;
+    lm_rows_free(p, have);
+    void* q = nullptr;
+    {
+        auto& s = strata::core::pin_detail::st();
+        std::lock_guard<std::mutex> g(s.mu);
+        if (strata::core::pin_detail::alloc_locked(s, &q, want_n * 4, cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    p = (float*) q;
+    have = want_n;
+    return true;
+}
+
 // STRATA_PLE_BATCH for the prompt path: the user's variable wins; unset, it is on except for an engine built with CUDA 12.8 on a compute capability 12.0 card
 // (sm120_series.hpp ple_batch_default), which says so once.
 bool ple_batch_enabled() {
@@ -1891,7 +1923,7 @@ void Prefill::release() {
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
     if (impl_->lm.dev) cudaFree(impl_->lm.dev);
-    if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
+    lm_rows_free(impl_->lm.R_host, impl_->lm.R_host_n);   // QuantLab (12/06): as it was taken (lm_rows_grow)
     if (impl_->lm.tab_host) cudaFreeHost(impl_->lm.tab_host);
     if (impl_->lm.idsw_host) cudaFreeHost(impl_->lm.idsw_host);
     for (int b = 0; b < 2; ++b)
@@ -8658,9 +8690,7 @@ void Prefill::lm_release() {
         cudaStreamSynchronize(m.copy);
         // ... and the pinned RAM it took goes back too (fba136787: the auto walk keeps none of it between prompts; on
         // Windows the RAM copy has page-locked about all it may)
-        if (m.lm.R_host) cudaFreeHost(m.lm.R_host);
-        m.lm.R_host = nullptr;
-        m.lm.R_host_n = 0;
+        lm_rows_free(m.lm.R_host, m.lm.R_host_n);
     }
     m.lm.dev = nullptr;
     m.lm.loan = false;
@@ -8871,9 +8901,11 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         why = "no pinned RAM for the routing tables"; return 0;
     }
     if (!r_dev) {
-        int32_t* rh = (int32_t*) lb.R_host;
-        if (lm_rows_refused() || !host_grow(rh, lb.R_host_n, (size_t) s_use * D)) {   // (QuantLab 12/01: the test hook; 12/06: the dynamic host K/V's start)
-            lb.R_host = nullptr;
+        // (QuantLab 12/01: the test hook.  12/06: the dynamic host K/V's limit - rows past it are refused and leave what a refused
+        //  growth leaves, the smaller block freed - and the block through the page-lock budget's wrappers, lm_rows_grow)
+        const bool rows_ruled_out = lm_rows_refused((uint64_t) s_use * (uint64_t) D * 4);
+        if (rows_ruled_out) lm_rows_free(lb.R_host, lb.R_host_n);
+        if (rows_ruled_out || !lm_rows_grow(lb.R_host, lb.R_host_n, (size_t) s_use * D)) {
             // QuantLab pf-smooth (11/17): no pinned RAM for the rows (Windows, the RAM copy page-locked most of it: measured,
             // Sync-XS on an 8 GB card, a 6.6K super-chunk's 0.27 GB): the auto walk keeps them in VRAM instead, in a smaller
             // super-chunk (more of them) - not the chunk walk, whose loan this request already lent
@@ -8881,8 +8913,6 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             if (sv <= 0) { lm_pinned_refused_ = true; why = "no pinned RAM for the residual rows"; return 0; }
             r_dev = true;
             s_use = sv;
-        } else {
-            lb.R_host = (float*) rh;
         }
     }
     if (use_loan) {   // QuantLab pf-smooth: the buffers in the loan's two spans (lm_place), nothing allocated
@@ -8997,10 +9027,11 @@ bool Prefill::test_lm_rows_refused() {
     static const bool v = [] { const char* e = std::getenv("STRATA_TEST_LM_ROWS_REFUSED"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
-// QuantLab (12/06): see prefill.hpp (set once, before the first prompt; read by the walk's preparation)
-static std::atomic<bool> g_lm_rows_refused{false};
-void Prefill::set_lm_rows_refused(bool refused) { g_lm_rows_refused.store(refused, std::memory_order_relaxed); }
-bool Prefill::lm_rows_refused() { return test_lm_rows_refused() || g_lm_rows_refused.load(std::memory_order_relaxed); }
+// QuantLab (12/06): see prefill.hpp (set once, when the load is over and before the first prompt; read by the walk's preparation)
+static std::atomic<uint64_t> g_lm_rows_limit{UINT64_MAX};
+void Prefill::set_lm_rows_limit(uint64_t bytes) { g_lm_rows_limit.store(bytes, std::memory_order_relaxed); }
+uint64_t Prefill::lm_rows_limit() { return g_lm_rows_limit.load(std::memory_order_relaxed); }
+bool Prefill::lm_rows_refused(uint64_t bytes) { return test_lm_rows_refused() || bytes > g_lm_rows_limit.load(std::memory_order_relaxed); }
 
 uint64_t Prefill::layer_major_rows_bytes(int64_t tokens) { return (uint64_t) std::max<int64_t>(0, tokens) * (uint64_t) D * 4; }
 
@@ -9022,9 +9053,7 @@ uint64_t Prefill::release_lazy_page_locked() {
     if (m.copy) cudaStreamSynchronize(m.copy);
     if (m.lm.R_host != nullptr) {
         bytes += (uint64_t) m.lm.R_host_n * 4;
-        cudaFreeHost(m.lm.R_host);
-        m.lm.R_host = nullptr;
-        m.lm.R_host_n = 0;
+        lm_rows_free(m.lm.R_host, m.lm.R_host_n);
     }
     m.up_ring.release();
     return bytes;

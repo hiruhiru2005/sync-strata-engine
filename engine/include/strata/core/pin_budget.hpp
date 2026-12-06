@@ -30,6 +30,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace strata::core {
 
@@ -207,6 +208,29 @@ inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
         if (e2 != cudaSuccess) (void) cudaGetLastError();
         return e2;
     }
+}
+
+/// QuantLab (12/06): how much page-locked memory can still be had right now, up to `cap` bytes - blocks of 16 MiB until one
+/// is refused, then halves down to 1 MiB, and all of it given back.  cudaHostAlloc with cudaHostAllocDefault (the call of the
+/// prompt path's residual rows), through the test ceiling.  `cap` (a multiple of 16 MiB) back means "at least that much".
+/// The dynamic host K/V asks once, when the load is over (generate.cpp): nothing else page-locks at that moment.
+inline uint64_t pin_probe(uint64_t cap) {
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    std::vector<void*> held;
+    uint64_t got = 0;
+    for (uint64_t step = 16ull << 20; step >= (1ull << 20) && got < cap;) {
+        void* p = nullptr;
+        if (got + step <= cap && pin_detail::alloc_locked(s, &p, (size_t) step, cudaHostAllocDefault) == cudaSuccess) {
+            held.push_back(p);
+            got += step;
+            continue;
+        }
+        (void) cudaGetLastError();
+        step >>= 1;   // refused (or past the cap): a finer block
+    }
+    for (void* p : held) pin_detail::free_locked(s, p);
+    return got;
 }
 
 /// The sentence every hard failure ends with, so the app can recognise it in the log.
