@@ -27,6 +27,11 @@ struct SamplerParams {
     bool greedy = false;
     const float* logit_bias = nullptr; // optional device array [n_vocab], added BEFORE penalties/filters; -inf bans
     bool gumbel = false;         // STRATA_SPEC_GUMBEL=1: Gumbel-max pick keyed by (seed, counter, token id) - see sampler.cu
+    // QuantLab (12/06) the script guard (core/logit_bias.hpp): row t of a call reads `logit_bias_alt` in place of `logit_bias`
+    // when bit t of `bias_alt_rows` is set (a call has at most 32 rows: a verify window).  Both zero - every request without
+    // the guard - is the sampler as it was: each row reads `logit_bias`.  `logit_bias_alt` may be null (that row has no bias).
+    const float* logit_bias_alt = nullptr;
+    uint32_t bias_alt_rows = 0;
 };
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.

@@ -1068,7 +1068,9 @@ Verifier::~Verifier() {
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
+    if (logit_bias_alt_device_) cudaFree(logit_bias_alt_device_);   // QuantLab (12/06): the script guard
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
+    for (float* b : slot_alt_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
@@ -1214,6 +1216,26 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     }
     logit_bias_host_ = bias;
     sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
+    return true;
+}
+
+// QuantLab (12/06) the script guard: the array a window's released rows read (set_logit_bias, with its own buffer).
+bool Verifier::set_logit_bias_alt(const std::vector<float>& bias, std::string& err) {
+    if (next_ && !next_->set_logit_bias_alt(bias, err)) return false;
+    if (le_ >= 0 && le_ < g_->n_layers) return true;   // (as set_logit_bias: the last stage holds it)
+    const OnDevice on_device(device_);
+    if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
+        err = "logit_bias vocabulary size mismatch"; return false;
+    }
+    if (bias != logit_bias_alt_host_ && !bias.empty()) {
+        const size_t bytes = bias.size() * sizeof(float);
+        if ((!logit_bias_alt_device_ && cudaMalloc((void**) &logit_bias_alt_device_, bytes) != cudaSuccess) ||
+            cudaMemcpy(logit_bias_alt_device_, bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "cannot upload the released rows' logit_bias"; return false;
+        }
+    }
+    logit_bias_alt_host_ = bias;
+    sampling_.logit_bias_alt = bias.empty() ? nullptr : logit_bias_alt_device_;
     return true;
 }
 
@@ -5117,6 +5139,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ensure_head_logits(T);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
+        sp.bias_alt_rows = bias_alt_rows_;   // QuantLab (12/06) the script guard: this window's released rows (0 = none)
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
         if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
@@ -6069,6 +6092,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_sp_.assign(slots.size(), sampling_);
     slot_bias_dev_.assign(slots.size(), nullptr);
     slot_tail_.assign(slots.size(), {});
+    slot_guard_.assign(slots.size(), {});   // QuantLab (12/06): the script guard (set_slot_guard)
+    slot_alt_dev_.assign(slots.size(), nullptr);
+    slot_gtail_.assign(slots.size(), {});
+    slot_gskip_.assign(slots.size(), 0);
     if (metal_ == nullptr || !strata::metal_engine::window_init_slots(metal_, slots, err)) {
         if (err.empty()) err = "verify: the Metal window is not up";
         return false;
@@ -6096,6 +6123,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     slot_bias_dev_.assign(slots.size(), nullptr);
     slot_tail_.assign(slots.size(), {});
+    slot_guard_.assign(slots.size(), {});   // QuantLab (12/06): the script guard (set_slot_guard)
+    slot_alt_dev_.assign(slots.size(), nullptr);
+    slot_gtail_.assign(slots.size(), {});
+    slot_gskip_.assign(slots.size(), 0);
     std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
     if (g_batch_attn_rows || g_batch_gdn_groups) {   // #2234: which are on, and when attention cannot use its own
@@ -7025,6 +7056,33 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     return true;
 }
 
+// QuantLab (12/06) the script guard of a slot: its settings, and the bias its released rows read (set_slot_logit_bias's shape, with its own buffer).
+bool Verifier::set_slot_guard(int slot, const uint8_t* cls, const strata::core::ScriptGuard& guard, const std::vector<float>& alt, std::string& err) {
+    if (next_ && !next_->set_slot_guard(slot, cls, guard, alt, err)) return false;
+    if (le_ >= 0 && le_ < g_->n_layers) return true;
+    if (slot < 0 || slot >= (int) slot_guard_.size()) return true;
+    const OnDevice on_device(device_);
+    const bool on = cls != nullptr && guard.on();
+    if (on) slot_gcls_ = cls;
+    slot_guard_[(size_t) slot] = on ? guard : strata::core::ScriptGuard{};
+    slot_gtail_[(size_t) slot].clear();
+    slot_gskip_[(size_t) slot] = 0;
+    if (!on || alt.empty()) {
+        if (slot_alt_dev_[(size_t) slot]) cudaFree(slot_alt_dev_[(size_t) slot]);
+        slot_alt_dev_[(size_t) slot] = nullptr;
+        return true;
+    }
+    if (alt.size() != (size_t) n_vocab_) { err = "logit_bias vocabulary size mismatch"; return false; }
+    const size_t bytes = alt.size() * sizeof(float);
+    if (slot_alt_dev_[(size_t) slot] == nullptr) {
+        float* d = nullptr;
+        if (cudaMalloc((void**) &d, bytes) != cudaSuccess) { err = "cannot allocate the slot's released rows' logit_bias"; return false; }
+        slot_alt_dev_[(size_t) slot] = d;
+    }
+    if (cudaMemcpy(slot_alt_dev_[(size_t) slot], alt.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "cannot upload the slot's released rows' logit_bias"; return false; }
+    return true;
+}
+
 // One batch row's draw inputs: 0 = the row keeps the window's argmax token (a plain greedy slot), 1 = draw it with `sp` (+ `hist` / `hlen`), -1 = error.
 // Row t of the last window feeds last_tokens_[t] into slot last_rows_[t]; the penalty-history row is the slot's reply tail plus its tokens in this window up to t
 // (slot_penalty_rows), staged on the device like a solo window's.
@@ -7032,6 +7090,12 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
                             std::string& err) {
     constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
     sp = slot_sp_[(size_t) last_rows_[t]];
+    // QuantLab (12/06) the script guard: a released row reads the slot's own bias (maybe none) in place of the guarded array - guard_release_rows'
+    // rule for a solo window, over the slot's reply tail and its rows of this window (core/logit_bias.hpp)
+    if (const size_t gs = (size_t) last_rows_[t]; gs < slot_guard_.size() && slot_guard_[gs].on() && sp.logit_bias != nullptr &&
+        strata::core::guard_release_slot_row(slot_gcls_, (int) n_vocab_, slot_guard_[gs], last_rows_, last_tokens_, t, slot_gtail_[gs].data(),
+                                             (int64_t) slot_gtail_[gs].size(), slot_gskip_[gs]))
+        sp.logit_bias = slot_alt_dev_[gs];
     const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
     const bool bias = sp.logit_bias != nullptr;
     hist = nullptr;

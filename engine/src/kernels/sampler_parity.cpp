@@ -517,6 +517,72 @@ int main(int argc, char** argv) {
         std::vector<float> unchanged(l.size());
         check(cudaMemcpy(unchanged.data(), raw.l, l.size() * sizeof(float), cudaMemcpyDeviceToHost), "raw logits");
         if (unchanged != l) ++bad;
+        // QuantLab (12/06) the script guard's row choice: row t reads `logit_bias_alt` where bit t of `bias_alt_rows` is set (no
+        // bias when that array is null) and `logit_bias` elsewhere.  Compared, as above, against inputs biased row by row
+        // beforehand; with no bit set the second array is never read.
+        {
+            std::vector<float> alt(NV, 0.0f);
+            alt[0] = -std::numeric_limits<float>::infinity();
+            alt[5] = 30;
+            float* da = nullptr;
+            check(cudaMalloc(&da, NV * sizeof(float)), "alt bias malloc");
+            check(cudaMemcpy(da, alt.data(), NV * sizeof(float), cudaMemcpyHostToDevice), "alt bias upload");
+            int row_bad = 0, row_cases = 0;
+            for (uint32_t released : {0x0u, 0xAu, 0x5u, 0xFu, 0x8u}) for (bool with_alt : {true, false}) {
+                std::vector<float> mixed = l;
+                for (int t = 0; t < NT; ++t) {
+                    const bool rel = ((released >> t) & 1u) != 0;
+                    if (rel && !with_alt) continue;   // a released row without an array: its logits as they are
+                    const std::vector<float>& b = rel ? alt : bias;
+                    for (int v = 0; v < NV; ++v) mixed[t * NV + v] += b[v];
+                }
+                DeviceRows by_row(mixed, NT, hist, 4);
+                for (bool greedy : {true, false}) for (bool penalty : {false, true}) {
+                    strata::kernels::SamplerParams p;
+                    p.greedy = greedy; p.temperature = greedy ? 0 : 0.8f; p.seed = 71; p.top_k = 16;
+                    if (penalty) { p.penalty_last_n = 4; p.penalty_freq = 3; p.penalty_repeat = 1.1f; }
+                    const auto want = by_row.sample(p, nullptr);
+                    p.logit_bias = db; p.logit_bias_alt = with_alt ? da : nullptr; p.bias_alt_rows = released;
+                    const auto got = raw.sample(p, nullptr);
+                    ++row_cases;
+                    if (got != want) ++row_bad;
+                    // (greedy, no penalty: the pick is known - 7 under `bias`, 5 under `alt`, row 0's own 50 at token 0 with none;
+                    // the other rows with none are a tie among the plain logits, not pinned here)
+                    if (greedy && !penalty)
+                        for (int t = 0; t < NT; ++t) {
+                            const bool rel = ((released >> t) & 1u) != 0;
+                            const int known = !rel ? 7 : with_alt ? 5 : t == 0 ? 0 : -1;
+                            if (known >= 0 && got[(size_t) t] != known) ++row_bad;
+                        }
+                }
+            }
+            cudaFree(da);
+            // at the reporter's vocabulary scale: three rows, the middle one released, each array leaving one token
+            const int big_v = 248320;
+            const float ninf = -std::numeric_limits<float>::infinity();
+            std::vector<float> big((size_t) big_v * 3, 100.0f), only_a((size_t) big_v, ninf), only_b((size_t) big_v, ninf);
+            only_a[109266] = 0; only_b[200001] = 0;
+            float *dA = nullptr, *dB = nullptr;
+            check(cudaMalloc(&dA, (size_t) big_v * sizeof(float)), "row bias A malloc");
+            check(cudaMalloc(&dB, (size_t) big_v * sizeof(float)), "row bias B malloc");
+            check(cudaMemcpy(dA, only_a.data(), only_a.size() * sizeof(float), cudaMemcpyHostToDevice), "row bias A upload");
+            check(cudaMemcpy(dB, only_b.data(), only_b.size() * sizeof(float), cudaMemcpyHostToDevice), "row bias B upload");
+            {
+                DeviceRows three(big, 3, {}, 0);
+                for (bool greedy : {true, false}) {
+                    strata::kernels::SamplerParams p; p.greedy = greedy; p.logit_bias = dA; p.logit_bias_alt = dB; p.bias_alt_rows = 0x2u;
+                    ++row_cases;
+                    if (three.sample(p, nullptr) != std::vector<int>{109266, 200001, 109266}) ++row_bad;
+                    p.bias_alt_rows = 0;
+                    ++row_cases;
+                    if (three.sample(p, nullptr) != std::vector<int>{109266, 109266, 109266}) ++row_bad;
+                }
+            }
+            cudaFree(dA);
+            cudaFree(dB);
+            std::printf("%s  the script guard's row choice (%d cases)\n", row_bad ? "FAIL" : "ok  ", row_cases);
+            bad += row_bad;
+        }
         // The reporter's vocabulary scale, with only one permitted token: masked entries cannot win top-k tails.
         const int vocab = 248320;
         std::vector<float> large(vocab, 100), bans(vocab, -std::numeric_limits<float>::infinity());

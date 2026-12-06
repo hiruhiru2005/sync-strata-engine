@@ -1,0 +1,299 @@
+"""The script guard (serve/script_guard.py): character classes, the token table, a request's decision, the engine key and
+the server's wiring.  The table is also built from real vocabularies when STRATA_TEST_TOKENIZER_DIRS names their folders
+(os.pathsep between them: vocab.json, merges.txt, token_type.json, tokenizer.json) - the Qwen4 (Melc) and the
+Flash-Next (Sync) tokenizers on the PC that has them; without the variable that case is skipped."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from serve import script_guard as G
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, script_guard_args
+from serve.frontend import ChatTemplate
+
+JA, HANS, HANT, KO = 1, 2, 4, 8
+
+HIRAGANA_NO = "の"            # kana
+KONNICHIWA = "こんにちは"
+ZHE_S = "这"                  # simplified only
+ZHE_T = "這"                  # traditional (cp932 and euc_kr write it too)
+GUO_S = "国"                  # cp932 and gb2312
+NI = "你"                     # gb2312 and big5, not cp932
+HAN_KO = "한"                 # hangul
+BOPOMOFO = "ㄅ"
+TOKYO = "東京"            # written by several classes alike
+
+
+class FakeTokenizer:
+    """tokens as bytes, as strata_tokenizer's token_bytes gives them (a piece of a character is not UTF-8 alone)."""
+
+    def __init__(self, pieces):
+        self.tokens = list(pieces)
+
+    def token_bytes(self, i):
+        return self.tokens[i]
+
+
+def fake_vocab():
+    whole = [b"hello", b" the", b"<|im_start|>", b"1234", KONNICHIWA.encode(), HIRAGANA_NO.encode(), ZHE_S.encode(), ZHE_T.encode(),
+             GUO_S.encode(), (NI + "好").encode(), HAN_KO.encode(), BOPOMOFO.encode(), (HIRAGANA_NO + HAN_KO).encode(),
+             ("a" + ZHE_S + "b").encode(), TOKYO.encode(), "ー".encode(), "\U0001f600".encode()]
+    return FakeTokenizer(whole + [ZHE_S.encode()[:2], ZHE_S.encode()[2:]])   # the last two: a character cut in two
+
+
+class Characters(unittest.TestCase):
+    def test_classes(self):
+        self.assertEqual(G.char_class(HIRAGANA_NO), JA)
+        self.assertEqual(G.char_class("カ"), JA)                 # katakana
+        self.assertEqual(G.char_class("ｶ"), JA)                 # half-width katakana
+        self.assertEqual(G.char_class(HAN_KO), KO)
+        self.assertEqual(G.char_class(BOPOMOFO), HANT)
+        self.assertEqual(G.char_class(ZHE_S), HANS)
+        self.assertEqual(G.char_class(ZHE_T), JA | HANT | KO)
+        self.assertEqual(G.char_class(GUO_S), JA | HANS)
+        self.assertEqual(G.char_class(NI), HANS | HANT)
+        for ch in ["a", "1", " ", ".", "、", "・", "ー", "゠", "\U0001f600", "é"]:
+            self.assertEqual(G.char_class(ch), G.NONE, ascii(ch))
+        self.assertEqual(G.char_class("剝"), G.ALL)              # the yardstick's own exceptions: every class may write them
+        self.assertEqual(G.char_class("\U00020b9f"), G.ALL)
+
+    def test_text(self):
+        self.assertEqual(G.text_class("hello"), G.NONE)
+        self.assertEqual(G.text_class(KONNICHIWA), JA)
+        self.assertEqual(G.text_class("a" + ZHE_S + "b"), HANS)
+        self.assertEqual(G.text_class(GUO_S + ZHE_T), JA)           # (ja|hans) & (ja|hant|ko)
+        self.assertEqual(G.text_class(HIRAGANA_NO + HAN_KO), 0)     # no class writes both: lowered by every guard
+        self.assertEqual(G.text_class(""), G.NONE)
+
+
+class Table(unittest.TestCase):
+    def test_fake_vocabulary(self):
+        tok = fake_vocab()
+        table = G.token_classes(tok)
+        self.assertEqual(len(table), len(tok.tokens))
+        self.assertEqual(list(table), [G.NONE, G.NONE, G.NONE, G.NONE, JA, JA, HANS, JA | HANT | KO, JA | HANS, HANS | HANT, KO, HANT, 0,
+                                       HANS, G.text_class(TOKYO), G.NONE, G.NONE, G.NONE, G.NONE])
+        counts = G.table_counts(table)
+        self.assertEqual(counts["tokens"], len(tok.tokens))
+        self.assertEqual(counts["classed"], 11)
+        # what a guard that keeps the reply in ja lowers: the engine's rule, (cls & need) == 0 and (cls & spare) == 0
+        lowered = [i for i, c in enumerate(table) if c != G.NONE and not c & JA]
+        self.assertEqual(lowered, [6, 9, 10, 11, 12, 13])
+        self.assertEqual(counts["not_ja"], len(lowered))
+        spared = [i for i, c in enumerate(table) if c != G.NONE and not c & JA and not c & HANS]
+        self.assertEqual(spared, [10, 11, 12])                       # with hans spared, the simplified tokens stay
+
+    def test_a_token_the_tokenizer_cannot_give(self):
+        class Broken(FakeTokenizer):
+            def token_bytes(self, i):
+                if i == 1:
+                    raise KeyError(i)
+                return super().token_bytes(i)
+        self.assertEqual(list(G.token_classes(Broken([ZHE_S.encode(), b"x", HAN_KO.encode()]))), [HANS, G.NONE, KO])
+
+    def test_file(self):
+        tok = fake_vocab()
+        with tempfile.TemporaryDirectory() as d:
+            path = G.write_token_classes(tok, d)
+            self.assertEqual(path.read_bytes(), G.token_classes(tok))
+            self.assertEqual(path.stat().st_size, len(tok.tokens))   # exactly one byte per token id: the engine checks the size
+            stamp = path.stat().st_mtime_ns
+            self.assertEqual(G.write_token_classes(tok, d), path)    # the same table again: nothing is written
+            self.assertEqual(path.stat().st_mtime_ns, stamp)
+            self.assertEqual([p.name for p in Path(d).iterdir()], [path.name])
+            self.assertIsNone(G.write_token_classes(FakeTokenizer([b"a", b"b", TOKYO.encode()[:1]]), d))   # nothing to guard
+
+    @unittest.skipUnless(os.environ.get("STRATA_TEST_TOKENIZER_DIRS"), "STRATA_TEST_TOKENIZER_DIRS names no tokenizer folder")
+    def test_real_vocabularies(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+        import strata_tokenizer as ST
+        for folder in os.environ["STRATA_TEST_TOKENIZER_DIRS"].split(os.pathsep):
+            with self.subTest(folder=folder):
+                vocab = json.loads(Path(folder, "vocab.json").read_text(encoding="utf-8"))
+                tokens = [None] * len(vocab)
+                for text, i in vocab.items():
+                    tokens[i] = text
+                cfg = json.loads(Path(folder, "tokenizer.json").read_text(encoding="utf-8"))
+                tok = ST.Tokenizer(tokens, Path(folder, "merges.txt").read_text(encoding="utf-8").split("\n"),
+                                   json.loads(Path(folder, "token_type.json").read_text()), cfg.get("pre") or "qwen35", cfg.get("special_ids") or None)
+                table = G.token_classes(tok)
+                self.assertEqual(len(table), len(tokens))
+                counts = G.table_counts(table)
+                self.assertGreater(counts["not_ja"], 1000)
+                self.assertGreater(counts["not_hans"], 1000)
+                self.assertGreater(counts["not_ko"], 1000)
+                for text, want in [(KONNICHIWA, JA), (ZHE_S, HANS), (HAN_KO, KO), ("hello", None)]:
+                    for i in tok.encode(text):
+                        if want is None:
+                            self.assertEqual(table[i], G.NONE)
+                        elif table[i] != G.NONE:                     # (a piece of a character says nothing)
+                            self.assertEqual(table[i] & want, want, (ascii(text), i))
+                # a token of simplified-only characters is outside ja; kana is outside hans
+                self.assertTrue(any(table[i] != G.NONE and not table[i] & JA for i in tok.encode(ZHE_S + "是什么")))
+                self.assertTrue(any(table[i] != G.NONE and not table[i] & HANS for i in tok.encode(KONNICHIWA)))
+                with tempfile.TemporaryDirectory() as d:
+                    self.assertEqual(G.write_token_classes(tok, d).stat().st_size, len(tokens))
+
+
+def user(text):
+    return {"role": "user", "content": text}
+
+
+class Decision(unittest.TestCase):
+    def test_decide(self):
+        ja = KONNICHIWA + "。今日の天気は？"
+        self.assertEqual(G.decide(G.messages_evidence([user(ja)])), (JA, 0))
+        self.assertEqual(G.decide(G.messages_evidence([user(ZHE_S + "是什么？")])), (HANS, 0))
+        self.assertEqual(G.decide(G.messages_evidence([user("안녕하세요")])), (KO, 0))
+        self.assertIsNone(G.decide(G.messages_evidence([user("hello there")])))
+        self.assertIsNone(G.decide(G.messages_evidence([user(TOKYO)])))     # several classes write it alike: no decision
+        self.assertIsNone(G.decide({}))
+        # a text handed over inside a Japanese request: its classes are left alone
+        need, spare = G.decide(G.messages_evidence([user("次の文を訳して：" + ZHE_S + "是什么")]))
+        self.assertEqual(need, JA)
+        self.assertTrue(spare & HANS)
+        need, spare = G.decide(G.messages_evidence([user(ja + " " + HAN_KO)]))
+        self.assertEqual((need, spare), (JA, KO))
+
+    def test_roles_and_parts(self):
+        # the assistant's own replies and tool results are not counted: a mix-in that got through frees nothing
+        msgs = [{"role": "system", "content": "日本語で答えてください"},
+                {"role": "assistant", "content": ZHE_S * 50}, {"role": "tool", "content": HAN_KO * 50},
+                {"role": "user", "content": [{"type": "text", "text": "ありがとう"}, {"type": "image", "source": "x"},
+                                             {"type": "tool_result", "content": ZHE_S * 50}]}]
+        self.assertEqual(G.decide(G.messages_evidence(msgs)), (JA, 0))
+        self.assertEqual(G.messages_evidence([{"role": "user"}, {"role": "user", "content": None}, "x", None]), {})
+        self.assertEqual(G.messages_evidence(None), {})
+
+    def test_long_texts_are_counted_once(self):
+        text = KONNICHIWA * 100
+        first = G.text_evidence(text)
+        self.assertEqual(first, {JA: 500})
+        self.assertIs(G.text_evidence(KONNICHIWA * 100), first)       # an equal text of a later request
+        self.assertEqual(G.text_evidence("x" * 1000), {})
+
+    def test_request(self):
+        st = G.settings({}, environ={})
+        self.assertEqual(st, G.Settings("auto", 3.0, 32, 3))
+        msgs = [user(KONNICHIWA)]
+        self.assertEqual(G.request_guard({}, st, msgs), (JA, 0, 3.0, 32, 3))
+        self.assertEqual(G.request_guard({"strata_script_guard": True}, st, msgs), (JA, 0, 3.0, 32, 3))
+        self.assertEqual(G.request_guard({"strata_script_guard": 6}, st, msgs), (JA, 0, 6.0, 32, 3))
+        self.assertIsNone(G.request_guard({"strata_script_guard": False}, st, msgs))
+        self.assertIsNone(G.request_guard({}, st, [user("hello")]))
+        self.assertIsNone(G.request_guard({}, G.settings({"script_guard": "off"}, environ={}), msgs))
+        for bad in [0, -1, 101, "3", [3], float("nan"), float("inf")]:
+            with self.subTest(bad=str(bad)), self.assertRaises(ValueError):
+                G.request_guard({"strata_script_guard": bad}, st, msgs)
+            with self.assertRaises(ValueError):                      # ... also when the guard is off: a bad value is a 400 either way
+                G.request_guard({"strata_script_guard": bad}, G.settings({"script_guard": "off"}, environ={}), msgs)
+
+    def test_apply(self):
+        st = G.settings({}, environ={})
+        msgs = [user(KONNICHIWA)]
+        req = {}
+        G.apply(req, st, {"guard": 1}, msgs)
+        self.assertEqual(req[G.GUARD_KEY], (JA, 0, 3.0, 32, 3))
+        for info in [{}, {"guard": 0}, {"logit_bias": 1}, None]:     # an engine that does not say guard=1 gets no key
+            req = {G.GUARD_KEY: (JA, 0, 3.0, 32, 3)}
+            G.apply(req, st, info, msgs)
+            self.assertNotIn(G.GUARD_KEY, req)
+        req = {G.GUARD_KEY: [8, 0, 100, 0, 0]}                        # a client's own value never stays
+        G.apply(req, st, {"guard": 1}, [user("hello")])
+        self.assertNotIn(G.GUARD_KEY, req)
+
+
+class Settings(unittest.TestCase):
+    def test_values(self):
+        self.assertEqual(G.settings(None, environ={}), G.Settings("auto", 3.0, 32, 3))
+        self.assertEqual(G.settings({"script_guard": "off"}, environ={}).mode, "off")
+        self.assertEqual(G.settings({"script_guard": False}, environ={}).mode, "off")
+        self.assertEqual(G.settings({"script_guard": True}, environ={}).mode, "auto")
+        self.assertEqual(G.settings({"script_guard_bias": 6, "script_guard_window": 64, "script_guard_release": 0}, environ={}),
+                         G.Settings("auto", 6.0, 64, 0))
+        self.assertEqual(G.settings({}, environ={"STRATA_SCRIPT_GUARD": "0"}).mode, "off")
+        self.assertEqual(G.settings({}, environ={"STRATA_SCRIPT_GUARD": "1"}).mode, "auto")
+        for key, bad in [("script_guard", "on"), ("script_guard", 1), ("script_guard", None), ("script_guard_bias", 0), ("script_guard_bias", -3),
+                         ("script_guard_bias", 101), ("script_guard_bias", "3"), ("script_guard_bias", True), ("script_guard_window", -1),
+                         ("script_guard_window", 4097), ("script_guard_window", 1.5), ("script_guard_window", True),
+                         ("script_guard_release", -1), ("script_guard_release", 4097), ("script_guard_release", "3")]:
+            with self.subTest(key=key, bad=str(bad)), self.assertRaises(ValueError):
+                G.settings({key: bad}, environ={})
+
+
+class Wire(unittest.TestCase):
+    def test_engine_key(self):
+        self.assertEqual(G.engine_key((1, 0, 3.0, 32, 3)), " guard=1:0:3:32:3")
+        self.assertEqual(G.engine_key((1, 6, 0.5, 0, 0)), " guard=1:6:0.5:0:0")
+        self.assertEqual(G.engine_key((8, 15, 100, 4096, 4096)), " guard=8:15:100:4096:4096")
+        for bad in [None, [1, 0, 3.0, 32, 3], (1, 0, 3.0, 32), (0, 0, 3.0, 32, 3), (256, 0, 3.0, 32, 3), (1, 256, 3.0, 32, 3), (1, 0, 0, 32, 3),
+                    (1, 0, 101, 32, 3), (1, 0, 3.0, 4097, 3), (1, 0, 3.0, 32, -1), (True, 0, 3.0, 32, 3), (1.0, 0, 3.0, 32, 3),
+                    (1, 0, "3", 32, 3), "1:0:3:32:3", {"need": 1}]:
+            self.assertEqual(G.engine_key(bad), "", str(bad))
+
+    def test_sampling_keys(self):
+        self.assertEqual(StrataEngine.sampling_keys({G.GUARD_KEY: (1, 0, 3.0, 32, 3)}), " guard=1:0:3:32:3")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.7, G.GUARD_KEY: (1, 0, 3.0, 32, 3), "logit_bias": {"7": -100}}),
+                         " temperature=0.7 logit_bias=7:-100 guard=1:0:3:32:3")
+        self.assertEqual(StrataEngine.sampling_keys({G.GUARD_KEY: [1, 0, 3.0, 32, 3]}), "")   # JSON's list: a client cannot set it
+        self.assertEqual(StrataEngine.sampling_keys({"strata_script_guard": 6}), "")           # the request field alone sends nothing
+        self.assertNotIn("guard", StrataEngine.sampling_keys({G.GUARD_KEY: (1, 0, 3.0, 32, 3)}, hy4=True))
+        self.assertNotIn("guard", StrataEngine.sampling_keys({G.GUARD_KEY: (1, 0, 3.0, 32, 3)}, inkling=True))
+
+    def test_prepare_sets_the_request_key(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "ok", max_context=4096)
+        svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        self.assertEqual(svc.script_guard.mode, "auto")
+        msgs = [user(KONNICHIWA)]
+        req = {}
+        svc.prepare([dict(m) for m in msgs], None, {}, req=req)
+        self.assertNotIn(G.GUARD_KEY, req)                            # the mock engine does not say guard=1
+        engine.info = {**(getattr(engine, "info", None) or {}), "guard": 1}
+        req = {G.GUARD_KEY: "client"}
+        svc.prepare([dict(m) for m in msgs], None, {}, req=req)
+        self.assertEqual(req[G.GUARD_KEY], (JA, 0, 3.0, 32, 3))
+        req = {"strata_script_guard": False}
+        svc.prepare([dict(m) for m in msgs], None, {}, req=req)
+        self.assertNotIn(G.GUARD_KEY, req)
+        req = {}
+        svc.prepare([user("hello there")], None, {}, req=req)
+        self.assertNotIn(G.GUARD_KEY, req)
+        with self.assertRaises(ValueError):
+            svc.prepare([dict(m) for m in msgs], None, {}, req={"strata_script_guard": "strong"})
+        svc.script_guard = G.settings({"script_guard": "off"}, environ={})
+        req = {}
+        svc.prepare([dict(m) for m in msgs], None, {}, req=req)
+        self.assertNotIn(G.GUARD_KEY, req)
+        svc.prepare([dict(m) for m in msgs], None, {})                # without a request object: nothing to set, nothing raised
+
+    def test_engine_arguments(self):
+        tok = fake_vocab()
+        with tempfile.TemporaryDirectory() as d:
+            new = Path(d, "strata-new.exe")
+            new.write_bytes(b"\x00\x01 --mtp-draft-vocab \x00 --token-classes \x00")
+            old = Path(d, "strata-old.exe")
+            old.write_bytes(b"\x00\x01 --mtp-draft-vocab \x00")
+            saved = tempfile.tempdir
+            tempfile.tempdir = d
+            try:
+                args = script_guard_args({"args": []}, str(new), tok)
+                self.assertEqual(args[0], "--token-classes")
+                self.assertEqual(Path(args[1]).read_bytes(), G.token_classes(tok))
+                self.assertEqual(script_guard_args({"args": [], "script_guard": "auto"}, str(new), tok), args)
+                self.assertEqual(script_guard_args({"args": [], "script_guard": "off"}, str(new), tok), [])
+                self.assertEqual(script_guard_args({"args": []}, str(old), tok), [])               # an engine without the option
+                self.assertEqual(script_guard_args({"args": []}, str(Path(d, "missing.exe")), tok), [])
+                self.assertEqual(script_guard_args({"args": []}, str(new), FakeTokenizer([b"a", b"b"])), [])   # nothing to guard
+                self.assertEqual(script_guard_args({"args": []}, str(new), SimpleNamespace()), [])  # a tokenizer without tokens: said, not raised
+                with self.assertRaises(ValueError):
+                    script_guard_args({"args": [], "script_guard": "on"}, str(new), tok)
+            finally:
+                tempfile.tempdir = saved
+
+
+if __name__ == "__main__":
+    unittest.main()

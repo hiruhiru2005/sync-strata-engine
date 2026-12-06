@@ -1981,6 +1981,10 @@ struct Options {
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
     std::string mtp_draft_vocab;
+    /// QuantLab (12/06) --token-classes FILE (--serve; the server writes FILE from its tokenizer, terminal/serve/script_guard.py):
+    /// one byte per token id, what a request's guard= key reads (the script guard, core/logit_bias.hpp).  Empty: no guard,
+    /// and INFO has no guard=1.
+    std::string token_classes;
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
     std::string draft, draft_model;
@@ -2158,6 +2162,8 @@ void usage() {
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
                  "                       (head/all need the draft head's subset: --mtp-draft-vocab / rt/draft_vocab.bin)\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
+                 "  --token-classes FILE  --serve: the script guard's token classes, one byte per token id (the server\n"
+                 "                       writes it); a request's guard= key reads it.  STRATA_SCRIPT_GUARD=0: no guard\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = the MTP layer is not loaded at all, DFlash2 is the only drafter and a DFlash2 that cannot start is an error;\n"
@@ -5097,6 +5103,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
+        else if (a == "--token-classes") o.token_classes = next("--token-classes");   // QuantLab (12/06): the script guard
         else if (a == "--draft") {
             o.draft = next("--draft");
             if (o.draft == "auto") { o.draft = "dflash2"; o.draft_auto = true; }
@@ -18813,6 +18820,28 @@ int main(int argc, char** argv) {
             if (!(o.batch > 0 && o.batch_groups > 1 && !stages.empty() && piped_mtp && ver.deferred_commit_on())) return false;
             return (o.batch / o.batch_groups) * pm_slot_rows() <= batch_max_t();
         }();
+        // QuantLab (12/06) THE SCRIPT GUARD (core/logit_bias.hpp): the token classes a request's guard= key reads (--token-classes;
+        // the server writes the file from its tokenizer).  INFO says guard=1 when a request may ask for it, and the server asks
+        // only then.  A file that cannot be read, or of another size, is said once and the engine serves without the guard;
+        // STRATA_SCRIPT_GUARD=0 turns it off here.  Not with --pipeline-windows (a layer split's overlapped windows: a guarded
+        // request would have to decode serially, so the guard stays off there instead), and not on Metal (its window samples
+        // by itself and reads no released rows).
+        std::vector<uint8_t> guard_cls;
+        if (!o.token_classes.empty()) {
+            const char* ge = std::getenv("STRATA_SCRIPT_GUARD");
+            std::string gerr;
+            if (ge != nullptr && ge[0] == '0' && ge[1] == '\0')
+                std::fprintf(stderr, "strata serve: the script guard is off (STRATA_SCRIPT_GUARD=0)\n");
+#if defined(STRATA_GPU_METAL)
+            else std::fprintf(stderr, "strata serve: the script guard is not available on Metal: --token-classes is not read\n");
+#else
+            else if (pipe)
+                std::fprintf(stderr, "strata serve: the script guard is off with --pipeline-windows (the overlapped windows of a layer split)\n");
+            else if (!strata::core::load_token_classes(o.token_classes, (int) n_vocab, guard_cls, gerr))
+                std::fprintf(stderr, "strata serve: --token-classes: %s: serving without the script guard\n", gerr.c_str());
+#endif
+        }
+        const bool guard_cap = !guard_cls.empty();
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
             size_t free_b = 0, total_b = 0;
@@ -18840,7 +18869,7 @@ int main(int argc, char** argv) {
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "tail_role_token=%lld vram_elastic=%d "
-                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s engine=" STRATA_VERSION "\n",
+                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
                                          ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
@@ -18861,7 +18890,8 @@ int main(int argc, char** argv) {
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                        " batch_groups=" + std::to_string(o.batch_groups) +
-                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "");
+                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
+                        guard_cap ? " guard=1" : "");   // QuantLab (12/06): a request's guard= key is read (the script guard)
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
                 M.engine("version", STRATA_VERSION);
@@ -19539,6 +19569,8 @@ int main(int argc, char** argv) {
             std::vector<int32_t> ids;
             int64_t reply0 = 0;            ///< the index in `ids` where its penalty window starts (the last prompt token; 0 with STRATA_PENALTY_PROMPT=1)
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
+            int64_t guard0 = 0;            ///< QuantLab (12/06) the script guard: the index in `ids` where its reply begins for the guard (the last prompt token, always)
+            int guard_n = 0;               ///< its request's guard window when its rows can be released (guard= WINDOW with RELEASE above 0), else 0
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             bool cvec = true;              ///< the control vector setting `ids` were read with
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
@@ -20005,6 +20037,14 @@ int main(int argc, char** argv) {
                 if (ps.pen_n <= 0 || (t > 0 && rows[t - 1] == rows[t])) continue;
                 const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
                 ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
+            }
+            for (int t = 0; t < S; ++t) {   // QuantLab (12/06) the script guard: each guarded slot's reply tail for its guard window, as the penalties' above
+                const BSlot& ps = bs[(size_t) rows[t]];
+                if (ps.guard_n <= 0 || (t > 0 && rows[t - 1] == rows[t])) continue;
+                const int64_t gsize = (int64_t) ps.ids.size();
+                const int64_t gfrom = std::min<int64_t>(gsize, std::max<int64_t>(ps.guard0, gsize - ps.guard_n));
+                // (its rows before the reply - a slot reading its turn - are prompt tokens: not counted)
+                ver.set_slot_guard_tail(rows[t], ps.ids.data() + gfrom, gsize - gfrom, (int) std::clamp<int64_t>(ps.guard0 - pos[t], 0, 64));
             }
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
@@ -21057,6 +21097,13 @@ int main(int argc, char** argv) {
                                                                std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n));
                         ver.set_slot_history(grows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
                     }
+                    for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) {   // QuantLab (12/06) the script guard: the guarded slots' tails
+                        const BSlot& ps = bs[(size_t) grows[t]];
+                        if (ps.guard_n <= 0 || (t > 0 && grows[t - 1] == grows[t])) continue;
+                        const int64_t gsize = (int64_t) ps.ids.size();
+                        const int64_t gfrom = std::min<int64_t>(gsize, std::max<int64_t>(ps.guard0, gsize - ps.guard_n));
+                        ver.set_slot_guard_tail(grows[t], ps.ids.data() + gfrom, gsize - gfrom, (int) std::clamp<int64_t>(ps.guard0 - G.pos[t], 0, 64));
+                    }
                 }
                 const auto p4_l0 = p4.now();
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
@@ -21893,6 +21940,8 @@ int main(int argc, char** argv) {
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
             bool req_bias_present = false;
+            std::string req_guard_text;   // QuantLab (12/06) guard=NEED:SPARE:BIAS:WINDOW:RELEASE (the script guard, core/logit_bias.hpp)
+            bool req_guard_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
@@ -21948,6 +21997,7 @@ int main(int argc, char** argv) {
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+                    else if (key == "guard") { req_guard_text = tok.substr(eq + 1); req_guard_present = true; }
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
@@ -22014,6 +22064,26 @@ int main(int argc, char** argv) {
                 std::printf("ERR logit_bias: %s\n", bias_error.c_str());
                 continue;
             }
+            // QuantLab (12/06) THE SCRIPT GUARD (core/logit_bias.hpp).  It is applied only where the head's sampling runs anyway - a
+            // sampled request, one with a repeat / frequency / presence penalty, one with a logit_bias - so a plain greedy request
+            // keeps its fast path and its tokens.  `req_gbias` is what the guarded rows read (the request's own bias with the
+            // guard's subtracted); the released rows read `req_bias`.  Without the table (no --token-classes, STRATA_SCRIPT_GUARD=0,
+            // --pipeline-windows) the key is read and nothing is done.
+            strata::core::ScriptGuard req_guard;
+            if (req_guard_present) {
+                std::string guard_error;
+                if (!strata::core::parse_script_guard(req_guard_text, req_guard, guard_error)) {
+                    std::printf("ERR guard: %s\n", guard_error.c_str());
+                    continue;
+                }
+            }
+            std::vector<float> req_gbias;
+            bool req_guard_on = guard_cap && req_guard.on() &&
+                                (req_temperature > 0.0f || !req_bias.empty() ||
+                                 (req_penalty_last_n > 0 && (req_penalty_repeat != 1.0f || req_penalty_freq != 0.0f || req_penalty_present != 0.0f)));
+            if (req_guard_on && strata::core::guard_bias(guard_cls.data(), (int) n_vocab, req_guard, req_bias, req_gbias) == 0)
+                req_guard_on = false;   // no token of this vocabulary is outside the classes asked for: nothing to guard
+            static const std::vector<float> no_bias;
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             auto request_sampling = [&]() {
                 strata::kernels::SamplerParams s;
@@ -22504,7 +22574,9 @@ int main(int argc, char** argv) {
                     }
                     const strata::kernels::SamplerParams rd_sp = request_sampling();
                     ver.set_slot_sampling(b, rd_sp);   // the request's own sampling, row by row
-                    if (!ver.set_slot_logit_bias(b, req_bias, err)) {   // and its own logit bias
+                    // (QuantLab 12/06, the script guard: its guarded rows read req_gbias, the released ones its own bias)
+                    if (!ver.set_slot_logit_bias(b, req_guard_on ? req_gbias : req_bias, err) ||   // and its own logit bias
+                        !ver.set_slot_guard(b, guard_cls.data(), req_guard_on ? req_guard : strata::core::ScriptGuard{}, req_bias, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -22538,6 +22610,9 @@ int main(int argc, char** argv) {
                         sl.pen_n = slot_pen ? std::min(rd_sp.penalty_last_n, kPenaltyWindowCap) : 0;
                         sl.reply0 = (int64_t) strata::kernels::penalty_window_from((size_t) (n - 1), rd_pen_prompt);
                         if (req_pen_from >= 0 && !rd_pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);
+                        // QuantLab (12/06) the script guard's window: the reply alone, from the last prompt token
+                        sl.guard_n = req_guard_on && req_guard.release > 0 ? req_guard.window : 0;
+                        sl.guard0 = req_pen_from >= 0 ? std::min<int64_t>(n - 1, req_pen_from) : n - 1;
                     }
                     // the turn boundary the read checkpoints (the last <|im_start|> past where it starts, as the prompt
                     // path splits its read; #458: not the server's trailing effort turn)
@@ -24945,10 +25020,15 @@ int main(int argc, char** argv) {
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
-            if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
+            // QuantLab (12/06) the script guard: the guarded rows read req_gbias and the released ones the request's own bias; no
+            // row is released until a window says so (the rows are set before every decode window, below).  (Never with `pipe`:
+            // guard_cap is false there.)
+            if (!ver.set_logit_bias(req_guard_on ? req_gbias : req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err)) ||
+                !ver.set_logit_bias_alt(req_guard_on ? req_bias : no_bias, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            ver.set_bias_alt_rows(0);
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
@@ -25360,6 +25440,10 @@ int main(int argc, char** argv) {
             // last token, which joins the window as the fed-back head `x`.
             size_t pen_gen0 = strata::kernels::penalty_window_from(consumed.size(), pen_prompt);
             if (req_pen_from >= 0 && !pen_prompt) pen_gen0 = std::min<size_t>(pen_gen0, (size_t) req_pen_from);   // a continued request: its reply began earlier
+            // QuantLab (12/06) the script guard counts the reply alone, whatever STRATA_PENALTY_PROMPT says: from the prompt's last
+            // token (index n - 1; a merged first window feeds the prompt tokens before it too - they are not counted)
+            size_t guard_gen0 = (size_t) std::max<int64_t>(n - 1, 0);
+            if (req_pen_from >= 0) guard_gen0 = std::min<size_t>(guard_gen0, (size_t) req_pen_from);
             const char* finish = "length";
             ThinkGap think_gap = think_gap_start(ids, o.native_shards.empty() ? std::string() : o.native_shards.front(), o.eos_ids,
                                                  ver.vocab());   // STRATA_QL_THINK_NO_EOS (on by default)
@@ -26668,6 +26752,16 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
+                // QuantLab (12/06) the script guard: this window's released rows (they read the request's own bias), counted over the
+                // penalty rows' tails - the reply so far, the fed-back head, then the drafts before the row - so drafting cannot
+                // change which rows are released
+                if (req_guard_on) {
+                    const size_t gfrom = std::min(guard_gen0, consumed.size());
+                    const int gskip = (int) std::min<size_t>(guard_gen0 - gfrom, (size_t) (T - 1));   // a merged first window's prompt rows
+                    ver.set_bias_alt_rows(strata::core::guard_release_rows(guard_cls.data(), (int) n_vocab, req_guard, consumed.data() + gfrom,
+                                                                          (int64_t) (consumed.size() - gfrom), window.data() + gskip, T - gskip)
+                                          << gskip);
+                }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {
@@ -27700,7 +27794,9 @@ int main(int argc, char** argv) {
                 const auto tc1 = Clock::now();
                 if (cont) {
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
-                    if (!ver.set_slot_logit_bias(admit_slot, req_bias, err)) {   // and its own logit bias
+                    // (QuantLab 12/06, the script guard: its guarded rows read req_gbias, the released ones its own bias)
+                    if (!ver.set_slot_logit_bias(admit_slot, req_guard_on ? req_gbias : req_bias, err) ||   // and its own logit bias
+                        !ver.set_slot_guard(admit_slot, guard_cls.data(), req_guard_on ? req_guard : strata::core::ScriptGuard{}, req_bias, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -27722,6 +27818,10 @@ int main(int argc, char** argv) {
                         sl.pen_n = slot_pen ? std::min(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;
                         sl.reply0 = (int64_t) strata::kernels::penalty_window_from(live.size() > 0 ? live.size() - 1 : 0, pen_prompt);
                         if (req_pen_from >= 0 && !pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);   // a continued request (prompt + what it generated): the reply began earlier
+                        // QuantLab (12/06) the script guard's window: the reply alone, from the last prompt token
+                        sl.guard_n = req_guard_on && req_guard.release > 0 ? req_guard.window : 0;
+                        sl.guard0 = live.size() > 0 ? (int64_t) live.size() - 1 : 0;
+                        if (req_pen_from >= 0) sl.guard0 = std::min<int64_t>(sl.guard0, req_pen_from);
                     }
 #if defined(STRATA_HAVE_DFLASH2)
                     if (batch_df2) {

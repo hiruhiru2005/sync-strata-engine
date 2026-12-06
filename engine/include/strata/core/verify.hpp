@@ -26,6 +26,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/logit_bias.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -190,10 +191,24 @@ public:
     void set_sampling(const strata::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+        sampling_.logit_bias_alt = logit_bias_alt_host_.empty() ? nullptr : logit_bias_alt_device_;   // QuantLab (12/06): the script guard
+        sampling_.bias_alt_rows = 0;   // (the rows are a window's: set_bias_alt_rows, read where run() samples)
         if (next_) next_->set_sampling(sp);
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    /// QuantLab (12/06) THE SCRIPT GUARD (core/logit_bias.hpp).  A guarded request gives set_logit_bias the GUARDED array
+    /// (its own bias with the guard's subtracted) and, here, the array its RELEASED rows read instead: the request's own
+    /// logit_bias, or empty for none.  Empty clears it; copied only when changed, on the final stage's device.
+    bool set_logit_bias_alt(const std::vector<float>& bias, std::string& err);
+    /// The released rows of the windows run() samples from now on: bit t = row t reads set_logit_bias_alt's array (none
+    /// set: that row has no bias).  0 - every request without the guard - = every row reads set_logit_bias's, the sampler
+    /// as it was.  The engine sets it before every window of a guarded request and clears it when a request starts.
+    /// Reaches the last stage.  (The pipelined windows, pl_finish, and the Metal window do not read it: no guard there.)
+    void set_bias_alt_rows(uint32_t rows) {
+        bias_alt_rows_ = rows;
+        if (next_) next_->set_bias_alt_rows(rows);
+    }
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -358,6 +373,21 @@ public:
     void set_slot_history(int slot, const int32_t* tail, int64_t n) {
         if (slot >= 0 && slot < (int) slot_tail_.size()) slot_tail_[(size_t) slot].assign(tail, tail + (n > 0 ? n : 0));
         if (next_) next_->set_slot_history(slot, tail, n);
+    }
+    /// QuantLab (12/06) the script guard of a slot (core/logit_bias.hpp): `guard` over the table `cls` (one byte per token id, alive while the slot decodes; a
+    /// guard that is off, or a null table, clears it) and the bias its RELEASED rows read (`alt`: the request's own logit_bias, empty = none).  The slot's
+    /// set_slot_logit_bias array is then the guarded one.  Reaches the last stage.
+    bool set_slot_guard(int slot, const uint8_t* cls, const strata::core::ScriptGuard& guard, const std::vector<float>& alt, std::string& err);
+    /// The guarded slot's reply tail for the guard's window: the `n` tokens its session consumed since the reply began (the last `guard.window` are used), the
+    /// fed-back head not included - set_slot_history's tail, but always of the reply alone.  `skip`: how many of the slot's FIRST rows in its next window feed
+    /// prompt tokens before the reply (a slot reading its turn): they are not counted, and are never released.  Set before every batch window that holds the
+    /// slot while it is guarded; reaches the last stage.
+    void set_slot_guard_tail(int slot, const int32_t* tail, int64_t n, int skip) {
+        if (slot >= 0 && slot < (int) slot_gtail_.size()) {
+            slot_gtail_[(size_t) slot].assign(tail, tail + (n > 0 ? n : 0));
+            slot_gskip_[(size_t) slot] = skip > 0 ? skip : 0;
+        }
+        if (next_) next_->set_slot_guard_tail(slot, tail, n, skip);
     }
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
@@ -548,6 +578,12 @@ private:
     std::vector<strata::kernels::SamplerParams> slot_sp_;
     std::vector<float*> slot_bias_dev_;                  ///< per slot: its logit bias on the device (null = none)
     std::vector<std::vector<int32_t>> slot_tail_;        ///< per slot: its reply tail for the penalty window (set_slot_history)
+    // QuantLab (12/06) the script guard of the batch slots (set_slot_guard / set_slot_guard_tail)
+    const uint8_t* slot_gcls_ = nullptr;                 ///< the token-class table (the engine's, one byte per token id)
+    std::vector<strata::core::ScriptGuard> slot_guard_;  ///< per slot: its guard (off = none)
+    std::vector<float*> slot_alt_dev_;                   ///< per slot: the bias its released rows read, on the device (null = none)
+    std::vector<std::vector<int32_t>> slot_gtail_;       ///< per slot: its reply tail for the guard's window
+    std::vector<int> slot_gskip_;                        ///< per slot: its first rows of the next window that feed prompt tokens
     int32_t* slot_hist_d_ = nullptr;                     ///< the penalty-history rows of the current batch window (device)
     size_t slot_hist_cap_ = 0;
     bool sample_rows(int S, std::string& err);
@@ -631,6 +667,9 @@ private:
 #endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
+    std::vector<float> logit_bias_alt_host_;   ///< QuantLab (12/06) the script guard: set_logit_bias_alt's array
+    float* logit_bias_alt_device_ = nullptr;
+    uint32_t bias_alt_rows_ = 0;               ///< set_bias_alt_rows: the released rows of the windows run() samples
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows

@@ -354,6 +354,7 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import script_guard as guard_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -1720,7 +1721,9 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
-        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+        # the script guard (serve/script_guard.py): the server's own key (GUARD_KEY, a tuple), only for an engine that says guard=1
+        return (keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+                + guard_api.engine_key(sampling.get(guard_api.GUARD_KEY)))
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -3912,6 +3915,25 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     return ["--tail-role-token", str(role[0])]
 
 
+def script_guard_args(cfg: dict, exe: str, tok) -> list[str]:
+    """QuantLab (12/06) the script guard (serve/script_guard.py): ["--token-classes", FILE] for an engine that knows the
+    option - FILE is the tokenizer's class table, one byte per token id, written once per vocabulary - or [] when the
+    config says "script_guard": "off" (or STRATA_SCRIPT_GUARD=0), the engine is older, or no token of this vocabulary
+    is outside any class.  The engine then says guard=1 in its INFO line and a request may carry the guard's key.
+    ValueError for a bad "script_guard..." value."""
+    st = guard_api.settings(cfg)
+    if st.mode != "auto" or hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg):
+        return []
+    if not engine_has_text(engine_binary(exe, cfg), b"--token-classes"):
+        return []
+    try:
+        path = guard_api.write_token_classes(tok)
+    except Exception as e:                             # noqa: BLE001 - a start never fails because of the guard
+        print(f"[strata] script guard: its token table could not be written ({type(e).__name__}: {e}); starting without it", flush=True)
+        return []
+    return ["--token-classes", str(path)] if path is not None else []
+
+
 def apply_ready_timeout(cfg: dict) -> None:
     """The config's "engine_ready_s": how long a start may take before READY (default ENGINE_READY_S, 900).  A model of 300+ GB read
     from a slow disk needs more.  ValueError for anything but a number > 0."""
@@ -4655,6 +4677,7 @@ class Service:
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
+        self.script_guard = guard_api.settings({})       # QuantLab (12/06): the config's "script_guard..." (serve/script_guard.py)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.undeclared_tool_calls = "text"               # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
         self.tool_call_recovery = True                    # default on (0.2.8): tool calls in forms next to the template's; config "tool_call_recovery": false turns it off
@@ -5938,6 +5961,10 @@ class Service:
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
+        # QuantLab (12/06) the script guard (serve/script_guard.py): the request's guard from its user and system text,
+        # for an engine that says guard=1.  A bad "strata_script_guard" is a 400 before anything is sent.
+        if isinstance(req, dict):
+            guard_api.apply(req, self.script_guard, getattr(self.engine, "info", None), messages)
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
@@ -9289,7 +9316,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
         exe2 = cfg2["exe"] if os.path.isabs(cfg2["exe"]) else os.path.abspath(os.path.join(cfg2.get("cwd") or ".", cfg2["exe"]))
     env2 = child_env(cfg2, offline=offline)
     configure_batch_telemetry_env(env2, cfg2, batch_telemetry)
-    effort2 = effort_end_args(cfg2, exe2, tok)
+    effort2 = (effort_end_args(cfg2, exe2, tok) or []) + script_guard_args(cfg2, exe2, tok)
     engine = StrataEngine(exe2, engine_args(cfg2, exe2) + (effort2 or []), cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
                           retry_args=mtp_retry_args(cfg2, exe2, effort2), retry_vram_args=nodraft_retry_args(cfg2, exe2, effort2))
     engine.info["split_fallback"] = True
@@ -9938,6 +9965,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config {e}")
         try:
             effort_end = effort_end_args(cfg, exe, tok)  # #458
+            start_extra = (effort_end or []) + script_guard_args(cfg, exe, tok)   # QuantLab (12/06): the script guard's token table
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         from serve import replicas as rp
@@ -9953,11 +9981,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except split_mod.SplitConfigError as e:
             raise SystemExit(f"[strata] config {e}")
         if groups:
-            engine = start_replicas(cfg, groups, exe, effort_end or [], lazy, offline=a.offline)
+            engine = start_replicas(cfg, groups, exe, start_extra, lazy, offline=a.offline)
         elif split:
-            engine = start_split(cfg, split, exe, effort_end or [], lazy, offline=a.offline)
+            engine = start_split(cfg, split, exe, start_extra, lazy, offline=a.offline)
         else:
-            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            engine = start_engine_or_fallback(cfg, exe, start_extra, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         if isinstance(engine, StrataEngine):            # QuantLab F (11/17): how a restart after a crash loosens the start
             try:
@@ -10157,6 +10185,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
     svc.repeat_stop_tokens = rs
+    try:
+        svc.script_guard = guard_api.settings(cfg)      # QuantLab (12/06): "script_guard": "auto" (the default) | "off", and its three numbers
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}")
     svc.effort_end = bool(effort_end)                   # #458: "effort_position": "end" with an engine that has it
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
         svc.reasoning_budget_configured = True

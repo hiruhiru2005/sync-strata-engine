@@ -98,6 +98,13 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
     return logit;
 }
 
+// QuantLab (12/06) the script guard (core/logit_bias.hpp): the bias array row `t` of a call reads - the request's own
+// (`logit_bias_alt`, maybe none) where the guard released the row, else `logit_bias`.  With `bias_alt_rows` 0 this is
+// `p.logit_bias`: a request without the guard reads what it always read.
+__device__ __forceinline__ const float* row_bias(const SamplerParams& p, int t) {
+    return ((p.bias_alt_rows >> (t & 31)) & 1u) ? p.logit_bias_alt : p.logit_bias;
+}
+
 /// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
 ///
 /// **WHY THIS IS A SEPARATE KERNEL AND NOT A BRANCH.**  `sampler_kernel` is launched as a grid over TOKENS
@@ -122,6 +129,7 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
                                       int pmin, int plen, int* __restrict__ out) {
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
+    const float* const lb = row_bias(p, t);   // QuantLab (12/06): the script guard's row choice
     (void) pmin;
     const int* hrow = history ? history + (size_t) t * history_len : nullptr;
     int hlen = 0;
@@ -159,7 +167,7 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     float bv = __int_as_float(0xff800000);   // -inf
     int best = n_vocab;
     for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-        const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+        const float s = apply_penalties(lb ? l[v] + lb[v] : l[v], hit_count(v), p);
         if (s > bv) { bv = s; best = v; }
     }
     for (int off = 16; off > 0; off >>= 1) {
@@ -300,6 +308,7 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
     const float* l = logits + (size_t) t * n_vocab;
+    const float* const lb = row_bias(p, t);   // QuantLab (12/06): the script guard's row choice
 
     // Temperature is needed by BOTH stages below, so it is computed here; the chain still APPLIES it after
     // the truncation filters - the survivors are chosen on the raw logits and only then scaled.
@@ -356,7 +365,7 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
             bool taken = false;
             for (int j = 0; j < i; ++j) if (sel_ids[j] == v) { taken = true; break; }
             if (taken) continue;
-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            const float s = apply_penalties(lb ? l[v] + lb[v] : l[v], hit_count(v), p);
             if (s > bv) { bv = s; best = v; }
         }
         for (int off = 16; off > 0; off >>= 1) {
@@ -564,6 +573,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
                          int history_len, const SamplerParams p, int* __restrict__ out) {
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
+    const float* const lb = row_bias(p, t);   // QuantLab (12/06): the script guard's row choice
 
     // the penalty window and its membership bitmap, exactly as in `sampler_kernel`
     const int* hrow = history ? history + (size_t) t * history_len : nullptr;
@@ -602,7 +612,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         float bv = __int_as_float(0xff800000);   // -inf
         int best = n_vocab;
         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            const float s = apply_penalties(lb ? l[v] + lb[v] : l[v], hit_count(v), p);
             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
         }
         for (int off = 16; off > 0; off >>= 1) {
@@ -699,6 +709,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
                           int history_len, const SamplerParams p, int k, int n_blocks, int2* __restrict__ cand) {
     const int t = blockIdx.y;
     const float* l = logits + (size_t) t * n_vocab;
+    const float* const lb = row_bias(p, t);   // QuantLab (12/06): the script guard's row choice
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     const int blo = (int) blockIdx.x * kSplitBlockSpan;
 
@@ -731,7 +742,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 #pragma unroll
     for (int j = 0; j < kSplitPerLane; ++j) {
         const int v = lo + 32 * j + lane;
-        s[j] = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+        s[j] = v < n_vocab ? (lb ? l[v] + lb[v] : l[v]) : __int_as_float(0xff800000);
     }
     if (use_bits) {
 #pragma unroll
@@ -1279,7 +1290,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         }();
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
+        if (!(multi && shmem == 0 && !p.logit_bias && p.bias_alt_rows == 0 && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
     } else if (sampled_path() == SampledPath::Old) {
