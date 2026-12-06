@@ -41,6 +41,11 @@ NONE = 0xFF                                      # says nothing
 DEFAULT_BIAS = 3.0
 DEFAULT_WINDOW = 32
 DEFAULT_RELEASE = 3
+# The least bias a config or a request may ask for (12/07, the review's C3).  The engine reads the key's bias as a float and
+# refuses 0: a number such as 1e-50 passed "above 0" here, reached the engine as a 0 and failed the request there (ERR guard)
+# instead of being a 400 here.
+MIN_BIAS = 1e-6
+MAX_BIAS = 100.0
 
 Settings = namedtuple("Settings", "mode bias window release")
 
@@ -120,10 +125,26 @@ def table_counts(table: bytes) -> dict:
     return out
 
 
+_table_memo = None   # (tokenizer, its token count, its table): the table of the server's tokenizer, built once
+
+
+def _table_of(tok) -> bytes:
+    """token_classes(tok), built once for a tokenizer (12/07, the review's C4): a server that starts its engine a second
+    time - the split's fallback - asks again, and the table is a pass over the whole vocabulary."""
+    global _table_memo
+    memo = _table_memo
+    n = len(tok.tokens)
+    if memo is not None and memo[0] is tok and memo[1] == n:
+        return memo[2]
+    table = token_classes(tok, n)
+    _table_memo = (tok, n, table)
+    return table
+
+
 def write_token_classes(tok, directory=None):
     """Write the table where the engine can read it and return its path, or None when no token of this vocabulary is
     outside any class (nothing to guard).  The name carries the table's hash, so a second start writes nothing."""
-    table = token_classes(tok)
+    table = _table_of(tok)
     if all(b in (NONE, ALL) for b in set(table)):
         return None
     folder = Path(directory) if directory is not None else Path(tempfile.gettempdir())
@@ -151,8 +172,8 @@ def settings(cfg: dict | None, environ=None) -> Settings:
     if mode not in ("auto", "off"):
         raise ValueError(f'"script_guard" must be "auto" (the default) or "off", not {mode!r}')
     bias = cfg.get("script_guard_bias", DEFAULT_BIAS)
-    if isinstance(bias, bool) or not isinstance(bias, (int, float)) or not 0.0 < float(bias) <= 100.0:
-        raise ValueError(f'"script_guard_bias" must be a number above 0, at most 100, not {bias!r}')
+    if isinstance(bias, bool) or not isinstance(bias, (int, float)) or not MIN_BIAS <= float(bias) <= MAX_BIAS:
+        raise ValueError(f'"script_guard_bias" must be a number from {MIN_BIAS:g} to {MAX_BIAS:g}, not {bias!r}')
     window = cfg.get("script_guard_window", DEFAULT_WINDOW)
     if isinstance(window, bool) or not isinstance(window, int) or not 0 <= window <= 4096:
         raise ValueError(f'"script_guard_window" must be a whole number from 0 to 4096, not {window!r}')
@@ -170,11 +191,17 @@ def settings(cfg: dict | None, environ=None) -> Settings:
 _EVIDENCE = re.compile("[ᄀ-ᇿ぀-㆏ㇰ-ㇿ㐀-䶿一-鿿가-힯豈-﫿"
                        "ｦ-ﾟ\U00020000-\U0003ffff]")
 
-# A conversation sends its history again with every turn: a long text's evidence is counted once.
+# A conversation sends its history again with every turn: a long text's evidence is counted once.  The memo is keyed by
+# the text's SHA-1 and length, not by the text (12/07, the review's C1: 512 long documents, pasted again and again, stayed
+# in memory as keys - tens of MB; a key is now 28 bytes).
 _TEXT_MIN = 256
 _TEXT_MAX = 512
 _text_memo: OrderedDict = OrderedDict()
 _text_lock = threading.Lock()
+
+
+def _text_key(text: str):
+    return hashlib.sha1(text.encode("utf-8", "surrogatepass"), usedforsecurity=False).digest(), len(text)
 
 
 def _count(text: str) -> dict:
@@ -192,14 +219,15 @@ def text_evidence(text: str) -> dict:
         return {}
     if len(text) < _TEXT_MIN:
         return _count(text)
+    key = _text_key(text)
     with _text_lock:
-        got = _text_memo.get(text)
+        got = _text_memo.get(key)
         if got is not None:
-            _text_memo.move_to_end(text)
+            _text_memo.move_to_end(key)
             return got
     got = _count(text)
     with _text_lock:
-        _text_memo[text] = got
+        _text_memo[key] = got
         while len(_text_memo) > _TEXT_MAX:
             _text_memo.popitem(last=False)
     return got
@@ -250,9 +278,9 @@ def request_bias(req: dict | None, st: Settings):
         return st.bias
     if v is False:
         return None
-    if isinstance(v, (int, float)) and 0.0 < float(v) <= 100.0:
+    if not isinstance(v, bool) and isinstance(v, (int, float)) and MIN_BIAS <= float(v) <= MAX_BIAS:
         return float(v)
-    raise ValueError("strata_script_guard: expected true, false or a number above 0, at most 100")
+    raise ValueError(f"strata_script_guard: expected true, false or a number from {MIN_BIAS:g} to {MAX_BIAS:g}")
 
 
 def request_guard(req: dict | None, st: Settings, messages):
@@ -270,8 +298,13 @@ def apply(req: dict, st: Settings, info, messages) -> None:
     """Put the request's guard into `req` (GUARD_KEY) for an engine that says guard=1; a client's own value never
     stays.  ValueError for a bad "strata_script_guard"."""
     req.pop(GUARD_KEY, None)
+    if not (isinstance(info, dict) and info.get("guard") == 1):
+        # (12/07, the review's C2) an engine that does not say guard=1 - Metal, an older one, no table: the messages are
+        # not read at all.  The request's own value is still checked: a bad one is a 400 whatever the engine is.
+        request_bias(req, st)
+        return
     guard = request_guard(req, st, messages)
-    if guard is not None and isinstance(info, dict) and info.get("guard") == 1:
+    if guard is not None:
         req[GUARD_KEY] = guard
 
 
@@ -284,6 +317,6 @@ def engine_key(value) -> str:
         return ""
     if isinstance(bias, bool) or not isinstance(bias, (int, float)):
         return ""
-    if not (1 <= need <= 255 and 0 <= spare <= 255 and 0.0 < float(bias) <= 100.0 and 0 <= window <= 4096 and 0 <= release <= 4096):
+    if not (1 <= need <= 255 and 0 <= spare <= 255 and MIN_BIAS <= float(bias) <= MAX_BIAS and 0 <= window <= 4096 and 0 <= release <= 4096):
         return ""
     return f" guard={need}:{spare}:{float(bias):.6g}:{window}:{release}"

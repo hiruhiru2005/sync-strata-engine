@@ -106,6 +106,28 @@ class Table(unittest.TestCase):
             self.assertEqual([p.name for p in Path(d).iterdir()], [path.name])
             self.assertIsNone(G.write_token_classes(FakeTokenizer([b"a", b"b", TOKYO.encode()[:1]]), d))   # nothing to guard
 
+    def test_the_table_is_built_once_for_a_tokenizer(self):
+        # (12/07, the review's C4) a server that starts its engine a second time - the split's fallback - asks for the table
+        # again: the pass over the vocabulary is not made again, and the file it finds is not written again
+        class Counting(FakeTokenizer):
+            asked = 0
+
+            def token_bytes(self, i):
+                self.asked += 1
+                return super().token_bytes(i)
+        tok = Counting(fake_vocab().tokens)
+        with tempfile.TemporaryDirectory() as d:
+            path = G.write_token_classes(tok, d)
+            self.assertEqual(tok.asked, len(tok.tokens))
+            self.assertEqual(G.write_token_classes(tok, d), path)
+            self.assertEqual(tok.asked, len(tok.tokens))             # the second start: no token asked for again
+            self.assertEqual(path.read_bytes(), G.token_classes(FakeTokenizer(tok.tokens)))
+            other = Counting(tok.tokens[:-1])                        # another tokenizer: its own table
+            self.assertEqual(G.write_token_classes(other, d).stat().st_size, len(other.tokens))
+            self.assertEqual(other.asked, len(other.tokens))
+            self.assertEqual(G.write_token_classes(tok, d), path)    # ... and the first one's is built again, right
+            self.assertEqual(path.read_bytes(), G.token_classes(FakeTokenizer(tok.tokens)))
+
     @unittest.skipUnless(os.environ.get("STRATA_TEST_TOKENIZER_DIRS"), "STRATA_TEST_TOKENIZER_DIRS names no tokenizer folder")
     def test_real_vocabularies(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
@@ -175,6 +197,25 @@ class Decision(unittest.TestCase):
         self.assertIs(G.text_evidence(KONNICHIWA * 100), first)       # an equal text of a later request
         self.assertEqual(G.text_evidence("x" * 1000), {})
 
+    def test_the_memo_does_not_keep_the_texts(self):
+        # (12/07, the review's C1) the memo's keys are a text's SHA-1 and length - 512 long documents are not kept as keys
+        a, b = KONNICHIWA * 60 + ZHE_S * 300, KONNICHIWA * 60 + HAN_KO * 300   # the same length, other characters
+        self.assertEqual(len(a), len(b))
+        ea, eb = G.text_evidence(a), G.text_evidence(b)
+        self.assertEqual(ea, {JA: 300, HANS: 300})
+        self.assertEqual(eb, {JA: 300, KO: 300})
+        self.assertIs(G.text_evidence(a), ea)
+        self.assertIs(G.text_evidence(b), eb)
+        for key in G._text_memo:
+            self.assertIsInstance(key, tuple)
+            self.assertEqual((type(key[0]), len(key[0]), type(key[1])), (bytes, 20, int))
+        # a text JSON may carry that is not UTF-8 by itself (a lone surrogate) is counted, not raised
+        self.assertEqual(G.text_evidence("\ud83d" + KONNICHIWA * 100), {JA: 500})
+        for _ in range(3):                                           # the memo stays bounded
+            for k in range(G._TEXT_MAX + 8):
+                G.text_evidence(f"{k:05d}" + KONNICHIWA * 60)
+        self.assertLessEqual(len(G._text_memo), G._TEXT_MAX)
+
     def test_request(self):
         st = G.settings({}, environ={})
         self.assertEqual(st, G.Settings("auto", 3.0, 32, 3))
@@ -191,6 +232,26 @@ class Decision(unittest.TestCase):
             with self.assertRaises(ValueError):                      # ... also when the guard is off: a bad value is a 400 either way
                 G.request_guard({"strata_script_guard": bad}, G.settings({"script_guard": "off"}, environ={}), msgs)
 
+    def test_a_bias_the_engine_would_read_as_zero(self):
+        # (12/07, the review's C3) the engine reads the key's bias as a float and refuses 0: 1e-50 passed "above 0" here and
+        # failed the request there (ERR guard).  The least bias is MIN_BIAS, for a request, the config and the key alike.
+        st = G.settings({}, environ={})
+        msgs = [user(KONNICHIWA)]
+        self.assertEqual(G.MIN_BIAS, 1e-6)
+        for bad in [1e-50, 1e-7, 9.9e-7, 5e-324]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    G.request_guard({"strata_script_guard": bad}, st, msgs)
+                with self.assertRaises(ValueError):
+                    G.settings({"script_guard_bias": bad}, environ={})
+                self.assertEqual(G.engine_key((JA, 0, bad, 32, 3)), "")
+        self.assertEqual(G.request_guard({"strata_script_guard": 1e-6}, st, msgs), (JA, 0, 1e-6, 32, 3))
+        self.assertEqual(G.settings({"script_guard_bias": 1e-6}, environ={}).bias, 1e-6)
+        key = G.engine_key((JA, 0, 1e-6, 32, 3))
+        self.assertEqual(key, " guard=1:0:1e-06:32:3")
+        self.assertGreater(float(key.split(":")[2]), 0.0)            # what the engine's strtof reads: above 0
+        self.assertEqual(G.request_guard({"strata_script_guard": 100}, st, msgs), (JA, 0, 100.0, 32, 3))
+
     def test_apply(self):
         st = G.settings({}, environ={})
         msgs = [user(KONNICHIWA)]
@@ -204,6 +265,28 @@ class Decision(unittest.TestCase):
         req = {G.GUARD_KEY: [8, 0, 100, 0, 0]}                        # a client's own value never stays
         G.apply(req, st, {"guard": 1}, [user("hello")])
         self.assertNotIn(G.GUARD_KEY, req)
+
+    def test_apply_reads_no_message_for_an_engine_without_the_guard(self):
+        # (12/07, the review's C2) Metal, an older engine, no table: the messages are not read at all
+        class Unread:
+            def __iter__(self):
+                raise AssertionError("the messages were read")
+
+            def __bool__(self):
+                return True
+        st = G.settings({}, environ={})
+        for info in [{}, {"guard": 0}, None, "guard=1"]:
+            req = {G.GUARD_KEY: (JA, 0, 3.0, 32, 3)}
+            G.apply(req, st, info, Unread())
+            self.assertNotIn(G.GUARD_KEY, req)
+        with self.assertRaises(AssertionError):                      # (an engine with the guard does read them)
+            G.apply({}, st, {"guard": 1}, Unread())
+        G.apply({"strata_script_guard": False}, st, {"guard": 1}, Unread())   # ... unless the request asked for none
+        for info in [{}, {"guard": 1}]:                              # a bad value is a 400 whatever the engine is
+            with self.assertRaises(ValueError):
+                G.apply({"strata_script_guard": "strong"}, st, info, [user(KONNICHIWA)])
+            with self.assertRaises(ValueError):
+                G.apply({"strata_script_guard": 1e-50}, st, info, [user(KONNICHIWA)])
 
 
 class Settings(unittest.TestCase):
