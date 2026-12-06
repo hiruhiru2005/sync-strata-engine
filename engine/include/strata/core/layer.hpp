@@ -353,8 +353,10 @@ strata::kernels::KvChunkTab qsa_kv_chunk_tab(const QsaState& st, int k_arr = str
 /// chunk is placed at init, in order, so a start pins what it always pinned; qsa_kv_host_shrink then hands back the
 /// chunks past the cells in use (never the first) and qsa_kv_host_grow places them again as the conversation grows, while
 /// the chunk table, at a fixed address in the session buffer, tells the kernels where each chunk is: the captured graphs
-/// stay valid.  Set before sizing and initializing the session and the drafter.
-void qsa_set_kv_host_chunked(bool enabled);
+/// stay valid.  Set before sizing and initializing the session and the drafter.  `g` and `max_cells` (the model and the
+/// context the session is sized for) are what a STRATA_QL_KV_HOST_CHUNK_CELLS value is checked against: a multiple of the
+/// K/V page, at most 1024 chunks - a value that cannot be used is refused with one line and the default stays (12/07).
+void qsa_set_kv_host_chunked(bool enabled, const ModelGeometry* g = nullptr, int64_t max_cells = 0);
 bool qsa_kv_host_chunked();
 /// Cells every chunked host copy can hold now (INT64_MAX when none is chunked), and the cells of one chunk (0: none).
 int64_t qsa_kv_host_cells();

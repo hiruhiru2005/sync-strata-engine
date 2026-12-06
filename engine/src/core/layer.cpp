@@ -1067,11 +1067,35 @@ bool hpool_attach(QsaState& st, const uint64_t* rb, int64_t cells, int64_t chunk
 }
 }  // namespace
 
-void qsa_set_kv_host_chunked(bool enabled) {
+// QuantLab (12/07, engine 2's review of 555c8a1ac, F1 / F2): STRATA_QL_KV_HOST_CHUNK_CELLS is taken when it is a power of
+// two of at least 256 cells, a multiple of the K/V page, and leaves the host copy in at most kKvHostMaxChunks chunks (a
+// value far too small made thousands of chunks: tables and run lists of that size for nothing).  A value that is not
+// is REFUSED WITH ONE LINE and the default stays - before, it was dropped without a word, or left the copy flat, and a
+// test measured another form than the one it had asked for.
+void qsa_set_kv_host_chunked(bool enabled, const ModelGeometry* g, int64_t max_cells) {
+    constexpr int64_t kDefaultCells = 65536, kKvHostMaxChunks = 1024;
     g_kv_host_chunked = enabled;
-    if (const char* v = std::getenv("STRATA_QL_KV_HOST_CHUNK_CELLS"); v != nullptr && std::atoll(v) >= 256 &&
-        (std::atoll(v) & (std::atoll(v) - 1)) == 0)
-        g_kv_host_chunk_cells = std::atoll(v);
+    g_kv_host_chunk_cells = kDefaultCells;
+    const char* v = std::getenv("STRATA_QL_KV_HOST_CHUNK_CELLS");
+    if (v == nullptr || v[0] == '\0') return;
+    const long long n = std::atoll(v);
+    std::string why;
+    if (n < 256 || (n & (n - 1)) != 0) why = "not a power of two of at least 256";
+    else if (g != nullptr) {
+        const QsaShapes s = qsa_shapes(*g);
+        if (s.page_size > 0 && n % s.page_size != 0)
+            why = "not a multiple of the K/V page of " + std::to_string((long long) s.page_size) + " cells";
+        else if (max_cells > 0 && (max_cells + n - 1) / n > kKvHostMaxChunks)
+            why = "a context of " + std::to_string((long long) max_cells) + " cells would be more than " +
+                  std::to_string((long long) kKvHostMaxChunks) + " chunks";
+    }
+    if (!why.empty()) {
+        if (enabled)
+            std::fprintf(stderr, "strata: QuantLab: STRATA_QL_KV_HOST_CHUNK_CELLS=%s is not used (%s): the K/V's RAM copy is in "
+                                 "chunks of the default %lld cells\n", v, why.c_str(), (long long) kDefaultCells);
+        return;
+    }
+    g_kv_host_chunk_cells = n;
 }
 bool qsa_kv_host_chunked() { return g_kv_host_chunked; }
 int64_t qsa_kv_host_cells() {
@@ -1092,7 +1116,10 @@ bool qsa_kv_host_grow(int64_t cells) {
     static const int64_t test_max = [] { const char* v = std::getenv("STRATA_TEST_KV_HOST_MAX_CELLS"); return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 0; }();
     if (test_max > 0)
         for (const auto& p : g_hpools)
-            if (hpool_chunks_for(*p, cells) > std::max(hpool_placed(*p), hpool_chunks_for(*p, test_max))) return false;
+            if (hpool_chunks_for(*p, cells) > std::max(hpool_placed(*p), hpool_chunks_for(*p, test_max))) {
+                g_hpool_refused_after = 0;   // (12/07, the review's F3: nothing was placed for this growth - not the last real refusal's count)
+                return false;
+            }
     std::vector<std::pair<HostChunkedPool*, int64_t>> placed;
     bool ok = true;
     for (auto& p : g_hpools) {

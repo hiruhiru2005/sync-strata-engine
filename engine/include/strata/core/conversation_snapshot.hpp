@@ -189,6 +189,11 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
 bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
                                   const SessionState& session, const ModelGeometry& g,
                                   const QsaState* draft, int64_t active_tokens, std::string& error);
+/// QuantLab (12/07): the working bytes the exchange's address check takes over a host copy in chunks (--kv-resident: a
+/// part is a run per chunk, and the check lists the runs of both address spaces) - the lists' exact size for this plan,
+/// which grows with the chunks the two conversations cross.  0 for flat copies (that check allocates nothing).  The
+/// plan's additional_bytes has it (conversation_snapshot_swap_prepare).
+size_t conversation_kv_swap_check_bytes(const ConversationSwapPlan& plan);
 bool conversation_kv_swap_reserve(ConversationSwapPlan& plan, uint8_t* scratch, size_t block_bytes,
                                   bool& transfer_failed, std::string& error);
 void conversation_kv_swap_rollback(ConversationSwapPlan& plan);

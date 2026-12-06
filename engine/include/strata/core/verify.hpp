@@ -201,6 +201,13 @@ public:
     /// (its own bias with the guard's subtracted) and, here, the array its RELEASED rows read instead: the request's own
     /// logit_bias, or empty for none.  Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias_alt(const std::vector<float>& bias, std::string& err);
+    /// QuantLab (12/07, engine 2's review of the guard, A1): the device arrays of set_logit_bias / set_logit_bias_alt - and
+    /// with batch slots two a slot, the ones set_slot_logit_bias / set_slot_guard hand a slot - taken NOW, n_vocab floats
+    /// each, so that a guarded request allocates nothing.  With --token-classes about every request of a day is guarded, and
+    /// an array the device refused at a request ended the engine (the first request used to take it).  Nothing is SET: the
+    /// sampler's pointers stay null and a plain greedy request keeps its fast path.  After init (and init_slots).  false:
+    /// the device gave not all of them now - what is missing is asked for at a request, as before.  Reaches the last stage.
+    bool reserve_logit_bias(std::string& err);
     /// The released rows of the windows run() samples from now on: bit t = row t reads set_logit_bias_alt's array (none
     /// set: that row has no bias).  0 - every request without the guard - = every row reads set_logit_bias's, the sampler
     /// as it was.  The engine sets it before every window of a guarded request and clears it when a request starts.
@@ -582,6 +589,12 @@ private:
     const uint8_t* slot_gcls_ = nullptr;                 ///< the token-class table (the engine's, one byte per token id)
     std::vector<strata::core::ScriptGuard> slot_guard_;  ///< per slot: its guard (off = none)
     std::vector<float*> slot_alt_dev_;                   ///< per slot: the bias its released rows read, on the device (null = none)
+    // QuantLab (12/07) reserve_logit_bias: the slots' arrays while no slot holds them.  A slot takes its array from here and
+    // gives it back here (bias_take / bias_give), so slot_bias_dev_ / slot_alt_dev_ stay "null = none" as they were.
+    std::vector<float*> bias_spare_;
+    bool bias_keep_ = false;                             ///< reserve_logit_bias ran: a slot's array goes back to bias_spare_
+    float* bias_take();                                  ///< a spare array, else a new one (null: the device refused it)
+    void bias_give(float* p);                            ///< back to the spares when they are kept, else freed
     std::vector<std::vector<int32_t>> slot_gtail_;       ///< per slot: its reply tail for the guard's window
     std::vector<int> slot_gskip_;                        ///< per slot: its first rows of the next window that feed prompt tokens
     int32_t* slot_hist_d_ = nullptr;                     ///< the penalty-history rows of the current batch window (device)

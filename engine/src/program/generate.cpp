@@ -8832,7 +8832,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
             host_dyn = false;   // (no pinned host copy there)
 #endif
-            strata::core::qsa_set_kv_host_chunked(host_dyn);
+            strata::core::qsa_set_kv_host_chunked(host_dyn, &g, o.max_context);   // (12/07: the variable's value is checked against the model and the context)
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
@@ -18842,6 +18842,19 @@ int main(int argc, char** argv) {
 #endif
         }
         const bool guard_cap = !guard_cls.empty();
+        // QuantLab (12/07, engine 2's review of the guard, A1): with the table read about every request of a day is guarded, and a
+        // guarded request's bias is an array of n_vocab floats on the device (0.95 MiB at 248,320 tokens).  The first such request
+        // used to take it, and an array the device refused ended the engine (ERR, return 1).  So the arrays are taken NOW - the two
+        // of the solo window, two a batch slot (Verifier::reserve_logit_bias; nothing is set: a plain greedy request keeps its fast
+        // path) - and a request the device still gives none goes on without the guard (the three places below that set a bias).
+        if (guard_cap) {
+            std::string gerr;
+            if (!ver.reserve_logit_bias(gerr)) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata serve: the script guard: %s at the start; they are asked for at a request (one that gets "
+                                     "none goes without the guard)\n", gerr.c_str());
+            }
+        }
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
             size_t free_b = 0, total_b = 0;
@@ -22091,6 +22104,15 @@ int main(int argc, char** argv) {
             if (req_guard_on && strata::core::guard_bias(guard_cls.data(), (int) n_vocab, req_guard, req_bias, req_gbias) == 0)
                 req_guard_on = false;   // no token of this vocabulary is outside the classes asked for: nothing to guard
             static const std::vector<float> no_bias;
+            // QuantLab (12/07, engine 2's review of the guard, A1): the device gave no array for this request's guarded bias (they are
+            // taken at the start, so this is a start that could not, asked again).  The request goes on WITHOUT the guard - its own
+            // bias and sampling as asked - and says so; the engine does not end over a guard.
+            auto guard_drop = [&](std::string& why) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata serve: the script guard is off for this request (%s)\n", why.c_str());
+                why.clear();
+                req_guard_on = false;
+            };
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             auto request_sampling = [&]() {
                 strata::kernels::SamplerParams s;
@@ -22581,9 +22603,13 @@ int main(int argc, char** argv) {
                     }
                     const strata::kernels::SamplerParams rd_sp = request_sampling();
                     ver.set_slot_sampling(b, rd_sp);   // the request's own sampling, row by row
-                    // (QuantLab 12/06, the script guard: its guarded rows read req_gbias, the released ones its own bias)
-                    if (!ver.set_slot_logit_bias(b, req_guard_on ? req_gbias : req_bias, err) ||   // and its own logit bias
-                        !ver.set_slot_guard(b, guard_cls.data(), req_guard_on ? req_guard : strata::core::ScriptGuard{}, req_bias, err)) {
+                    // (QuantLab 12/06, the script guard: its guarded rows read req_gbias, the released ones its own bias.  12/07: a
+                    //  guarded request the device gives no array goes on without the guard, as the solo window's - guard_drop)
+                    if (req_guard_on && (!ver.set_slot_logit_bias(b, req_gbias, err) || !ver.set_slot_guard(b, guard_cls.data(), req_guard, req_bias, err)))
+                        guard_drop(err);
+                    if (!req_guard_on &&
+                        (!ver.set_slot_logit_bias(b, req_bias, err) ||   // and its own logit bias
+                         !ver.set_slot_guard(b, guard_cls.data(), strata::core::ScriptGuard{}, req_bias, err))) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -25030,8 +25056,14 @@ int main(int argc, char** argv) {
             // QuantLab (12/06) the script guard: the guarded rows read req_gbias and the released ones the request's own bias; no
             // row is released until a window says so (the rows are set before every decode window, below).  (Never with `pipe`:
             // guard_cap is false there.)
-            if (!ver.set_logit_bias(req_guard_on ? req_gbias : req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err)) ||
-                !ver.set_logit_bias_alt(req_guard_on ? req_bias : no_bias, err)) {
+            // (12/07, engine 2's review, A1: the arrays are on the device since the start - reserve_logit_bias.  Should the device refuse
+            //  one all the same, the request goes on WITHOUT the guard: guard_drop.  Before, that ended the engine.)
+            if (req_guard_on && (!ver.set_logit_bias(req_gbias, err) || !ver.set_logit_bias_alt(req_bias, err))) guard_drop(err);
+            if (!req_guard_on && (!ver.set_logit_bias(req_bias, err) || !ver.set_logit_bias_alt(no_bias, err))) {
+                std::printf("ERR %s\n", err.c_str());
+                return 1;
+            }
+            if (pipe && !ver_b.set_logit_bias(req_bias, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
@@ -27801,9 +27833,14 @@ int main(int argc, char** argv) {
                 const auto tc1 = Clock::now();
                 if (cont) {
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
-                    // (QuantLab 12/06, the script guard: its guarded rows read req_gbias, the released ones its own bias)
-                    if (!ver.set_slot_logit_bias(admit_slot, req_guard_on ? req_gbias : req_bias, err) ||   // and its own logit bias
-                        !ver.set_slot_guard(admit_slot, guard_cls.data(), req_guard_on ? req_guard : strata::core::ScriptGuard{}, req_bias, err)) {
+                    // (QuantLab 12/06, the script guard: its guarded rows read req_gbias, the released ones its own bias.  12/07: guard_drop,
+                    //  as where the solo window's bias is set)
+                    if (req_guard_on && (!ver.set_slot_logit_bias(admit_slot, req_gbias, err) ||
+                                         !ver.set_slot_guard(admit_slot, guard_cls.data(), req_guard, req_bias, err)))
+                        guard_drop(err);
+                    if (!req_guard_on &&
+                        (!ver.set_slot_logit_bias(admit_slot, req_bias, err) ||   // and its own logit bias
+                         !ver.set_slot_guard(admit_slot, guard_cls.data(), strata::core::ScriptGuard{}, req_bias, err))) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }

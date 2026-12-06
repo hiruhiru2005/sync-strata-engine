@@ -72,6 +72,23 @@ int main() {
         (void) pin_unregister(arena);
         std::free(arena);
     }
+    // 4. QuantLab (12/07): pin_probe - what can still be page-locked right now, in whole MiB up to the cap, all of it given
+    //    back (the dynamic host K/V asks once when the load is over: the limit of the prompt path's rows, generate.cpp)
+    {
+        auto& s = pin_detail::st();
+        const uint64_t used = s.sim_used, left = s.sim_budget - s.sim_used;   // 16 + 40 MiB are held of the 100: 44 MiB left
+        CHECK(left == (44ull << 20));
+        CHECK(pin_probe(1ull << 30) == left);               // under the cap: the ceiling's rest to the MiB (16 + 16 + 8 + 4)
+        CHECK(s.sim_used == used);                          // ... and nothing of it kept
+        CHECK(pin_probe(32ull << 20) == (32ull << 20));     // the cap reached: "at least that much"
+        CHECK(pin_probe(24ull << 20) == (24ull << 20));     // (a cap that is no multiple of the 16 MiB block)
+        CHECK(pin_probe(0) == 0);
+        CHECK(s.sim_used == used);
+        void* rest = nullptr;
+        CHECK(host_alloc_guarded(&rest, (size_t) (left - (512ull << 10)), cudaHostAllocDefault) == cudaSuccess);   // all but 512 KiB
+        CHECK(pin_probe(1ull << 30) == 0);                  // less than the finest block (1 MiB) is left: nothing
+        CHECK(s.sim_used == used + left - (512ull << 10));
+    }
     std::printf(g_fail == 0 ? "pin_budget_test: OK\n" : "pin_budget_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

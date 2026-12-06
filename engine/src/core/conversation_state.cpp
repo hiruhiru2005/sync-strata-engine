@@ -819,9 +819,14 @@ bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConvers
     plan.image_bytes = image_bytes;
     plan.held_bytes = incoming_bytes - shared; // B's state and device-index image, not its shared K/V
     plan.additional_bytes = image_bytes - shared;
+    // QuantLab (12/07, engine 2's review of 555c8a1ac): over a host copy in chunks the exchange's address check keeps the
+    // parts' runs in two lists (conversation_snapshot.cpp, swap_ranges_valid_chunked).  They are working bytes of the
+    // exchange as the plan's own layers are, so the bound has them too - it is what the exchange is admitted against
+    // (0 for flat copies).
     size_t plan_bytes = 0;
     if (!product(plan_bytes, {plan.layers.capacity(), sizeof(ConversationKvSwapLayer)}) ||
-        !add(plan.additional_bytes, plan_bytes) || !add(plan.additional_bytes, block_bytes))
+        !add(plan.additional_bytes, plan_bytes) || !add(plan.additional_bytes, block_bytes) ||
+        !add(plan.additional_bytes, conversation_kv_swap_check_bytes(plan)))
         return fail(error, "swap working byte count overflow");
     return true;
 }

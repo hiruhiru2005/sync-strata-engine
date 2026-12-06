@@ -338,6 +338,7 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens, int64_t host_chunk = 0
     check(conversation_snapshot_swap_prepare(plan,incoming,view_a,ss,g,&draft.state,block,err),"prepare after refusal");
     const std::function<bool(size_t,size_t)> accept=[](size_t,size_t) { return true; };
     const bool measure_allocations = fmt==kKvF16 && a_tokens==65 && b_tokens==65;
+    const size_t check_bytes = conversation_kv_swap_check_bytes(plan);   // QuantLab (12/07): the range check's lists (0: a flat copy)
     exchange_allocated_bytes = 0;
     count_exchange_allocations = measure_allocations;
     const auto swap_result = conversation_snapshot_swap(plan,incoming,outgoing,view_a,ss,g,block,accept,err);
@@ -347,16 +348,17 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens, int64_t host_chunk = 0
         size_t full_kv = 0;
         for (const auto& kv : expected_a.kv)
             full_kv += kv.k.size() + kv.v.size() + kv.k_scale.size() + kv.v_scale.size();
-        // QuantLab (12/06): over a host copy in chunks the exchange's range check keeps the parts' runs in a few small
-        // vectors (swap_ranges_valid_chunked); they are no K/V bytes and are not in the plan's bound, so this much is
-        // allowed for them here (the flat copy: nothing, as before)
-        const size_t book = host_chunk ? size_t(4096) : 0;
-        std::fprintf(stderr, "  exchange, format %d, host chunks of %lld cells: allocated %zu B, the plan's bound %zu B, "
-                             "a full K/V image %zu B\n", fmt, (long long) host_chunk, exchange_allocated_bytes,
-                     plan.additional_bytes, full_kv);
-        check(full_kv > 0 && exchange_allocated_bytes > 0 && exchange_allocated_bytes <= plan.additional_bytes + book &&
-              plan.additional_bytes + book - exchange_allocated_bytes < full_kv,
+        // QuantLab (12/06, 12/07): over a host copy in chunks the exchange's range check keeps the parts' runs in two lists
+        // (swap_ranges_valid_chunked).  The plan's bound has them (conversation_kv_swap_check_bytes; the first form left
+        // them out and this check allowed 4096 B for them), so the check is upstream's for the flat copy and the chunks alike.
+        std::fprintf(stderr, "  exchange, format %d, host chunks of %lld cells: allocated %zu B, the plan's bound %zu B "
+                             "(%zu B of it the range check's lists), a full K/V image %zu B\n", fmt, (long long) host_chunk,
+                     exchange_allocated_bytes, plan.additional_bytes, check_bytes, full_kv);
+        check(full_kv > 0 && exchange_allocated_bytes > 0 && exchange_allocated_bytes <= plan.additional_bytes &&
+              plan.additional_bytes - exchange_allocated_bytes < full_kv,
               "transient allocation upper bound leaves no room for a third full K/V image");
+        check(host_chunk ? check_bytes > 0 : check_bytes == 0,
+              "the range check's lists are in the bound over chunks, and nothing over a flat copy");
     }
     check(main.state.host_cpu_base==active_main && draft.state.host_cpu_base==active_draft &&
           main.state.host_device_base==main_alias && draft.state.host_device_base==draft_alias &&

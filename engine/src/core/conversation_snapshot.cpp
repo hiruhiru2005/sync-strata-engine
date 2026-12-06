@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -831,59 +832,116 @@ bool swap_overlap(const void* a, size_t an, const void* b, size_t bn) {
 
 // QuantLab (12/06): swap_ranges_valid (below) for a plan with a host copy in chunks (--kv-resident,
 // qsa_kv_host_chunk_visit).  A part of such a copy is a run per chunk in both address spaces, not one range, so each of
-// swap_ranges_valid's checks, in its order, runs over the parts' runs; a flat copy's part is one run, the range the
-// checks below see.
-struct SwapRun {
-    const void* p;
-    size_t n;
+// swap_ranges_valid's checks runs over the parts' runs; a flat copy's part is one run, the range the checks below see.
+// (12/07, engine 2's review of 555c8a1ac, F1: the runs of an address space are ONE list sorted by address, and the checks
+// are a sweep over it and binary searches in it - n log n in the runs, where comparing every part's runs with every
+// other part's was their square: with small chunks, STRATA_QL_KV_HOST_CHUNK_CELLS, an exchange would not have ended.
+// What is refused is what was refused.  The two lists are taken once, at their exact size: swap_run_counts counts them,
+// conversation_kv_swap_check_bytes says the bytes and the exchange's plan has them in its bound - conversation_state.cpp.)
+struct SwapSpan {
+    uintptr_t a, e;   // [a, e), never empty
+    uintptr_t top;    // once sorted: the largest e of this span and the ones before it
+    uint32_t tag;     // layer * 5 + part
 };
+struct SwapSpans {
+    std::vector<SwapSpan> v;
+    void add(const void* p, size_t n, uint32_t tag) {   // (the caller has checked the range: swap_range)
+        if (n != 0) v.push_back({reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + n, 0, tag});
+    }
+    void seal() {
+        std::sort(v.begin(), v.end(), [](const SwapSpan& x, const SwapSpan& y) { return x.a < y.a; });
+        uintptr_t top = 0;
+        for (auto& s : v) { top = std::max(top, s.e); s.top = top; }
+    }
+    // a span overlaps [p, p + n) (swap_overlap against every span)
+    bool hit(const void* p, size_t n) const {
+        if (n == 0 || v.empty()) return false;
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + n;
+        const auto it = std::partition_point(v.begin(), v.end(), [e](const SwapSpan& s) { return s.a < e; });   // the spans that start before e
+        return it != v.begin() && (it - 1)->top > a;
+    }
+    // two spans of different tags overlap.  (The spans of one tag are a part's own runs and are not compared with each
+    // other, as a flat part is one range.)  e1: the largest end so far, t1 a tag that has it; e2: the largest end
+    // among the spans of the other tags - so the largest end among the spans a new one is compared with is e2 for a
+    // span of tag t1 and e1 for any other.
+    bool clash() const {
+        uintptr_t e1 = 0, e2 = 0;
+        uint32_t t1 = UINT32_MAX;
+        for (const auto& s : v) {
+            if ((s.tag == t1 ? e2 : e1) > s.a) return true;
+            if (s.tag == t1) e1 = std::max(e1, s.e);
+            else if (s.e > e1) { e2 = e1; e1 = s.e; t1 = s.tag; }
+            else e2 = std::max(e2, s.e);
+        }
+        return false;
+    }
+};
+// The runs swap_ranges_valid_chunked lists - the device's and the CPU's: a part that holds bytes is one run, a part of a
+// host copy in chunks a run per chunk it crosses.  false: a chunk is not placed.
+bool swap_run_counts(const ConversationSwapPlan& plan, size_t& n_dev, size_t& n_cpu) {
+    n_dev = n_cpu = 0;
+    for (const auto& x : plan.layers)
+        for (size_t p = 0; p < 5; ++p) {
+            const size_t n = std::max(x.active_bytes[p], x.incoming_bytes[p]);
+            if (n == 0) continue;
+            if (p < 4 && x.state->kv_host_chunked >= 0) {
+                size_t runs = 0;
+                size_t* r = &runs;
+                if (!qsa_kv_host_chunk_visit(*x.state, (int) p, 0, n, [r](uint8_t*, size_t, size_t) { ++*r; return true; }))
+                    return false;
+                n_dev += runs;
+                n_cpu += runs;
+            } else {
+                ++n_dev;
+                if (p < 4) ++n_cpu;
+            }
+        }
+    return true;
+}
 bool swap_ranges_valid_chunked(const ConversationSwapPlan& plan, const uint8_t* scratch, size_t scratch_bytes,
                                std::string& error) {
     auto bad = [&] { error = "conversation swap: overlapping or invalid address range"; return false; };
     if (scratch_bytes && !swap_range(scratch, scratch_bytes)) return bad();
     const size_t L = plan.layers.size();
-    // dev[l][p]: part p of layer l as the device addresses it (p == 4: the device index); cpu[l][p], p < 4: as the CPU does
-    std::vector<std::array<std::vector<SwapRun>, 5>> dev(L), cpu(L);
+    // dev: every part of every layer as the device addresses it (part 4: the device index); cpu: the parts < 4 as the CPU does
+    SwapSpans dev, cpu;
+    {
+        size_t n_dev = 0, n_cpu = 0;
+        if (!swap_run_counts(plan, n_dev, n_cpu)) return bad();
+        dev.v.reserve(n_dev);
+        cpu.v.reserve(n_cpu);
+    }
     for (size_t l = 0; l < L; ++l) {
         const auto& x = plan.layers[l];
         const auto xd = pools(*x.state);
         for (size_t p = 0; p < 5; ++p) {
             const size_t n = std::max(x.active_bytes[p], x.incoming_bytes[p]);
+            const uint32_t tag = (uint32_t) (l * 5 + p);
             if (p < 4 && x.state->kv_host_chunked >= 0) {
                 if (n == 0) continue;
-                for (const bool c : {false, true})
-                    if (!qsa_kv_host_chunk_visit(*x.state, (int) p, 0, n, [&](uint8_t* q, size_t m, size_t) {
-                            (c ? cpu : dev)[l][p].push_back({q, m});
-                            return swap_range(q, m);
+                for (const bool c : {false, true}) {
+                    SwapSpans* into = c ? &cpu : &dev;
+                    if (!qsa_kv_host_chunk_visit(*x.state, (int) p, 0, n, [into, tag](uint8_t* q, size_t m, size_t) {
+                            if (!swap_range(q, m)) return false;
+                            into->add(q, m, tag);
+                            return true;
                         }, c)) return bad();
+                }
             } else {
                 if (!swap_range(xd[p], n) || (p < 4 && !swap_range(x.active[p], n))) return bad();
-                dev[l][p].push_back({xd[p], n});
-                if (p < 4) cpu[l][p].push_back({x.active[p], n});
+                dev.add(xd[p], n, tag);
+                if (p < 4) cpu.add(x.active[p], n, tag);
             }
         }
     }
-    auto hit = [](const std::vector<SwapRun>& a, const void* b, size_t bn) {
-        for (const auto& r : a)
-            if (swap_overlap(r.p, r.n, b, bn)) return true;
-        return false;
-    };
-    auto cross = [&](const std::vector<SwapRun>& a, const std::vector<SwapRun>& b) {
-        for (const auto& r : b)
-            if (hit(a, r.p, r.n)) return true;
-        return false;
-    };
-    for (size_t l = 0; l < L; ++l)
-        for (size_t p = 0; p < 5; ++p) {
-            if (scratch_bytes && (hit(dev[l][p], scratch, scratch_bytes) ||
-                                  (p < 4 && hit(cpu[l][p], scratch, scratch_bytes)))) return bad();
-            for (size_t m = 0; m < L; ++m)
-                for (size_t q = 0; q < 5; ++q) {
-                    if ((l != m || p != q) && cross(dev[l][p], dev[m][q])) return bad();
-                    if (p < 4 && q < 4 && (l != m || p != q) && cross(cpu[l][p], cpu[m][q])) return bad();
-                    if (p < 4 && q == 4 && cross(cpu[l][p], dev[m][q])) return bad();
-                }
-        }
+    dev.seal();
+    cpu.seal();
+    // swap_ranges_valid's checks: nothing in the scratch block; no two parts overlap as the device addresses them, none as
+    // the CPU does; no part as the CPU addresses it overlaps a device index
+    if (scratch_bytes && (dev.hit(scratch, scratch_bytes) || cpu.hit(scratch, scratch_bytes))) return bad();
+    if (dev.clash() || cpu.clash()) return bad();
+    for (const auto& s : dev.v)
+        if (s.tag % 5 == 4 && cpu.hit(reinterpret_cast<const void*>(s.a), (size_t) (s.e - s.a))) return bad();
     // Include the new outgoing pooled buffers as well as every incoming part.
     for (size_t l = 0; l < L; ++l) {
         const auto xb = swap_buffers(*plan.layers[l].image);
@@ -892,10 +950,9 @@ bool swap_ranges_valid_chunked(const ConversationSwapPlan& plan, const uint8_t* 
             if (!a.visit_allocations([&](const uint8_t* ap, size_t an, size_t ai) {
                 strata::core::progress_beat();
                 if (!swap_range(ap, an) || swap_overlap(ap, an, scratch, scratch_bytes)) return false;
+                if (dev.hit(ap, an) || cpu.hit(ap, an)) return false;
                 for (size_t m = 0; m < L; ++m) {
                     const auto yb = swap_buffers(*plan.layers[m].image);
-                    for (size_t q = 0; q < 5; ++q)
-                        if (hit(dev[m][q], ap, an) || (q < 4 && hit(cpu[m][q], ap, an))) return false;
                     for (size_t q = 0; q < 6; ++q) {
                         const ConversationBuffer& b = q == 5 ? plan.layers[m].pooled : *yb[q];
                         if (!b.visit_allocations([&](const uint8_t* bp, size_t bn, size_t bi) {
@@ -973,6 +1030,15 @@ bool swap_ranges_valid(const ConversationSwapPlan& plan, const uint8_t* scratch,
     return true;
 }
 } // namespace
+
+// QuantLab (12/07): see conversation_snapshot.hpp - the two lists of swap_ranges_valid_chunked, at the size it takes them
+size_t conversation_kv_swap_check_bytes(const ConversationSwapPlan& plan) {
+    bool chunked = false;
+    for (const auto& x : plan.layers) chunked = chunked || x.state->kv_host_chunked >= 0;
+    size_t n_dev = 0, n_cpu = 0;
+    if (!chunked || !swap_run_counts(plan, n_dev, n_cpu)) return 0;
+    return (n_dev + n_cpu) * sizeof(SwapSpan);
+}
 
 bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
                                   const SessionState& ss, const ModelGeometry& g,

@@ -1071,6 +1071,7 @@ Verifier::~Verifier() {
     if (logit_bias_alt_device_) cudaFree(logit_bias_alt_device_);   // QuantLab (12/06): the script guard
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     for (float* b : slot_alt_dev_) if (b) cudaFree(b);
+    for (float* b : bias_spare_) if (b) cudaFree(b);   // QuantLab (12/07): reserve_logit_bias
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
@@ -1211,6 +1212,7 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
         const size_t bytes = bias.size() * sizeof(float);
         if ((!logit_bias_device_ && cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) ||
             cudaMemcpy(logit_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            logit_bias_host_.clear();   // (QuantLab 12/07: the array may hold a part of `bias` now - the next one is uploaded whatever it is)
             err = "cannot upload logit_bias"; return false;
         }
     }
@@ -1231,12 +1233,61 @@ bool Verifier::set_logit_bias_alt(const std::vector<float>& bias, std::string& e
         const size_t bytes = bias.size() * sizeof(float);
         if ((!logit_bias_alt_device_ && cudaMalloc((void**) &logit_bias_alt_device_, bytes) != cudaSuccess) ||
             cudaMemcpy(logit_bias_alt_device_, bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            logit_bias_alt_host_.clear();   // (12/07: as set_logit_bias)
             err = "cannot upload the released rows' logit_bias"; return false;
         }
     }
     logit_bias_alt_host_ = bias;
     sampling_.logit_bias_alt = bias.empty() ? nullptr : logit_bias_alt_device_;
     return true;
+}
+
+// QuantLab (12/07, engine 2's review of the guard, A1): see verify.hpp.  The solo window's two arrays are the members
+// set_logit_bias / set_logit_bias_alt fill (they take one only while it is null); the slots' are spares.
+bool Verifier::reserve_logit_bias(std::string& err) {
+    if (next_ && !next_->reserve_logit_bias(err)) return false;
+    if (le_ >= 0 && le_ < g_->n_layers) return true;   // (as set_logit_bias: the last stage holds them)
+    const OnDevice on_device(device_);
+    const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+    auto take = [bytes](float*& at) {
+        if (at != nullptr) return true;
+        float* d = nullptr;
+        if (cudaMalloc((void**) &d, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        at = d;
+        return true;
+    };
+    bias_keep_ = true;
+    bool ok = bytes != 0 && take(logit_bias_device_) && take(logit_bias_alt_device_);
+    // the slots: two arrays each (the guarded rows' and the released rows'), less the ones they hold now
+    const size_t want = 2 * slot_bias_dev_.size();
+    size_t have = bias_spare_.size();
+    for (const float* b : slot_bias_dev_) have += b != nullptr ? 1 : 0;
+    for (const float* b : slot_alt_dev_) have += b != nullptr ? 1 : 0;
+    bias_spare_.reserve(want);
+    for (; ok && have < want; ++have) {
+        float* d = nullptr;
+        ok = take(d);
+        if (ok) bias_spare_.push_back(d);
+    }
+    if (!ok) err = "the device gave no room for the logit bias arrays";
+    return ok;
+}
+float* Verifier::bias_take() {
+    if (!bias_spare_.empty()) {
+        float* d = bias_spare_.back();
+        bias_spare_.pop_back();
+        return d;
+    }
+    float* d = nullptr;
+    return cudaMalloc((void**) &d, (size_t) n_vocab_ * sizeof(float)) == cudaSuccess ? d : nullptr;
+}
+void Verifier::bias_give(float* p) {
+    if (p == nullptr) return;
+    if (bias_keep_) bias_spare_.push_back(p);
+    else cudaFree(p);
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
@@ -7039,7 +7090,7 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     if (slot < 0 || slot >= (int) slot_bias_dev_.size()) return true;
     const OnDevice on_device(device_);
     if (bias.empty()) {
-        if (slot_bias_dev_[(size_t) slot]) cudaFree(slot_bias_dev_[(size_t) slot]);
+        bias_give(slot_bias_dev_[(size_t) slot]);   // (QuantLab 12/07: kept for the next request when reserve_logit_bias ran; else freed, as it was)
         slot_bias_dev_[(size_t) slot] = nullptr;
         slot_sp_[(size_t) slot].logit_bias = nullptr;
         return true;
@@ -7047,8 +7098,8 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     if (bias.size() != (size_t) n_vocab_) { err = "logit_bias vocabulary size mismatch"; return false; }
     const size_t bytes = bias.size() * sizeof(float);
     if (slot_bias_dev_[(size_t) slot] == nullptr) {
-        float* d = nullptr;
-        if (cudaMalloc((void**) &d, bytes) != cudaSuccess) { err = "cannot allocate the slot's logit_bias"; return false; }
+        float* d = bias_take();   // (QuantLab 12/07: a spare of reserve_logit_bias, else a new array as it was)
+        if (d == nullptr) { err = "cannot allocate the slot's logit_bias"; return false; }
         slot_bias_dev_[(size_t) slot] = d;
     }
     if (cudaMemcpy(slot_bias_dev_[(size_t) slot], bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "cannot upload the slot's logit_bias"; return false; }
@@ -7068,15 +7119,15 @@ bool Verifier::set_slot_guard(int slot, const uint8_t* cls, const strata::core::
     slot_gtail_[(size_t) slot].clear();
     slot_gskip_[(size_t) slot] = 0;
     if (!on || alt.empty()) {
-        if (slot_alt_dev_[(size_t) slot]) cudaFree(slot_alt_dev_[(size_t) slot]);
+        bias_give(slot_alt_dev_[(size_t) slot]);   // (12/07: as set_slot_logit_bias)
         slot_alt_dev_[(size_t) slot] = nullptr;
         return true;
     }
     if (alt.size() != (size_t) n_vocab_) { err = "logit_bias vocabulary size mismatch"; return false; }
     const size_t bytes = alt.size() * sizeof(float);
     if (slot_alt_dev_[(size_t) slot] == nullptr) {
-        float* d = nullptr;
-        if (cudaMalloc((void**) &d, bytes) != cudaSuccess) { err = "cannot allocate the slot's released rows' logit_bias"; return false; }
+        float* d = bias_take();   // (12/07: as set_slot_logit_bias)
+        if (d == nullptr) { err = "cannot allocate the slot's released rows' logit_bias"; return false; }
         slot_alt_dev_[(size_t) slot] = d;
     }
     if (cudaMemcpy(slot_alt_dev_[(size_t) slot], alt.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "cannot upload the slot's released rows' logit_bias"; return false; }
