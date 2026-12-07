@@ -1016,13 +1016,39 @@ def _read_form(path: Path) -> str | None:
         return None
 
 
-def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | None = None) -> tuple[str, ...]:
+#: Which tensor of each target layer a drafter pack reads (the engine's --draft-tap; the pack's ``cfg taps`` are the target layer ids either way):
+#:   output       the layer's completed output (the mean over the hyper-connection streams): the incoai/Flash-Next pack, every pinned set, the default
+#:   block-input  the input of the NEXT layer, after its hyper-connection mix and per-stream norm, just before attention: the RadixArk/Qwen4-DFlash2
+#:                checkpoint and SGLang's DFLASH taps (vLLM captures it at layer+1, shape [tokens, hidden])
+#: (upstream bd90b8c52; QuantLab 12/08 takes this part of it for the Qwen4 drafter, q4_lite_draft_mode below)
+TAP_STYLES = ("output", "block-input")
+
+
+def custom_tap(cfg: dict[str, Any] | None) -> str | None:
+    """The tap style a config gives for its own pack (``"dflash2": {"tap": "block-input"}``, or ``"draft_tap"`` beside ``"draft_model"``), or None for the
+    default (output).  A word this module does not know is None too: the default tap runs, so a typo cannot end a start (the engine's ``--draft-tap``
+    refuses a word it does not know when the flag is written by hand in ``user_args``)."""
+    if not isinstance(cfg, dict):
+        return None
+    block = cfg.get("dflash2")
+    raw = block.get("tap") if isinstance(block, dict) else None
+    if not raw:
+        raw = cfg.get("draft_tap")
+    text = str(raw or "").strip().lower()
+    return text if text in TAP_STYLES else None
+
+
+def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | None = None,
+                 tap: str | None = None) -> tuple[str, ...]:
     """The engine arguments of a DFlash2 start: the drafter, its file, no MTP layer, the draft vocabulary, the window and the confidence. The vocabulary is
-    `--mtp-draft-vocab FILE`, or for an engine that only knows `--mtp DIR` (`form` FORM_DIR) the folder that holds it: the MTP layer is still not loaded."""
+    `--mtp-draft-vocab FILE`, or for an engine that only knows `--mtp DIR` (`form` FORM_DIR) the folder that holds it: the MTP layer is still not loaded.
+    `tap`: which tensor of each target layer the pack reads (TAP_STYLES); None or ``output`` is the pinned packs' tap and adds no flag, ``block-input``
+    adds ``--draft-tap block-input`` (a pack whose checkpoint was trained on the layer input: RadixArk's Qwen4 drafter)."""
     where: tuple[str, ...] = ()
     if vocab:
         where = ("--mtp", str(Path(vocab).parent)) if form == FORM_DIR else ("--mtp-draft-vocab", str(vocab))
-    return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}")
+    extra: tuple[str, ...] = ("--draft-tap", tap) if tap in TAP_STYLES and tap != "output" else ()
+    return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}", *extra)
 
 
 def blackwell_w8(backend: str | None, archs: Any = None, vram_mib: float | None = None, slots: int | float | None = None) -> bool:
@@ -1707,6 +1733,84 @@ def _without_flag(args: list[str], flag: str) -> list[str]:
     return out
 
 
+def _pack_target(path: Path) -> dict[str, Any] | None:
+    """The ``cfg`` facts of a DF2P pack's index (tools/dflash2_pack.py): ``hidden``, ``vocab``, ``taps`` (the target layer ids) and ``source`` (the
+    checkpoint the pack was made from, written for RadixArk's Qwen4 drafter); None for a file that is not a DF2P pack or cannot be read.  Reads the
+    first _PACK_HEAD bytes only (upstream #7927; ``source`` QuantLab 12/08)."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(_PACK_HEAD)
+    except OSError:
+        return None
+    if len(head) < 12 or head[:4] != b"DF2P":
+        return None
+    (n,) = struct.unpack_from("<I", head, 8)
+    facts: dict[str, Any] = {}
+    for ln in head[12:12 + n].decode("utf-8", "replace").splitlines():
+        parts = ln.split()
+        if len(parts) >= 3 and parts[0] == "cfg":
+            try:
+                if parts[1] in ("hidden", "vocab"):
+                    facts[parts[1]] = int(parts[2])
+                elif parts[1] == "taps":
+                    facts["taps"] = tuple(int(x) for x in parts[2].split(","))
+                elif parts[1] == "source":
+                    facts["source"] = parts[2]
+            except ValueError:
+                pass
+    return facts
+
+
+#: RadixArk/Qwen4-35B-A3B-Dflash2's geometry as tools/dflash2_pack.py records it: hidden 2048, target layers 19, 23, 27, 31 and 35
+Q4_DRAFTER_TAPS = (19, 23, 27, 31, 35)
+
+
+def q4_lite_tap(pack: Path) -> str | None:
+    """QuantLab (12/08): ``block-input`` for a pack of RadixArk's Qwen4 drafter (its ``cfg source`` line, or its hidden size and taps), None for any
+    other pack.  That checkpoint reads the next layer's input (bd90b8c52's tap styles): with the engine's default tap (output) it would draft from
+    another tensor than it was trained on.  The config's own tap (custom_tap, --draft-tap) wins over this."""
+    target = _pack_target(pack)
+    if not target:
+        return None
+    if str(target.get("source") or "").startswith("RadixArk/Qwen4") or (target.get("hidden") == 2048 and target.get("taps") == Q4_DRAFTER_TAPS):
+        return "block-input"
+    return None
+
+
+def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | None:
+    """An explicit DFlash2 pack for a Qwen4-35B target (upstream #7927). Stock Flash-Next packs do not apply to this geometry.  The drafting choice
+    (auto with ``--draft dflash2`` given = dflash2, else the config's mtp / dflash2 / off) when the config names a pack (``--draft-model``) and the
+    target is a Qwen4-35B-A3B (the q4_lite geometry: a family word, the run config's ``shape`` - QuantLab: the launcher writes it -, a name, or the
+    --native GGUF's architecture and size); None for anything else (the general rules below apply)."""
+    mine = cfg.get("user_args") or []
+    args = cfg.get("args") or []
+
+    def option(flag: str) -> str | None:
+        return _flag_value(mine, flag) or _flag_value(args, flag)
+
+    mode = normalize(cfg.get("drafting"))
+    pack = option("--draft-model")
+    if not pack or (mode == "auto" and option("--draft") != "dflash2"):
+        return None
+    if mode == "auto":  # --draft dflash2 was given explicitly
+        mode = "dflash2"
+    if any(str(value or "").lower() in ("q4_lite", "qwen4exp_q4_lite") for value in
+           (family, cfg.get("family"), cfg.get("geometry"), cfg.get("arch"), cfg.get("model_name"), cfg.get("shape"))):
+        return mode
+    if cfg.get("exe") == "component:strata-q4-lite" or re.search(r"(?:^|/)qwen4-35b-a3b(?:$|[-_.])", str(cfg.get("model_name") or ""), re.I):
+        return mode
+    native = option("--native")
+    directory = Path(cfg.get("cwd") or ".")
+    facts = gguf_facts(directory / native) if native else None
+    if facts:
+        return mode if facts["arch"] == TARGET_ARCH and facts["hidden"] == 2048 and facts["layers"] in (40, 41) else None
+    if TARGET_ARCH in (cfg.get("arch"), family, cfg.get("family")):
+        target = _pack_target(directory / pack)
+        if target and target.get("hidden") == 2048 and target.get("taps") == Q4_DRAFTER_TAPS:
+            return mode
+    return None
+
+
 def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | None = None, family: str | None = None,
           backend: str | None = None, archs: Any = None, vram_mib: float | None = None, split: bool = False, slots: int = 0,
           engine: str | os.PathLike[str] | None = None, stages: int = 1) -> Decision:
@@ -1723,6 +1827,42 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     args = [str(a) for a in cfg.get("args") or []]
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
+    q4_mode = q4_lite_draft_mode(cfg, family)
+    if q4_mode is not None:
+        # A Qwen4-35B target whose config names its DFlash2 pack (upstream #7927): this branch, before the Flash-Next family gate below (Melc's
+        # GGUF is architecture qwen4exp like Flash-Next's, so file_fit says "family" there and every DFlash2 flag would be taken out).  CUDA
+        # only: another backend, or an engine without --draft-fallback, starts the MTP (the arguments the config has for it), said in one line.
+        from strata_control import user_args
+        mine = cfg.get("user_args") or []
+        args = user_args.merge(args, mine)
+        if q4_mode in ("off", "mtp"):
+            base = strip_draft_flags(args)
+            cfg["args"] = strip_mtp_flags(base) if q4_mode == "off" else base
+            cfg["mtp"] = q4_mode == "mtp"
+            return Decision(q4_mode, q4_mode)
+        form = engine_form(engine)
+        if backend != "cuda" or form == FORM_NONE:
+            cfg["args"] = strip_draft_flags(args)
+            return Decision("dflash2", "mtp", NOT_THIS_CARD if backend != "cuda" else NOT_SERVED)
+        pack = _flag_value(args, "--draft-model")
+        head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD", os.getenv("STRATA_DF2_HEAD", ""))
+        vocab = None
+        if not str(head).startswith("n") and not (_flag_value(args, "--mtp-draft-vocab") or _flag_value(args, "--mtp")):
+            vocab = vocab_path(args, data_dir)
+        tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or _flag_value(args, "--draft-tap") or None)
+        if tap is None and pack:   # QuantLab (12/08): RadixArk's Qwen4 drafter reads the next layer's input
+            tap = q4_lite_tap(Path(cfg.get("cwd") or ".") / pack)
+        flags = engine_flags(pack, vocab, form, tap=tap)
+        # QuantLab (12/08): --mtp-max-t caps DFlash2's window too (generate.cpp: set_max_drafts(min(mtp_max_t, spec) - 1)), and the engine's own
+        # default leaves --lookup-max-t off with DFlash2 (default_lookup_max_t).  A config written for the MTP (the launcher's: --mtp-max-t 4
+        # --lookup-max-t 12) would start DFlash2 at 4 words a window: both go here, as Melc-L was measured (the 3080, 12/08 ab1 / ab2), unless
+        # the person set them by hand (user_args).  The MTP's own start (the "mtp" choice above, and mtp_retry_args) keeps them.
+        rest = _without_flag(args, "--draft")
+        for flag in ("--mtp-max-t", "--lookup-max-t"):
+            if _flag_value(mine, flag) is None:
+                rest = _without_flag(rest, flag)
+        cfg["args"] = user_args.merge(list(flags), rest)
+        return Decision("dflash2", "dflash2", flags=flags)
     name = cfg.get("model_name")
     fit = ""
     if not supported_model(name, family):
