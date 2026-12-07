@@ -9845,6 +9845,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             int64_t qsa_index = 0, gdn_index = 0;
             for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
+            // QuantLab (12/07): what the K/V staging pool holds of this layer - its cells [0, stage_end) of segment stage_seg,
+            // from this layer's own copy-in and its sub-chunks' appends (-1: nothing of this layer yet).  Only this layer's
+            // QSA half writes the pool in this pass (the final pass's on_chunk comes after every layer), so a sub-chunk that
+            // starts where the one before it ended, in the same segment, finds [0, p0) there already.
+            int64_t stage_seg = -1, stage_end = -1;
             for (int64_t c = 0; c < nc; ++c) {
                 if (should_stop && should_stop()) { err = "cancelled"; return false; }
                 core::progress_beat();
@@ -10180,11 +10185,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         // QuantLab (12/06): the host copy in chunks (null tab: the flat copy, as before)
                         const strata::kernels::KvHostChunks hcs = core::qsa_kv_host_chunks(st);
                         if (staged) {
-                            pt.mark(kPfKvStage, cs);
-                            strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                                                core::qsa_kv_format(st),
-                                                                (p0 + s.page_size - 1) / s.page_size, s, cs, &hcs);
-                            pt.mark(kPfQsa, cs);
+                            // QuantLab (12/07): the copy from RAM only where the pool does not hold this layer's [0, p0) yet - the
+                            // layer's first sub-chunk, or another segment.  It was every sub-chunk: the whole prefix again each time,
+                            // copies that grew with the square of the prompt (1M in 512-token sub-chunks: about 300 s of them)
+                            if (!(stage_seg == (int64_t) sub.seg && stage_end == p0)) {
+                                pt.mark(kPfKvStage, cs);
+                                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                    core::qsa_kv_format(st),
+                                                                    (p0 + s.page_size - 1) / s.page_size, s, cs, &hcs);
+                                pt.mark(kPfQsa, cs);
+                            }
+                            stage_seg = (int64_t) sub.seg;   // the appends below put [p0, p0 + T) into the pool
+                            stage_end = p0 + T;
                         }
 #if defined(STRATA_USE_HIP)
                         static const bool kv_host_dma = [] { const char* e = std::getenv("STRATA_KV_HOST_DMA"); return e && e[0] == '1'; }();
