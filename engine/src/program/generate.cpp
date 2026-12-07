@@ -28223,6 +28223,10 @@ int main(int argc, char** argv) {
             // mmap mode reads through the OS file cache, from the SSD when the RAM could not keep it)
             strata::core::ql_mem_mark("the request's end");   // QuantLab (11/28, engine 3)
             strata::core::ql_mem_request_end();               // "strata serve: RAM: lowest available ..."
+            // QuantLab (12/08, engine 2's note N4 on 43b7b019d / f47c7ac37): the guard's UTF-8 pieces end with the request too.  The
+            // next request's start clears them as well (above); without this a solo run() between two requests at the same (pos0, T)
+            // could still lower the last request's entries.  Host values only (Verifier::set_piece_rows: no device work).
+            ver.set_piece_rows(-1, 0, {}, 0.0f);
             if (src.complement_ready())
                 std::fprintf(stderr, "strata serve: resident RAM: %.2f GiB of experts in RAM, %lld exchanged with the "
                                      "VRAM tier, %lld blob reads from the file\n",
