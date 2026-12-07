@@ -1985,6 +1985,9 @@ struct Options {
     /// one byte per token id, what a request's guard= key reads (the script guard, core/logit_bias.hpp).  Empty: no guard,
     /// and INFO has no guard=1.
     std::string token_classes;
+    /// QuantLab (12/07) --token-marks FILE: one byte per token id, what a request's wguard= key reads beside its guard=
+    /// key (the word guard, core/logit_bias.hpp).  Empty, or without --token-classes: no word guard, and INFO has no wguard=1.
+    std::string token_marks;
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
     std::string draft, draft_model;
@@ -5104,6 +5107,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
         else if (a == "--token-classes") o.token_classes = next("--token-classes");   // QuantLab (12/06): the script guard
+        else if (a == "--token-marks") o.token_marks = next("--token-marks");   // QuantLab (12/07): the word guard
         else if (a == "--draft") {
             o.draft = next("--draft");
             if (o.draft == "auto") { o.draft = "dflash2"; o.draft_auto = true; }
@@ -18855,6 +18859,42 @@ int main(int argc, char** argv) {
                                      "none goes without the guard)\n", gerr.c_str());
             }
         }
+        // QuantLab (12/07, off by default) THE WORD GUARD (core/logit_bias.hpp): the token marks a request's wguard= key reads beside its
+        // guard= key (--token-marks; the server writes the file from its tokenizer).  INFO says wguard=1 when a request may ask
+        // for it.  Only with the script guard's table, and only for the solo window: with batch slots it stays off (a slot's rows
+        // choose between two arrays, and the word guard does not give them the third).  Its device array (n_vocab floats, 0.95 MiB at
+        // 248,320 tokens) is taken now, as the script guard's are.
+        std::vector<uint8_t> guard_marks;
+        if (guard_cap && !o.token_marks.empty()) {
+            std::string gerr;
+            if (o.batch > 0)
+                std::fprintf(stderr, "strata serve: the word guard is off with batch slots (--token-marks is not read)\n");
+            else if (!strata::core::load_token_classes(o.token_marks, (int) n_vocab, guard_marks, gerr))
+                std::fprintf(stderr, "strata serve: --token-marks: %s: serving without the word guard\n", gerr.c_str());
+            else {
+                int64_t n_word = 0, n_after = 0, n_neutral = 0;
+                for (const uint8_t m : guard_marks) {
+                    n_word += (m & strata::core::kMarkWord) != 0;
+                    n_after += (m & strata::core::kMarkAfter) != 0;
+                    n_neutral += (m & strata::core::kMarkNeutral) != 0;
+                }
+                if (n_word == 0 || n_after == 0) {
+                    std::fprintf(stderr, "strata serve: --token-marks: the table marks %lld words and %lld tokens that end CJK text: "
+                                         "serving without the word guard\n", (long long) n_word, (long long) n_after);
+                    guard_marks.clear();
+                } else {
+                    std::fprintf(stderr, "strata serve: the word guard: %lld Latin word tokens are lowered in the rows after the "
+                                         "%lld tokens that end CJK text (%lld tokens of punctuation alone pass that on); wguard=BIAS asks for it\n",
+                                 (long long) n_word, (long long) n_after, (long long) n_neutral);
+                    if (!ver.reserve_logit_bias_alt2(gerr)) {
+                        (void) cudaGetLastError();
+                        std::fprintf(stderr, "strata serve: the word guard: %s at the start; it is asked for at a request (one that gets "
+                                             "none goes without the word guard)\n", gerr.c_str());
+                    }
+                }
+            }
+        }
+        const bool word_cap = !guard_marks.empty();
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
             size_t free_b = 0, total_b = 0;
@@ -18904,7 +18944,8 @@ int main(int argc, char** argv) {
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                        " batch_groups=" + std::to_string(o.batch_groups) +
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
-                        guard_cap ? " guard=1" : "");   // QuantLab (12/06): a request's guard= key is read (the script guard)
+                        // QuantLab (12/06): a request's guard= key is read (the script guard); 12/07: and its wguard= key
+                        guard_cap ? (word_cap ? " guard=1 wguard=1" : " guard=1") : "");
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
                 M.engine("version", STRATA_VERSION);
@@ -21962,6 +22003,10 @@ int main(int argc, char** argv) {
             bool req_bias_present = false;
             std::string req_guard_text;   // QuantLab (12/06) guard=NEED:SPARE:BIAS:WINDOW:RELEASE (the script guard, core/logit_bias.hpp)
             bool req_guard_present = false;
+            std::string req_wguard_text;   // QuantLab (12/07) wguard=BIAS (the word guard, read beside guard= alone)
+            bool req_wguard_present = false;
+            std::string req_wkeep_text;   // QuantLab (12/07) wkeep=ID,... (the word tokens the word guard keeps, beside wguard= alone)
+            bool req_wkeep_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
@@ -22018,6 +22063,8 @@ int main(int argc, char** argv) {
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
                     else if (key == "guard") { req_guard_text = tok.substr(eq + 1); req_guard_present = true; }
+                    else if (key == "wguard") { req_wguard_text = tok.substr(eq + 1); req_wguard_present = true; }
+                    else if (key == "wkeep") { req_wkeep_text = tok.substr(eq + 1); req_wkeep_present = true; }
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
@@ -22112,6 +22159,36 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: the script guard is off for this request (%s)\n", why.c_str());
                 why.clear();
                 req_guard_on = false;
+            };
+            // QuantLab (12/07, off by default) THE WORD GUARD (core/logit_bias.hpp): beside the script guard alone, and only where that
+            // is applied.  `req_gwbias` is what the lowered rows read - the guarded array with the Latin word tokens lowered too.
+            // Without the marks (no --token-marks, batch slots) the key is read and nothing is done.
+            strata::core::WordGuard req_wguard;
+            if (req_wguard_present) {
+                std::string wguard_error;
+                if (!strata::core::parse_word_guard(req_wguard_text, req_wguard, wguard_error)) {
+                    std::printf("ERR wguard: %s\n", wguard_error.c_str());
+                    continue;
+                }
+            }
+            std::vector<int32_t> req_wkeep;   // wkeep=: the kept word tokens read the script guard's array in the lowered rows too
+            if (req_wkeep_present) {
+                std::string wkeep_error;
+                if (!strata::core::parse_word_keep(req_wkeep_text, (int) n_vocab, req_wkeep, wkeep_error)) {
+                    std::printf("ERR wkeep: %s\n", wkeep_error.c_str());
+                    continue;
+                }
+            }
+            std::vector<float> req_gwbias;
+            bool req_word_on = req_guard_on && word_cap && req_wguard.on() &&
+                               strata::core::word_guard_bias(guard_marks.data(), (int) n_vocab, req_wguard, req_gbias, req_gwbias) > 0;
+            if (req_word_on && !req_wkeep.empty())
+                strata::core::word_guard_keep(guard_marks.data(), (int) n_vocab, req_gbias, req_wkeep, req_gwbias);
+            auto word_drop = [&](std::string& why) {   // the device gave no array: the request keeps the script guard alone
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata serve: the word guard is off for this request (%s)\n", why.c_str());
+                why.clear();
+                req_word_on = false;
             };
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             auto request_sampling = [&]() {
@@ -25067,7 +25144,13 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            // QuantLab (12/07) the word guard: the lowered rows' array beside the two above.  A device that refuses it
+            // leaves the request with the script guard alone (word_drop); a request without it clears the array (no upload).
+            if (!req_guard_on) req_word_on = false;
+            if (req_word_on && !ver.set_logit_bias_alt2(req_gwbias, err)) word_drop(err);
+            if (!req_word_on && !ver.set_logit_bias_alt2(no_bias, err)) err.clear();
             ver.set_bias_alt_rows(0);
+            ver.set_bias_alt2_rows(0);
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
@@ -26800,6 +26883,12 @@ int main(int argc, char** argv) {
                     ver.set_bias_alt_rows(strata::core::guard_release_rows(guard_cls.data(), (int) n_vocab, req_guard, consumed.data() + gfrom,
                                                                           (int64_t) (consumed.size() - gfrom), window.data() + gskip, T - gskip)
                                           << gskip);
+                    // QuantLab (12/07) the word guard: this window's lowered rows (they read req_gwbias unless released) -
+                    // the rows whose fed token ends CJK text, or is punctuation alone right after such a token (word_guard_rows)
+                    if (req_word_on)
+                        ver.set_bias_alt2_rows(strata::core::word_guard_rows(guard_marks.data(), (int) n_vocab, consumed.data() + gfrom,
+                                                                             (int64_t) (consumed.size() - gfrom), window.data() + gskip, T - gskip)
+                                               << gskip);
                 }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&

@@ -169,4 +169,128 @@ inline bool load_token_classes(const std::string& path, int vocab, std::vector<u
     out = std::move(buf);
     return true;
 }
+
+// ---- QuantLab (12/07, off by default) THE WORD GUARD: the script guard's second part, for the Latin words a reply
+// in a CJK script mixes in (" various" or "confirming" in the middle of a Japanese sentence: Melc-L wrote about 4 such words
+// in 1000 Japanese characters).
+//
+// The script guard cannot see them - a Latin token says nothing about a script - and a bias on every Latin word would reach
+// the reply's reasoning, its code and its commands.  (Tried in the server's table alone, 12/07: the guard's window counts the
+// reasoning's words, so the reply began released, and one reply of 48 turned English for good.)  So the engine looks at WHERE
+// a row stands.  `--token-marks FILE` is a second table, one byte per token id, written by the server from its tokenizer
+// (terminal/serve/script_guard.py, token_marks):
+//
+//     kMarkWord     the token is a lower-case Latin word, with or without a blank before it (" various", "confirm")
+//     kMarkAfter    the token ends in a character of a CJK script or its punctuation, ASCII punctuation and blanks after it
+//                   aside (kana, an ideograph, hangul, an ideographic comma, a full-width bracket; kana then " (")
+//     kMarkNeutral  the token is ASCII punctuation and blanks alone (" ", "(", "**", ": ")
+//                   - and no token with a line end or a backtick is kMarkAfter or kMarkNeutral
+//     (the server's text_mark decides the details, and the engine only reads the bytes: since its v3 a word may have a
+//     hyphen or an underscore before it ("-release"), and no token with a straight quote is kMarkAfter or kMarkNeutral)
+//
+// A request's key `wguard=BIAS`, read beside its guard= key alone, asks: subtract BIAS from the logit of every kMarkWord
+// token - on top of the script guard's array - in the rows that FOLLOW CJK TEXT: the row's fed token is kMarkAfter, or it is
+// kMarkNeutral and the token before it is kMarkAfter.  No other row is touched: a word after a Latin word (an English
+// sentence, the reasoning), after a line end, a backtick or a digit (code, commands, a list's start) reads what it read.
+// Nothing is counted and nothing is released - a row is lowered or not by the two tokens before it - and a row the script
+// guard released reads the request's own bias as before (that reply writes another script on purpose).  A bias, not a ban.
+// A request's key `wkeep=ID,...` (beside wguard=) names the word tokens it keeps: the server sends the first token of each
+// Latin word the person wrote in the request, so a word asked about ("rebase") is not lowered in its answer (before wkeep it
+// was, and the reply wrote "Rebase" instead).  Off by default: the server sends wguard= only when its config asks for it.
+constexpr uint8_t kMarkWord = 1, kMarkAfter = 2, kMarkNeutral = 4;
+
+struct WordGuard {
+    float bias = 0.0f;   ///< subtracted from a kMarkWord token's logit in a lowered row (> 0; 0: no word guard)
+    bool on() const { return bias > 0.0f; }
+};
+
+/// `wguard=BIAS`: a number above 0, at most 100.
+inline bool parse_word_guard(const std::string& text, WordGuard& out, std::string& error) {
+    out = WordGuard{};
+    const char* p = text.c_str();
+    char* end = nullptr;
+    const float b = ((*p >= '0' && *p <= '9') || *p == '.') ? std::strtof(p, &end) : 0.0f;
+    if (end == nullptr || end == p || *end != '\0' || !std::isfinite(b) || !(b > 0.0f) || b > 100.0f) {
+        error = "invalid wguard bias (expected a number above 0, at most 100)";
+        return false;
+    }
+    out.bias = b;
+    return true;
+}
+
+/// Is token `id` marked `m`?  (An id outside the vocabulary is not: -1 pads a history row.)
+inline bool mark_token(const uint8_t* marks, int32_t id, int vocab, uint8_t m) {
+    return id >= 0 && id < vocab && (marks[id] & m) != 0;
+}
+
+/// The lowered rows' bias array: `guarded` (the script guard's array, `vocab` floats) with `g.bias` subtracted at every
+/// kMarkWord token.  Returns how many tokens it lowered (0, and `out` empty: the table marks no word, or `guarded` is not
+/// an array of this vocabulary - the caller leaves the request with the script guard alone).
+inline int64_t word_guard_bias(const uint8_t* marks, int vocab, const WordGuard& g, const std::vector<float>& guarded, std::vector<float>& out) {
+    out.clear();
+    if (marks == nullptr || vocab <= 0 || guarded.size() != (size_t) vocab || !g.on()) return 0;
+    out = guarded;
+    int64_t n = 0;
+    for (int v = 0; v < vocab; ++v)
+        if ((marks[v] & kMarkWord) != 0) { out[(size_t) v] -= g.bias; ++n; }   // (a banned token stays banned: -inf - bias)
+    if (n == 0) out.clear();
+    return n;
+}
+
+/// The most token ids a request's wkeep= key may name.
+constexpr size_t kWordKeepMax = 4096;
+
+/// `wkeep=ID,ID,...` (beside wguard= alone): the word tokens this request keeps - the server sends the first token of each
+/// Latin word the person wrote in the request ("rebase" asked about may be written in the answer).  Ids of this vocabulary,
+/// separated by commas, at most kWordKeepMax; an empty value keeps none.
+inline bool parse_word_keep(const std::string& text, int vocab, std::vector<int32_t>& out, std::string& error) {
+    out.clear();
+    if (text.empty()) return true;
+    const char* p = text.c_str();
+    for (;;) {
+        char* end = nullptr;
+        const long long v = (*p >= '0' && *p <= '9') ? std::strtoll(p, &end, 10) : -1;
+        if (end == nullptr || end == p || v < 0 || v >= (long long) vocab || out.size() >= kWordKeepMax ||
+            (*end != '\0' && *end != ',')) {
+            error = "invalid wkeep (expected at most " + std::to_string(kWordKeepMax) + " token ids of this vocabulary, separated by commas)";
+            out.clear();
+            return false;
+        }
+        out.push_back((int32_t) v);
+        if (*end == '\0') return true;
+        p = end + 1;
+    }
+}
+
+/// The kept tokens read the script guard's array in the lowered rows too: `out[id] = guarded[id]` for each kept id that is
+/// a kMarkWord token (word_guard_bias lowered it).  Returns how many it put back.
+inline int64_t word_guard_keep(const uint8_t* marks, int vocab, const std::vector<float>& guarded, const std::vector<int32_t>& keep,
+                               std::vector<float>& out) {
+    if (marks == nullptr || vocab <= 0 || guarded.size() != (size_t) vocab || out.size() != (size_t) vocab) return 0;
+    int64_t n = 0;
+    for (const int32_t id : keep)
+        if (mark_token(marks, id, vocab, kMarkWord) && out[(size_t) id] != guarded[(size_t) id]) {
+            out[(size_t) id] = guarded[(size_t) id];
+            ++n;
+        }
+    return n;
+}
+
+/// A verify window's lowered rows: bit t set = row t reads the word guard's array.  Row t follows `tail[0..n_tail)` then
+/// `win[0..t]` (guard_release_rows' row): it is lowered when win[t] is kMarkAfter, or is kMarkNeutral and the token before
+/// it - win[t-1], the tail's last for row 0 - is kMarkAfter.  Drafting cannot change it: the two tokens are the ones plain
+/// decode would have fed.
+inline uint32_t word_guard_rows(const uint8_t* marks, int vocab, const int32_t* tail, int64_t n_tail, const int32_t* win, int T) {
+    if (marks == nullptr) return 0;
+    uint32_t rows = 0;
+    for (int t = 0; t < T && t < 32; ++t) {
+        bool low = mark_token(marks, win[t], vocab, kMarkAfter);
+        if (!low && mark_token(marks, win[t], vocab, kMarkNeutral)) {
+            const int32_t before = t > 0 ? win[t - 1] : (n_tail > 0 ? tail[n_tail - 1] : -1);
+            low = mark_token(marks, before, vocab, kMarkAfter);
+        }
+        if (low) rows |= 1u << t;
+    }
+    return rows;
+}
 } // namespace strata::core

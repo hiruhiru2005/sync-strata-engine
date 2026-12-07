@@ -188,5 +188,114 @@ int main() {
                         lowered[0], lowered[1], lowered[2], lowered[3]);
         }
     }
-    std::puts("logit_bias_test: passed, including 103215 bans and the script guard");
+    // ---- QuantLab (12/07) the word guard ----
+    {
+        using strata::core::WordGuard;
+        using strata::core::kMarkWord;
+        using strata::core::kMarkAfter;
+        using strata::core::kMarkNeutral;
+        WordGuard w;
+        check(strata::core::parse_word_guard("3", w, err) && w.bias == 3.0f && w.on());
+        check(strata::core::parse_word_guard("0.5", w, err) && w.bias == 0.5f);
+        check(strata::core::parse_word_guard("100", w, err) && w.bias == 100.0f);
+        for (const char* text : {"", "0", "-3", "nan", "inf", "101", "3x", " 3", "+3", "3:1", "a"}) {
+            check(!strata::core::parse_word_guard(text, w, err));
+            check(!w.on());
+        }
+        // a table of 8 tokens:  id:  0  1          2           3             4  5          6           7
+        const uint8_t marks[8] =     {0, kMarkWord, kMarkAfter, kMarkNeutral, 0, kMarkWord, kMarkAfter, kMarkNeutral};
+        check(strata::core::mark_token(marks, 1, 8, kMarkWord) && !strata::core::mark_token(marks, 2, 8, kMarkWord) &&
+              !strata::core::mark_token(marks, -1, 8, kMarkWord) && !strata::core::mark_token(marks, 8, 8, kMarkWord));
+        check(strata::core::parse_word_guard("3", w, err));
+        std::vector<float> guarded(8, 0.0f), low;
+        guarded[1] = -3.0f;                                     // (a token the script guard lowered already)
+        guarded[5] = -std::numeric_limits<float>::infinity();   // (a token the request banned)
+        guarded[4] = 2.5f;
+        check(strata::core::word_guard_bias(marks, 8, w, guarded, low) == 2);
+        check(low.size() == 8 && low[0] == 0 && low[1] == -6.0f && low[2] == 0 && low[3] == 0 && low[4] == 2.5f && std::isinf(low[5]) &&
+              low[5] < 0 && low[6] == 0 && low[7] == 0);
+        const uint8_t none[8] = {0, 0, kMarkAfter, kMarkNeutral, 0, 0, 0, 0};
+        check(strata::core::word_guard_bias(none, 8, w, guarded, low) == 0 && low.empty());              // no word is marked
+        check(strata::core::word_guard_bias(marks, 8, w, {}, low) == 0 && low.empty());                  // no guarded array
+        check(strata::core::word_guard_bias(nullptr, 8, w, guarded, low) == 0 && low.empty());           // no table
+        check(strata::core::word_guard_bias(marks, 8, WordGuard{}, guarded, low) == 0 && low.empty());   // off
+        // wkeep=: the kept word tokens read the guarded array again; any other id is left as it is
+        std::vector<int32_t> keep;
+        check(strata::core::parse_word_keep("", 8, keep, err) && keep.empty());
+        check(strata::core::parse_word_keep("1", 8, keep, err) && keep == std::vector<int32_t>{1});
+        check(strata::core::parse_word_keep("1,5,2,0,1,7", 8, keep, err) && keep == (std::vector<int32_t>{1, 5, 2, 0, 1, 7}));
+        for (const char* text : {",", "1,", ",1", "1,,5", "8", "-1", "1;5", "1 5", "x", "+1", "1,5x", "99999999999999999999"}) {
+            keep = {3};
+            check(!strata::core::parse_word_keep(text, 8, keep, err) && keep.empty());
+        }
+        {
+            std::string many;   // kWordKeepMax ids pass, one more does not
+            for (size_t i = 0; i < strata::core::kWordKeepMax; ++i) many += (i ? ",1" : "1");
+            check(strata::core::parse_word_keep(many, 8, keep, err) && keep.size() == strata::core::kWordKeepMax);
+            check(!strata::core::parse_word_keep(many + ",1", 8, keep, err) && keep.empty());
+        }
+        check(strata::core::word_guard_bias(marks, 8, w, guarded, low) == 2);
+        check(strata::core::parse_word_keep("1,2,3,4", 8, keep, err));
+        check(strata::core::word_guard_keep(marks, 8, guarded, keep, low) == 1);   // 1 is a word: back to -3 (the script guard's)
+        check(low[1] == -3.0f && std::isinf(low[5]) && low[5] < 0 && low[2] == 0 && low[3] == 0 && low[4] == 2.5f);
+        check(strata::core::word_guard_keep(marks, 8, guarded, keep, low) == 0);   // twice: nothing more to put back
+        check(strata::core::parse_word_keep("5", 8, keep, err));
+        check(strata::core::word_guard_keep(marks, 8, guarded, keep, low) == 0 && std::isinf(low[5]) && low[5] < 0);   // a ban stays
+        check(strata::core::word_guard_keep(nullptr, 8, guarded, keep, low) == 0);                  // no table
+        std::vector<float> short_out(4, 0.0f);
+        check(strata::core::word_guard_keep(marks, 8, guarded, keep, short_out) == 0);              // not this vocabulary's array
+        // lowered rows.  tail = what the reply wrote; win[0] = the fed-back head, win[1..] = the drafts; row t's token follows win[t]
+        const int32_t tail[] = {0, 2};                    // ... its last token ends CJK text
+        const int32_t win[] = {3, 1, 2, 3, 3, 0, 3, 6};
+        // row 0: fed 3 (punctuation) after the tail's 2 (CJK end) -> lowered      row 4: fed 3 after 3 (punctuation twice) -> not
+        // row 1: fed 1 (a word)                                   -> not          row 5: fed 0                             -> not
+        // row 2: fed 2 (CJK end)                                  -> lowered      row 6: fed 3 after 0                     -> not
+        // row 3: fed 3 (punctuation) after 2                      -> lowered      row 7: fed 6 (CJK end)                   -> lowered
+        check(strata::core::word_guard_rows(marks, 8, tail, 2, win, 8) == 0x8Du);
+        check(strata::core::word_guard_rows(marks, 8, nullptr, 0, win, 8) == 0x8Cu);   // no tail: row 0's punctuation follows nothing
+        const int32_t tail0[] = {2, 0};
+        check(strata::core::word_guard_rows(marks, 8, tail0, 2, win, 8) == 0x8Cu);     // the tail's last is no CJK end
+        check(strata::core::word_guard_rows(nullptr, 8, tail, 2, win, 8) == 0u);       // no table
+        const int32_t pad[] = {-1, 8, 2};
+        check(strata::core::word_guard_rows(marks, 8, tail, 2, pad, 3) == 0x4u);       // a pad id and an id past the table mark nothing
+        uint32_t one_by_one = 0;   // window by window = token by token: drafting cannot change a row
+        std::vector<int32_t> hist(tail, tail + 2);
+        for (int t = 0; t < 8; ++t) {
+            if (strata::core::word_guard_rows(marks, 8, hist.data(), (int64_t) hist.size(), win + t, 1) & 1u) one_by_one |= 1u << t;
+            hist.push_back(win[t]);
+        }
+        check(one_by_one == 0x8Du);
+        // A table the server wrote from a real tokenizer (terminal/serve/script_guard.py, token_marks): STRATA_TEST_TOKEN_MARKS
+        // names the files (';' between them).  Each loads at its own size, marks words and CJK ends, and no token is two things.
+        if (const char* e = std::getenv("STRATA_TEST_TOKEN_MARKS"); e != nullptr && *e != '\0') {
+            std::string all = e;
+            for (size_t at = 0; at <= all.size();) {
+                const size_t end = std::min(all.find(';', at), all.size());
+                const std::string path = all.substr(at, end - at);
+                at = end + 1;
+                if (path.empty()) continue;
+                std::error_code ec;
+                const auto size = std::filesystem::file_size(path, ec);
+                check(!ec && size > 0 && size < (1u << 30));
+                const int vocab = (int) size;
+                std::vector<uint8_t> table;
+                check(strata::core::load_token_classes(path, vocab, table, err));
+                long long n_word = 0, n_after = 0, n_neutral = 0, n_two = 0, n_other = 0;
+                for (const uint8_t m : table) {
+                    n_word += (m & kMarkWord) != 0;
+                    n_after += (m & kMarkAfter) != 0;
+                    n_neutral += (m & kMarkNeutral) != 0;
+                    n_two += m != 0 && (m & (m - 1)) != 0;
+                    n_other += (m & ~(kMarkWord | kMarkAfter | kMarkNeutral)) != 0;
+                }
+                check(n_word > 1000 && n_after > 1000 && n_neutral > 10 && n_two == 0 && n_other == 0);
+                std::vector<float> own_bias((size_t) vocab, 0.0f), lowered;
+                check(strata::core::word_guard_bias(table.data(), vocab, w, own_bias, lowered) == n_word);
+                for (int v = 0; v < vocab; ++v) check(lowered[(size_t) v] == ((table[(size_t) v] & kMarkWord) != 0 ? -3.0f : 0.0f));
+                std::printf("logit_bias_test: %s: %d tokens; %lld words, %lld CJK ends, %lld tokens of punctuation alone\n", path.c_str(), vocab,
+                            n_word, n_after, n_neutral);
+            }
+        }
+    }
+    std::puts("logit_bias_test: passed, including 103215 bans and the script guard (and the word guard, its kept words too)");
 }

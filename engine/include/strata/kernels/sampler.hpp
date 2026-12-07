@@ -32,6 +32,10 @@ struct SamplerParams {
     // the guard - is the sampler as it was: each row reads `logit_bias`.  `logit_bias_alt` may be null (that row has no bias).
     const float* logit_bias_alt = nullptr;
     uint32_t bias_alt_rows = 0;
+    // QuantLab (12/07) the word guard (core/logit_bias.hpp): row t reads `logit_bias_alt2` when bit t of `bias_alt2_rows`
+    // is set and the row is not one of `bias_alt_rows` (a released row comes first).  0 - every request without it - changes nothing.
+    uint32_t bias_alt2_rows = 0;
+    const float* logit_bias_alt2 = nullptr;
 };
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.

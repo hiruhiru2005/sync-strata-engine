@@ -101,8 +101,11 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
 // QuantLab (12/06) the script guard (core/logit_bias.hpp): the bias array row `t` of a call reads - the request's own
 // (`logit_bias_alt`, maybe none) where the guard released the row, else `logit_bias`.  With `bias_alt_rows` 0 this is
 // `p.logit_bias`: a request without the guard reads what it always read.
+// (12/07) the word guard: a row of `bias_alt2_rows` that is not released reads `logit_bias_alt2` (the guarded array
+// with the Latin words lowered too).  With both masks 0 this is `p.logit_bias`, as before.
 __device__ __forceinline__ const float* row_bias(const SamplerParams& p, int t) {
-    return ((p.bias_alt_rows >> (t & 31)) & 1u) ? p.logit_bias_alt : p.logit_bias;
+    const uint32_t bit = 1u << (t & 31);
+    return (p.bias_alt_rows & bit) ? p.logit_bias_alt : ((p.bias_alt2_rows & bit) ? p.logit_bias_alt2 : p.logit_bias);
 }
 
 /// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
@@ -1290,7 +1293,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         }();
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(multi && shmem == 0 && !p.logit_bias && p.bias_alt_rows == 0 && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
+        if (!(multi && shmem == 0 && !p.logit_bias && p.bias_alt_rows == 0 && p.bias_alt2_rows == 0 && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
     } else if (sampled_path() == SampledPath::Old) {

@@ -578,6 +578,29 @@ int main(int argc, char** argv) {
                     if (three.sample(p, nullptr) != std::vector<int>{109266, 109266, 109266}) ++row_bad;
                 }
             }
+            // QuantLab (12/07) the word guard's row choice: a row of `bias_alt2_rows` reads `logit_bias_alt2` unless
+            // `bias_alt_rows` released it; with no bit set the third array is never read.
+            {
+                std::vector<float> only_c((size_t) big_v, ninf);
+                only_c[123456] = 0;
+                float* dC = nullptr;
+                check(cudaMalloc(&dC, (size_t) big_v * sizeof(float)), "row bias C malloc");
+                check(cudaMemcpy(dC, only_c.data(), only_c.size() * sizeof(float), cudaMemcpyHostToDevice), "row bias C upload");
+                DeviceRows three(big, 3, {}, 0);
+                for (bool greedy : {true, false}) {
+                    strata::kernels::SamplerParams p; p.greedy = greedy; p.logit_bias = dA; p.logit_bias_alt = dB; p.logit_bias_alt2 = dC;
+                    p.bias_alt_rows = 0x2u; p.bias_alt2_rows = 0x6u;   // row 1 is released (that comes first), row 2 is lowered
+                    ++row_cases;
+                    if (three.sample(p, nullptr) != std::vector<int>{109266, 200001, 123456}) ++row_bad;
+                    p.bias_alt_rows = 0; p.bias_alt2_rows = 0x5u;      // rows 0 and 2 are lowered
+                    ++row_cases;
+                    if (three.sample(p, nullptr) != std::vector<int>{123456, 109266, 123456}) ++row_bad;
+                    p.bias_alt2_rows = 0;                              // none: the third array is not read
+                    ++row_cases;
+                    if (three.sample(p, nullptr) != std::vector<int>{109266, 109266, 109266}) ++row_bad;
+                }
+                cudaFree(dC);
+            }
             cudaFree(dA);
             cudaFree(dB);
             std::printf("%s  the script guard's row choice (%d cases)\n", row_bad ? "FAIL" : "ok  ", row_cases);

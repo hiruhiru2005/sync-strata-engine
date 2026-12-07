@@ -193,6 +193,8 @@ public:
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         sampling_.logit_bias_alt = logit_bias_alt_host_.empty() ? nullptr : logit_bias_alt_device_;   // QuantLab (12/06): the script guard
         sampling_.bias_alt_rows = 0;   // (the rows are a window's: set_bias_alt_rows, read where run() samples)
+        sampling_.logit_bias_alt2 = logit_bias_alt2_host_.empty() ? nullptr : logit_bias_alt2_device_;   // QuantLab (12/07): the word guard
+        sampling_.bias_alt2_rows = 0;
         if (next_) next_->set_sampling(sp);
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
@@ -215,6 +217,20 @@ public:
     void set_bias_alt_rows(uint32_t rows) {
         bias_alt_rows_ = rows;
         if (next_) next_->set_bias_alt_rows(rows);
+    }
+    /// QuantLab (12/07, off by default) THE WORD GUARD (core/logit_bias.hpp): the array the LOWERED rows of a guarded request read -
+    /// the guarded array with the Latin words lowered too - or empty for none.  As set_logit_bias_alt: empty clears it, copied
+    /// only when changed, on the final stage's device, with its own buffer (taken at the first request that asks, or by
+    /// reserve_logit_bias_alt2).  Solo windows only: the batch slots have no word guard.
+    bool set_logit_bias_alt2(const std::vector<float>& bias, std::string& err);
+    /// The word guard's device array taken NOW (reserve_logit_bias's reason: a request allocates nothing).  false: the device
+    /// gave none - it is asked for at a request, and a request that gets none goes without the word guard.
+    bool reserve_logit_bias_alt2(std::string& err);
+    /// The lowered rows of the windows run() samples from now on: bit t = row t reads set_logit_bias_alt2's array, unless
+    /// set_bias_alt_rows released it.  0 = none.  Set before every window of such a request, cleared when a request starts.
+    void set_bias_alt2_rows(uint32_t rows) {
+        bias_alt2_rows_ = rows;
+        if (next_) next_->set_bias_alt2_rows(rows);
     }
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
@@ -683,6 +699,9 @@ private:
     std::vector<float> logit_bias_alt_host_;   ///< QuantLab (12/06) the script guard: set_logit_bias_alt's array
     float* logit_bias_alt_device_ = nullptr;
     uint32_t bias_alt_rows_ = 0;               ///< set_bias_alt_rows: the released rows of the windows run() samples
+    std::vector<float> logit_bias_alt2_host_;  ///< QuantLab (12/07) the word guard: set_logit_bias_alt2's array
+    float* logit_bias_alt2_device_ = nullptr;
+    uint32_t bias_alt2_rows_ = 0;              ///< set_bias_alt2_rows: the lowered rows of the windows run() samples
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows

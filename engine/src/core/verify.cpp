@@ -1069,6 +1069,7 @@ Verifier::~Verifier() {
     if (h_tap_) cudaFreeHost(h_tap_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     if (logit_bias_alt_device_) cudaFree(logit_bias_alt_device_);   // QuantLab (12/06): the script guard
+    if (logit_bias_alt2_device_) cudaFree(logit_bias_alt2_device_);   // QuantLab (12/07): the word guard
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     for (float* b : slot_alt_dev_) if (b) cudaFree(b);
     for (float* b : bias_spare_) if (b) cudaFree(b);   // QuantLab (12/07): reserve_logit_bias
@@ -1274,6 +1275,43 @@ bool Verifier::reserve_logit_bias(std::string& err) {
     }
     if (!ok) err = "the device gave no room for the logit bias arrays";
     return ok;
+}
+
+// QuantLab (12/07) the word guard: the array a window's lowered rows read (set_logit_bias_alt, with its own buffer).
+bool Verifier::set_logit_bias_alt2(const std::vector<float>& bias, std::string& err) {
+    if (next_ && !next_->set_logit_bias_alt2(bias, err)) return false;
+    if (le_ >= 0 && le_ < g_->n_layers) return true;   // (as set_logit_bias: the last stage holds it)
+    const OnDevice on_device(device_);
+    if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
+        err = "logit_bias vocabulary size mismatch"; return false;
+    }
+    if (bias != logit_bias_alt2_host_ && !bias.empty()) {
+        const size_t bytes = bias.size() * sizeof(float);
+        if ((!logit_bias_alt2_device_ && cudaMalloc((void**) &logit_bias_alt2_device_, bytes) != cudaSuccess) ||
+            cudaMemcpy(logit_bias_alt2_device_, bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            logit_bias_alt2_host_.clear();   // (as set_logit_bias: the array may hold a part of `bias` now)
+            sampling_.logit_bias_alt2 = nullptr;
+            err = "cannot upload the lowered rows' logit_bias"; return false;
+        }
+    }
+    logit_bias_alt2_host_ = bias;
+    sampling_.logit_bias_alt2 = bias.empty() ? nullptr : logit_bias_alt2_device_;
+    return true;
+}
+bool Verifier::reserve_logit_bias_alt2(std::string& err) {
+    if (next_ && !next_->reserve_logit_bias_alt2(err)) return false;
+    if (le_ >= 0 && le_ < g_->n_layers) return true;   // (as set_logit_bias: the last stage holds it)
+    if (logit_bias_alt2_device_ != nullptr) return true;
+    const OnDevice on_device(device_);
+    const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+    float* d = nullptr;
+    if (bytes == 0 || cudaMalloc((void**) &d, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "the device gave no room for the word guard's logit bias array";
+        return false;
+    }
+    logit_bias_alt2_device_ = d;
+    return true;
 }
 float* Verifier::bias_take() {
     if (!bias_spare_.empty()) {
@@ -5191,6 +5229,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         sp.bias_alt_rows = bias_alt_rows_;   // QuantLab (12/06) the script guard: this window's released rows (0 = none)
+        sp.bias_alt2_rows = sp.logit_bias_alt2 != nullptr ? bias_alt2_rows_ : 0;   // QuantLab (12/07) the word guard: its lowered rows
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
         if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
