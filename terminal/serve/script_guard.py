@@ -22,6 +22,17 @@ Config: "script_guard": "auto" (the default) | "off", "script_guard_bias": 3.0, 
 "script_guard_release": 3.  A request: "strata_script_guard": false (not for this request) or a number (its bias).
 STRATA_SCRIPT_GUARD=0 turns it off for the server and the engine.  A greedy request without penalties is never
 guarded: the engine applies the key only where its sampler runs anyway.
+
+THE WORD GUARD (12/07, off by default): the Latin words a reply in a CJK script mixes in ("洗剤 various",
+"confirmingしてから").  The script guard cannot see them (a Latin token says nothing), and lowering every Latin word
+would reach the reasoning, code and commands.  So a second table marks, per token (token_marks): a lower-case Latin
+word (MARK_WORD), a token that ends CJK text (MARK_AFTER), a token of ASCII punctuation alone (MARK_NEUTRAL).  The engine
+(--token-marks FILE, INFO wguard=1, the key wguard=BIAS beside guard=) lowers the words in the rows right after CJK text
+alone - a word after a Latin word, a line end, a backtick or a digit reads what it read.  The words the person wrote in
+the request are kept (keep_ids, the key wkeep=ID,...): "git の rebase と merge" may be answered with "rebase".
+Config: "script_guard_words": a bias (3.0 is the script guard's) or 0 / false (off, the default);
+STRATA_SCRIPT_GUARD_WORDS=<bias> sets it from the environment.  A request: "strata_script_guard_words": false or a
+number.  Only a request the script guard guards can have it.
 """
 import hashlib
 import os
@@ -47,7 +58,17 @@ DEFAULT_RELEASE = 3
 MIN_BIAS = 1e-6
 MAX_BIAS = 100.0
 
-Settings = namedtuple("Settings", "mode bias window release")
+Settings = namedtuple("Settings", "mode bias window release words", defaults=(0.0,))   # words: the word guard's bias, 0 = off
+
+# the word guard's marks (12/07): bits of a mark byte (engine/include/strata/core/logit_bias.hpp, kMark...)
+MARK_WORD = 1
+MARK_AFTER = 2
+MARK_NEUTRAL = 4
+# (12/07, v3) with a hyphen or an underscore before it too: "-release", "_one", "-simple" are single tokens, and with v1 the
+# guarded rows wrote them in place of the plain word ("緊張を-releaseさせる", "コンロ_oneつの")
+_WORD = re.compile(r" ?[-_]?[a-z]{2,}")
+# ASCII punctuation and the blank - without the backtick (code) and the underscore (an identifier's joint)
+_NEUTRAL_CHARS = " !\"#$%&'()*+,-./:;<=>?@[\\]^{|}~"
 
 # Ideographs every class may write although its codec cannot: the yardstick's own exceptions (count_ja.py's ALLOW list,
 # 12/05 - forms a Japanese text writes that cp932 lacks).
@@ -160,6 +181,190 @@ def write_token_classes(tok, directory=None):
     return path
 
 
+# ---- the word guard's table (12/07) ----
+
+def _cjk_side(ch: str) -> bool:
+    """A character of a CJK script or of its punctuation: kana, an ideograph, hangul, bopomofo, 、。「」（）！ and the like."""
+    o = ord(ch)
+    return (0x3000 <= o <= 0x30FF or 0x3100 <= o <= 0x318F or 0x31F0 <= o <= 0x31FF or 0x3400 <= o <= 0x4DBF
+            or 0x4E00 <= o <= 0x9FFF or 0xAC00 <= o <= 0xD7AF or 0x1100 <= o <= 0x11FF or 0xF900 <= o <= 0xFAFF
+            or 0xFF00 <= o <= 0xFFEF or 0x20000 <= o <= 0x3FFFF)
+
+
+def text_mark(text: str) -> int:
+    """A token's mark byte: MARK_WORD for a lower-case Latin word (a blank before it or not), MARK_AFTER when the token
+    ends CJK text (its last character, ASCII punctuation and blanks after it aside, is of a CJK script or its
+    punctuation), MARK_NEUTRAL when it is ASCII punctuation and blanks alone; 0 otherwise - and for every token with a
+    line end or a backtick (a new line and code are no place after CJK text), or (12/07, v2) with a straight quote:
+    a Japanese string in JSON or in code ends in one, and the key or the argument after it ("options", end=) is not
+    prose (the measured answers: none of the 131 stray words the guard reached followed a quote)."""
+    if not text:
+        return 0
+    if _WORD.fullmatch(text):
+        return MARK_WORD
+    if "\n" in text or "\r" in text or "`" in text or '"' in text or "'" in text:
+        return 0
+    core = text.rstrip(_NEUTRAL_CHARS)
+    if not core:
+        return MARK_NEUTRAL
+    return MARK_AFTER if _cjk_side(core[-1]) else 0
+
+
+def token_marks(tok, n: int | None = None) -> bytes:
+    """The word guard's table: one mark byte per token id (token_classes' shape).  A token whose bytes are not UTF-8
+    alone, or that the tokenizer cannot give, is 0."""
+    if n is None:
+        n = len(tok.tokens)
+    out = bytearray(n)
+    for i in range(n):
+        try:
+            text = tok.token_bytes(i).decode("utf-8")
+        except Exception:                        # noqa: BLE001 - a piece of a character, or an id without bytes
+            continue
+        out[i] = text_mark(text)
+    return bytes(out)
+
+
+def marks_counts(table: bytes) -> dict:
+    """What a marks table holds: {"tokens", "word", "after", "neutral"}."""
+    hist = Counter(table)
+    return {"tokens": len(table), "word": sum(n for b, n in hist.items() if b & MARK_WORD),
+            "after": sum(n for b, n in hist.items() if b & MARK_AFTER), "neutral": sum(n for b, n in hist.items() if b & MARK_NEUTRAL)}
+
+
+_marks_memo = None   # (tokenizer, its token count, its marks): built once, as _table_memo
+
+
+def write_token_marks(tok, directory=None):
+    """Write the word guard's table where the engine can read it and return its path, or None when this vocabulary has
+    no Latin word token or no token that ends CJK text (nothing to do).  The name carries the table's hash."""
+    global _marks_memo
+    memo = _marks_memo
+    n = len(tok.tokens)
+    if memo is not None and memo[0] is tok and memo[1] == n:
+        table = memo[2]
+    else:
+        table = token_marks(tok, n)
+        _marks_memo = (tok, n, table)
+    counts = marks_counts(table)
+    if counts["word"] == 0 or counts["after"] == 0:
+        return None
+    folder = Path(directory) if directory is not None else Path(tempfile.gettempdir())
+    path = folder / ("strata-token-marks-" + hashlib.sha256(table).hexdigest()[:16] + ".bin")
+    try:
+        if path.is_file() and path.read_bytes() == table:
+            return path
+    except OSError:
+        pass
+    tmp = folder / (path.name + f".{os.getpid()}.tmp")
+    tmp.write_bytes(table)
+    os.replace(tmp, path)
+    return path
+
+
+# the words a request keeps (12/07): Latin words of two letters or more in the person's own text
+_KEEP_WORD = re.compile(r"[A-Za-z]{2,}")
+KEEP_MAX = 4096          # the most ids a request's wkeep= names (the engine's kWordKeepMax)
+_KEEP_WORDS_MAX = 2048   # the most different words of one request looked at (each is two short encodings, remembered)
+_keep_lock = threading.Lock()
+_keep_memo: "OrderedDict[tuple, tuple]" = OrderedDict()   # (id of the tokenizer, word) -> (the tokenizer, its kept ids)
+_KEEP_MEMO_MAX = 20000
+
+
+def _word_firsts(tok, n: int, table: bytes, word: str) -> tuple:
+    """The first token of `word` and of " " + `word`, each when it is a word token (MARK_WORD) - the token the reply's
+    first piece of that word would be ("rebase" begins with "re" in both forms; a short first piece keeps the words it
+    begins in this request too)."""
+    key = (id(tok), word)
+    with _keep_lock:
+        got = _keep_memo.get(key)
+        if got is not None and got[0] is tok:     # (the tokenizer itself is kept with it: an id is reused after one is gone)
+            _keep_memo.move_to_end(key)
+            return got[1]
+    out = []
+    for form in (word, " " + word):
+        try:
+            try:
+                ids = tok.encode(form, parse_special=False)
+            except TypeError:                     # a tokenizer without the keyword
+                ids = tok.encode(form)
+        except Exception:                         # noqa: BLE001 - a word the tokenizer cannot give: nothing kept
+            continue
+        if ids and isinstance(ids[0], int) and 0 <= ids[0] < n and table[ids[0]] & MARK_WORD and ids[0] not in out:
+            out.append(ids[0])
+    got = tuple(out)
+    with _keep_lock:
+        _keep_memo[key] = (tok, got)
+        while len(_keep_memo) > _KEEP_MEMO_MAX:
+            _keep_memo.popitem(last=False)
+    return got
+
+
+def keep_ids(messages, memo=None) -> tuple:
+    """The word tokens a request keeps (the engine's key wkeep=): for each Latin word the person wrote, lower-cased, the
+    first token of its two forms "word" and " word" (_word_firsts).  The person's text is a user message with CJK text in
+    it: a client's English note sent as a user message beside the prompt (a runtime snapshot, a skills list) has none, and
+    the system's text, the assistant's replies and tool results are not read.  () when the word guard's table was not
+    built (`memo`: _marks_memo's (tokenizer, size, table), for a test)."""
+    memo = _marks_memo if memo is None else memo
+    if memo is None:
+        return ()
+    tok, n, table = memo
+    ids, got, seen = [], set(), set()
+    for message in messages or []:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        for text in _texts(message.get("content")):
+            if text.isascii() or not any(_cjk_side(ch) for ch in text):
+                continue
+            for word in _KEEP_WORD.findall(text):
+                word = word.lower()
+                if word in seen:
+                    continue
+                seen.add(word)
+                if len(seen) > _KEEP_WORDS_MAX:
+                    return tuple(ids)
+                for i in _word_firsts(tok, n, table, word):
+                    if i not in got:
+                        got.add(i)
+                        ids.append(i)
+                        if len(ids) >= KEEP_MAX:
+                            return tuple(ids)
+    return tuple(ids)
+
+
+def engine_args(classes_path, tok, st: "Settings", engine_has) -> list:
+    """The engine's arguments for the guard: ["--token-classes", FILE] and, when the config asks for the word guard and
+    the engine knows the option (`engine_has(b"--token-marks")`), ["--token-marks", FILE2].  [] without the classes'
+    table.  A marks table that cannot be written is said and left out: a start never fails because of the guard."""
+    if classes_path is None:
+        return []
+    args = ["--token-classes", str(classes_path)]
+    if st.words > 0:
+        try:
+            if engine_has(b"--token-marks"):
+                marks = write_token_marks(tok)
+                if marks is not None:
+                    args += ["--token-marks", str(marks)]
+            else:
+                print("[strata] word guard: this engine does not know --token-marks; starting without it", flush=True)
+        except Exception as e:                   # noqa: BLE001
+            print(f"[strata] word guard: its token table could not be written ({type(e).__name__}: {e}); starting without it", flush=True)
+    return args
+
+
+def _words_value(v, what: str) -> float:
+    """A word-guard bias from a config / an environment / a request value: 0 for off (0, false, None), DEFAULT_BIAS for
+    true, the number itself otherwise.  ValueError for anything else."""
+    if v is None or v is False:
+        return 0.0
+    if v is True:
+        return DEFAULT_BIAS
+    if isinstance(v, (int, float)) and (v == 0 or MIN_BIAS <= float(v) <= MAX_BIAS):
+        return float(v)
+    raise ValueError(f"{what} must be false, 0 or a number from {MIN_BIAS:g} to {MAX_BIAS:g}, not {v!r}")
+
+
 def settings(cfg: dict | None, environ=None) -> Settings:
     """The run config's script guard.  ValueError for a value that is not one of the documented ones."""
     cfg = cfg or {}
@@ -182,7 +387,14 @@ def settings(cfg: dict | None, environ=None) -> Settings:
         raise ValueError(f'"script_guard_release" must be a whole number from 0 to 4096 (0 = never let go), not {release!r}')
     if environ.get("STRATA_SCRIPT_GUARD") == "0":
         mode = "off"
-    return Settings(mode, float(bias), window, release)
+    words = _words_value(cfg.get("script_guard_words"), '"script_guard_words"')   # the word guard (12/07): off by default
+    env_words = environ.get("STRATA_SCRIPT_GUARD_WORDS")
+    if env_words not in (None, ""):
+        try:
+            words = _words_value(float(env_words), "STRATA_SCRIPT_GUARD_WORDS")
+        except ValueError:
+            raise ValueError(f"STRATA_SCRIPT_GUARD_WORDS must be 0 or a number from {MIN_BIAS:g} to {MAX_BIAS:g}, not {env_words!r}") from None
+    return Settings(mode, float(bias), window, release, words)
 
 
 # ---- a request's decision ----
@@ -298,6 +510,7 @@ def apply(req: dict, st: Settings, info, messages) -> None:
     """Put the request's guard into `req` (GUARD_KEY) for an engine that says guard=1; a client's own value never
     stays.  ValueError for a bad "strata_script_guard"."""
     req.pop(GUARD_KEY, None)
+    words = request_words(req, st)               # (checked whatever the engine is: a bad value is a 400 either way)
     if not (isinstance(info, dict) and info.get("guard") == 1):
         # (12/07, the review's C2) an engine that does not say guard=1 - Metal, an older one, no table: the messages are
         # not read at all.  The request's own value is still checked: a bad one is a 400 whatever the engine is.
@@ -305,18 +518,44 @@ def apply(req: dict, st: Settings, info, messages) -> None:
         return
     guard = request_guard(req, st, messages)
     if guard is not None:
+        # the word guard (12/07): a sixth number, only beside a guard and only for an engine that says wguard=1, and a
+        # seventh item, the word tokens the request keeps (keep_ids; none: no seventh)
+        if words > 0 and info.get("wguard") == 1:
+            keep = keep_ids(messages)
+            guard = guard + (words,) + ((keep,) if keep else ())
         req[GUARD_KEY] = guard
 
 
+def request_words(req: dict | None, st: Settings) -> float:
+    """The word guard's bias of this request (0: none).  ValueError for a bad "strata_script_guard_words"."""
+    v = (req or {}).get("strata_script_guard_words")
+    if v is None:
+        return st.words
+    return _words_value(v, "strata_script_guard_words")
+
+
 def engine_key(value) -> str:
-    """The GEN line's key for a request's guard (GUARD_KEY's tuple), "" for anything else."""
-    if not isinstance(value, tuple) or len(value) != 5:
+    """The GEN line's key for a request's guard (GUARD_KEY's tuple), "" for anything else.  A sixth number is the word
+    guard's bias (12/07): " wguard=BIAS" after the guard's key; a seventh item, the token ids the request keeps:
+    " wkeep=ID,ID,..." after that (an engine before it skips the key, as it skips every key it does not know)."""
+    if not isinstance(value, tuple) or len(value) not in (5, 6, 7):
         return ""
-    need, spare, bias, window, release = value
+    need, spare, bias, window, release = value[:5]
     if any(isinstance(x, bool) or not isinstance(x, int) for x in (need, spare, window, release)):
         return ""
     if isinstance(bias, bool) or not isinstance(bias, (int, float)):
         return ""
     if not (1 <= need <= 255 and 0 <= spare <= 255 and MIN_BIAS <= float(bias) <= MAX_BIAS and 0 <= window <= 4096 and 0 <= release <= 4096):
         return ""
-    return f" guard={need}:{spare}:{float(bias):.6g}:{window}:{release}"
+    key = f" guard={need}:{spare}:{float(bias):.6g}:{window}:{release}"
+    if len(value) >= 6:
+        words = value[5]
+        if isinstance(words, bool) or not isinstance(words, (int, float)) or not MIN_BIAS <= float(words) <= MAX_BIAS:
+            return key
+        key += f" wguard={float(words):.6g}"
+        if len(value) == 7:
+            keep = value[6]
+            if (isinstance(keep, tuple) and 0 < len(keep) <= KEEP_MAX
+                    and all(isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in keep)):
+                key += " wkeep=" + ",".join(str(i) for i in keep)
+    return key

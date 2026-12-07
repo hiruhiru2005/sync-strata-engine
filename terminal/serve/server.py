@@ -3931,7 +3931,9 @@ def script_guard_args(cfg: dict, exe: str, tok) -> list[str]:
     except Exception as e:                             # noqa: BLE001 - a start never fails because of the guard
         print(f"[strata] script guard: its token table could not be written ({type(e).__name__}: {e}); starting without it", flush=True)
         return []
-    return ["--token-classes", str(path)] if path is not None else []
+    # (12/07, off by default) the word guard: with "script_guard_words" (or STRATA_SCRIPT_GUARD_WORDS) and an engine that knows
+    # --token-marks, the second table too (guard_api.engine_args).  The engine then says wguard=1 as well.
+    return guard_api.engine_args(path, tok, st, lambda text: engine_has_text(engine_binary(exe, cfg), text))
 
 
 def apply_ready_timeout(cfg: dict) -> None:

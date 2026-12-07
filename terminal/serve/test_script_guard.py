@@ -378,5 +378,204 @@ class Wire(unittest.TestCase):
                 tempfile.tempdir = saved
 
 
+class FakeWordTokenizer(FakeTokenizer):
+    """FakeTokenizer with an encoder: the longest known piece first, a KeyError for a character it does not know."""
+
+    def __init__(self, pieces):
+        super().__init__(pieces)
+        self.ids = {p.decode("utf-8"): i for i, p in enumerate(self.tokens)}
+
+    def encode(self, text, parse_special=False):
+        out, at = [], 0
+        while at < len(text):
+            for end in range(len(text), at, -1):
+                if text[at:end] in self.ids:
+                    out.append(self.ids[text[at:end]])
+                    at = end
+                    break
+            else:
+                raise KeyError(text[at])
+        return out
+
+
+def word_vocab():
+    return FakeWordTokenizer([b"git", b" git", b"re", b" re", b"base", b"merge", b" merge", b"Merge", b" Merge", b"foo", b" foo",
+                              HIRAGANA_NO.encode(), "と".encode(), " と".encode(), b" ", b"(", b"\n", "の\n".encode()])
+
+
+class WordGuard(unittest.TestCase):
+    """The word guard (12/07, off by default): the marks, the settings, the words a request keeps, the keys."""
+
+    def test_marks(self):
+        W, A, N = G.MARK_WORD, G.MARK_AFTER, G.MARK_NEUTRAL
+        for text, want in [("various", W), (" various", W), ("-release", W), ("_one", W), (" -simple", W), ("ab", W),
+                           ("a", 0), ("Rebase", 0), (" Rebase", 0), ("abc1", 0), ("-a", 0), ("__", 0), ("--", N),
+                           (HIRAGANA_NO, A), ("です。", A), (HIRAGANA_NO + " (", A), ("、", A), ("（", A), (HAN_KO, A),
+                           (" ", N), ("(", N), ("**", N), (": ", N),
+                           ("\n", 0), (HIRAGANA_NO + "\n", 0), ("`", 0), (HIRAGANA_NO + "`", 0), ('"', 0), (HIRAGANA_NO + '"', 0),
+                           ("'", 0), ('",', 0), ("3", 0), ("", 0)]:
+            self.assertEqual(G.text_mark(text), want, repr(text))
+        tok = word_vocab()
+        table = G.token_marks(FakeTokenizer(tok.tokens + [ZHE_S.encode()[:2]]))   # a piece of a character: 0
+        self.assertEqual(len(table), len(tok.tokens) + 1)
+        self.assertEqual(table[-1], 0)
+        self.assertEqual(G.marks_counts(table), {"tokens": len(table), "word": 9, "after": 3, "neutral": 2})
+
+    def test_settings(self):
+        self.assertEqual(G.settings({}, environ={}).words, 0.0)                                   # off by default
+        self.assertEqual(G.settings({"script_guard_words": 3}, environ={}).words, 3.0)
+        self.assertEqual(G.settings({"script_guard_words": True}, environ={}).words, G.DEFAULT_BIAS)
+        self.assertEqual(G.settings({"script_guard_words": False}, environ={}).words, 0.0)
+        self.assertEqual(G.settings({"script_guard_words": 0}, environ={}).words, 0.0)
+        self.assertEqual(G.settings({}, environ={"STRATA_SCRIPT_GUARD_WORDS": "2.5"}).words, 2.5)
+        self.assertEqual(G.settings({"script_guard_words": 3}, environ={"STRATA_SCRIPT_GUARD_WORDS": "0"}).words, 0.0)
+        self.assertEqual(G.settings({"script_guard_words": 3}, environ={"STRATA_SCRIPT_GUARD_WORDS": ""}).words, 3.0)
+        for bad in ["3", -1, 101, [3]]:
+            with self.subTest(bad=str(bad)), self.assertRaises(ValueError):
+                G.settings({"script_guard_words": bad}, environ={})
+        with self.assertRaises(ValueError):
+            G.settings({}, environ={"STRATA_SCRIPT_GUARD_WORDS": "strong"})
+        st2 = G.Settings("auto", 3.0, 32, 3, 2.0)
+        self.assertEqual(G.request_words({}, st2), 2.0)
+        self.assertEqual(G.request_words(None, st2), 2.0)
+        self.assertEqual(G.request_words({"strata_script_guard_words": False}, st2), 0.0)
+        self.assertEqual(G.request_words({"strata_script_guard_words": 4}, G.Settings("auto", 3.0, 32, 3)), 4.0)
+        self.assertEqual(G.request_words({"strata_script_guard_words": True}, G.Settings("auto", 3.0, 32, 3)), G.DEFAULT_BIAS)
+        for bad in ["x", -1, 101]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                G.request_words({"strata_script_guard_words": bad}, st2)
+
+    def memo(self):
+        tok = word_vocab()
+        return tok, (tok, len(tok.tokens), G.token_marks(tok))
+
+    def test_keep_ids(self):
+        tok, memo = self.memo()
+        msgs = [{"role": "system", "content": HIRAGANA_NO + " foo"},
+                user("git " + HIRAGANA_NO + " rebase と Merge zz"),                 # zz: the tokenizer cannot give it (nothing kept)
+                user("Current runtime context: foo"),                               # an English note beside the prompt: no CJK text
+                {"role": "assistant", "content": "foo " + HIRAGANA_NO},
+                {"role": "tool", "content": HIRAGANA_NO + " foo"},
+                {"role": "user", "content": [{"type": "text", "text": HIRAGANA_NO + " GIT merge"}, {"type": "image_url"}]}]
+        want = tuple(tok.ids[t] for t in ("git", " git", "re", " re", "merge", " merge"))
+        self.assertEqual(G.keep_ids(msgs, memo), want)                               # "rebase" keeps its first piece "re" / " re"
+        self.assertEqual(G.keep_ids(msgs[2:5], memo), ())
+        self.assertEqual(G.keep_ids([user(HIRAGANA_NO + " foo")], memo), (tok.ids["foo"], tok.ids[" foo"]))
+        self.assertEqual(G.keep_ids(None, memo), ())
+        saved = G._marks_memo
+        try:
+            G._marks_memo = None
+            self.assertEqual(G.keep_ids(msgs), ())                                  # no table built: the word guard is off
+        finally:
+            G._marks_memo = saved
+        saved = G.KEEP_MAX
+        try:
+            G.KEEP_MAX = 3
+            self.assertEqual(G.keep_ids(msgs, memo), want[:3])
+        finally:
+            G.KEEP_MAX = saved
+
+    def test_apply(self):
+        tok, memo = self.memo()
+        st = G.Settings("auto", 3.0, 32, 3, 3.0)
+        info = {"guard": 1, "wguard": 1}
+        msgs = [user("git " + HIRAGANA_NO + " rebase")]
+        keep = tuple(tok.ids[t] for t in ("git", " git", "re", " re"))
+        saved = G._marks_memo
+        try:
+            G._marks_memo = memo
+            req = {}
+            G.apply(req, st, info, msgs)
+            self.assertEqual(req[G.GUARD_KEY], (JA, 0, 3.0, 32, 3, 3.0, keep))
+            self.assertEqual(G.engine_key(req[G.GUARD_KEY]), " guard=1:0:3:32:3 wguard=3 wkeep=" + ",".join(str(i) for i in keep))
+            req = {}
+            G.apply(req, st, info, [user(KONNICHIWA)])
+            self.assertEqual(req[G.GUARD_KEY], (JA, 0, 3.0, 32, 3, 3.0))           # no Latin word: no seventh item
+            req = {}
+            G.apply(req, st, {"guard": 1}, msgs)                                     # an engine that does not say wguard=1
+            self.assertEqual(req[G.GUARD_KEY], (JA, 0, 3.0, 32, 3))
+            req = {}
+            G.apply(req, G.settings({}, environ={}), info, msgs)                     # off by default
+            self.assertEqual(req[G.GUARD_KEY], (JA, 0, 3.0, 32, 3))
+            req = {"strata_script_guard_words": False}
+            G.apply(req, st, info, msgs)
+            self.assertEqual(req[G.GUARD_KEY], (JA, 0, 3.0, 32, 3))
+            req = {"strata_script_guard": False}
+            G.apply(req, st, info, msgs)
+            self.assertNotIn(G.GUARD_KEY, req)                                       # no script guard: no word guard
+            req = {}
+            G.apply(req, st, info, [user("hello there")])
+            self.assertNotIn(G.GUARD_KEY, req)
+            with self.assertRaises(ValueError):
+                G.apply({"strata_script_guard_words": "x"}, st, info, msgs)
+            with self.assertRaises(ValueError):
+                G.apply({"strata_script_guard_words": "x"}, st, {}, msgs)           # a bad value is a 400 whatever the engine is
+            G._marks_memo = None
+            req = {}
+            G.apply(req, st, info, msgs)
+            self.assertEqual(req[G.GUARD_KEY], (JA, 0, 3.0, 32, 3, 3.0))           # no table here: nothing kept
+        finally:
+            G._marks_memo = saved
+
+    def test_engine_key(self):
+        self.assertEqual(G.engine_key((1, 0, 3.0, 32, 3, 3.0)), " guard=1:0:3:32:3 wguard=3")
+        self.assertEqual(G.engine_key((1, 0, 3.0, 32, 3, 0.5, (5, 7))), " guard=1:0:3:32:3 wguard=0.5 wkeep=5,7")
+        for bad in [(), [5], (True,), (-1,), (5.0,), ("5",), tuple(range(G.KEEP_MAX + 1))]:
+            self.assertEqual(G.engine_key((1, 0, 3.0, 32, 3, 3.0, bad)), " guard=1:0:3:32:3 wguard=3", str(bad)[:40])
+        for bad_words in [0, -1, 101, True, "3", None]:
+            self.assertEqual(G.engine_key((1, 0, 3.0, 32, 3, bad_words, (5,))), " guard=1:0:3:32:3", str(bad_words))
+        self.assertEqual(G.engine_key((1, 0, 3.0, 32, 3, 3.0, (5,), 1)), "")      # eight items: not a guard
+        self.assertEqual(G.engine_key((0, 0, 3.0, 32, 3, 3.0, (5,))), "")         # a bad guard sends no word guard either
+        self.assertEqual(StrataEngine.sampling_keys({G.GUARD_KEY: (1, 0, 3.0, 32, 3, 3.0, (5,))}), " guard=1:0:3:32:3 wguard=3 wkeep=5")
+
+    def test_engine_args(self):
+        tok = word_vocab()
+        with tempfile.TemporaryDirectory() as d:
+            classes = Path(d, "classes.bin")
+            saved, saved_memo = tempfile.tempdir, G._marks_memo
+            tempfile.tempdir = d
+            try:
+                st3 = G.Settings("auto", 3.0, 32, 3, 3.0)
+                args = G.engine_args(classes, tok, st3, lambda text: text == b"--token-marks")
+                self.assertEqual(args[:3], ["--token-classes", str(classes), "--token-marks"])
+                self.assertEqual(Path(args[3]).read_bytes(), G.token_marks(tok))
+                self.assertIs(G._marks_memo[0], tok)                                 # keep_ids reads this table
+                self.assertEqual(G.engine_args(classes, tok, st3, lambda text: False), ["--token-classes", str(classes)])
+                self.assertEqual(G.engine_args(classes, tok, G.Settings("auto", 3.0, 32, 3), lambda text: True),
+                                 ["--token-classes", str(classes)])                 # off: no second table
+                self.assertEqual(G.engine_args(None, tok, st3, lambda text: True), [])
+                self.assertEqual(G.engine_args(classes, FakeTokenizer([b"git", b"foo"]), st3, lambda text: True),
+                                 ["--token-classes", str(classes)])                 # no CJK end in this vocabulary: nothing to do
+            finally:
+                tempfile.tempdir, G._marks_memo = saved, saved_memo
+
+    @unittest.skipUnless(os.environ.get("STRATA_TEST_TOKENIZER_DIRS"), "STRATA_TEST_TOKENIZER_DIRS names no tokenizer folder")
+    def test_real_vocabularies(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+        import strata_tokenizer as ST
+        for folder in os.environ["STRATA_TEST_TOKENIZER_DIRS"].split(os.pathsep):
+            with self.subTest(folder=folder):
+                vocab = json.loads(Path(folder, "vocab.json").read_text(encoding="utf-8"))
+                tokens = [None] * len(vocab)
+                for text, i in vocab.items():
+                    tokens[i] = text
+                cfg = json.loads(Path(folder, "tokenizer.json").read_text(encoding="utf-8"))
+                tok = ST.Tokenizer(tokens, Path(folder, "merges.txt").read_text(encoding="utf-8").split("\n"),
+                                   json.loads(Path(folder, "token_type.json").read_text()), cfg.get("pre") or "qwen35", cfg.get("special_ids") or None)
+                table = G.token_marks(tok)
+                counts = G.marks_counts(table)
+                self.assertGreater(counts["word"], 10000)
+                self.assertGreater(counts["after"], 10000)
+                self.assertGreater(counts["neutral"], 100)
+                for text in [" various", "confirming", " rather"]:
+                    self.assertEqual(table[tok.encode(text)[0]], G.MARK_WORD, text)
+                for text in ["です", "洗剤"]:
+                    self.assertEqual(table[tok.encode(text)[-1]], G.MARK_AFTER, text)
+                keep = G.keep_ids([user("git " + HIRAGANA_NO + " rebase と merge " + HIRAGANA_NO + "違い")], (tok, len(tokens), table))
+                self.assertGreaterEqual(len(keep), 5)
+                self.assertTrue(all(table[i] == G.MARK_WORD for i in keep))
+                self.assertIn(tok.encode(" merge")[0], keep)
+
+
 if __name__ == "__main__":
     unittest.main()
