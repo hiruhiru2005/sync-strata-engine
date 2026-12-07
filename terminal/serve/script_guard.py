@@ -30,9 +30,12 @@ word (MARK_WORD), a token that ends CJK text (MARK_AFTER), a token of ASCII punc
 (--token-marks FILE, INFO wguard=1, the key wguard=BIAS beside guard=) lowers the words in the rows right after CJK text
 alone - a word after a Latin word, a line end, a backtick or a digit reads what it read.  The words the person wrote in
 the request are kept (keep_ids, the key wkeep=ID,...): "git の rebase と merge" may be answered with "rebase".
-Config: "script_guard_words": a bias (3.0 is the script guard's) or 0 / false (off, the default);
-STRATA_SCRIPT_GUARD_WORDS=<bias> sets it from the environment.  A request: "strata_script_guard_words": false or a
-number.  Only a request the script guard guards can have it.
+Config: "script_guard_words": a bias (3.0 is the script guard's), true (3.0) or 0 / false (off, the default);
+STRATA_SCRIPT_GUARD_WORDS=<bias> sets it from the environment (a number there; 0 is off).  The engine reads the table
+at its start (--token-marks), so only a config or an environment that asks for it before the start turns it on; then
+a request may say "strata_script_guard_words": false (not for this request) or a number (its bias).  With the word
+guard off at the start, a request's value is checked (a bad one is a 400) and does nothing.  Only a request the script
+guard guards can have it.
 """
 import hashlib
 import os
