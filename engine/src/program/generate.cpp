@@ -25236,6 +25236,12 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2) df2.set_draft_sampling(req_sp);   // QuantLab (12/08) STRATA_SPEC_PROB for DFlash2: a sampled request draws its drafts (else a no-op)
+            const bool df2_prob_req = req_df2 && use_df2 && df2.prob();   // its windows judge the drawn drafts against their q lists (below)
+#else
+            const bool df2_prob_req = false;
+#endif
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
@@ -26546,11 +26552,32 @@ int main(int argc, char** argv) {
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
+            // QuantLab (12/08) THE SCRIPT GUARD ON THE DRAFTER (Dflash2Drafter::set_round_bias): the head's bias array the next window's FIRST row
+            // will read - the request's own bias for a released row, the word guard's for a lowered one, else the guarded one (the window below
+            // decides the rows the same way: guard_release_rows / word_guard_rows over the same tails, `x0` its row-0 token) - added to the
+            // drafter's logits for the whole round (its later rows: an approximation; the target's own rows keep theirs).  Drafts only: the
+            // answers are the target's.  None set, or STRATA_DF2_GUARD=0: the logits as before.
+            auto df2_round_bias = [&](int32_t x0) {
+                if (!strata::core::Dflash2Drafter::guard_on()) return;
+                const float* bias = ver.logit_bias_dev();
+                if (req_guard_on) {
+                    const size_t gfrom = std::min(guard_gen0, consumed.size());
+                    const uint32_t rel = strata::core::guard_release_rows(guard_cls.data(), (int) n_vocab, req_guard, consumed.data() + gfrom,
+                                                                          (int64_t) (consumed.size() - gfrom), &x0, 1);
+                    if (rel & 1u)
+                        bias = ver.logit_bias_alt_dev();
+                    else if (req_word_on && (strata::core::word_guard_rows(guard_marks.data(), (int) n_vocab, consumed.data() + gfrom,
+                                                                           (int64_t) (consumed.size() - gfrom), &x0, 1) & 1u))
+                        bias = ver.logit_bias_alt2_dev();
+                }
+                df2.set_round_bias(bias, ver.bias_device(), (int) n_vocab);
+            };
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             auto draft_df2 = [&](int a_) -> bool {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
+                if (tp != nullptr) df2_round_bias(outv[(size_t) a_]);
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
@@ -26595,6 +26622,7 @@ int main(int argc, char** argv) {
                     } else {
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
+                        df2_round_bias(dfr_anchor);   // QuantLab (12/08): the guard's array for this window's first row, as draft_df2
                         if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
@@ -26702,7 +26730,8 @@ int main(int argc, char** argv) {
                 // chain is run at another size (the rows past the real drafts are whatever the drafts array holds: valid ids that the verifier rejects);
                 // a deterministic window only, and only the learning stretch (DraftPolicy::explore_window)
                 bool win_forced = false;
-                if (dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
+                if (dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob()) &&
+                    !df2_prob_req) {   // (QuantLab 12/08: nor DFlash2's drawn drafts - the rows past them would be judged against stale q lists)
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
@@ -26998,7 +27027,14 @@ int main(int argc, char** argv) {
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
-                const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
+#if defined(STRATA_HAVE_DFLASH2)
+                // QuantLab (12/08) STRATA_SPEC_PROB for DFlash2: a window of DFlash2's drawn drafts (not a lookup window, not the merged first one) is judged
+                // against their q lists (Dflash2Drafter::spec_q: the select kernel's chain over its 16) - the drafter's rows only, T_mtp - 1 (a lookup
+                // chain's tail after them keeps the point-mass rule, as the MTP's) - and every window of such a request runs the window-invariant
+                // arithmetic, as the MTP's probabilistic requests do
+                if (!gated_proposal && df2_prob_req && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(df2.spec_q(), T_mtp - 1);
+#endif
+                const auto decode_pool_fn = (use_mtp && mtp.prob()) || df2_prob_req ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 strata::kernels::ql_lag_window_begin();   // QuantLab (11/15) STRATA_QL_LAG (nothing when off)
                 // QuantLab (11/24 i, 0.1.5) STRATA_QL_PF_AUTO=1 (with STRATA_QL_PREFETCH; default off): the prefetch pauses
@@ -27275,6 +27311,9 @@ int main(int argc, char** argv) {
                         std::copy(usage_redo.begin(), usage_redo.end(), drive.d.usage.begin());
                     if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
                     else if (!req_df2 && use_mtp && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+#if defined(STRATA_HAVE_DFLASH2)
+                    else if (df2_prob_req && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(df2.spec_q(), T_mtp - 1);   // QuantLab (12/08), as above
+#endif
                     std::fprintf(stderr, "strata serve: QuantLab: the released %d-token window at position %lld runs again "
                                          "(%d of 2; it failed with: %s)\n", T, (long long) p, redo, err.c_str());
                     err.clear();

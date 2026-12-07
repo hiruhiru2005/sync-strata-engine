@@ -540,6 +540,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(dflash2_clear_deferred_test PRIVATE strata_engine)
     add_test(NAME dflash2_clear_deferred_test COMMAND dflash2_clear_deferred_test)
     set_tests_properties(dflash2_clear_deferred_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # QuantLab (12/08) the DFlash2 drafter's round words: the selector's argmax walk unchanged, its draw (STRATA_SPEC_PROB) and q rows, the top-16's bias
+    add_executable(dflash2_select_sample_test tests/core/dflash2_select_sample_test.cpp)
+    target_link_libraries(dflash2_select_sample_test PRIVATE strata_engine)
+    add_test(NAME dflash2_select_sample_test COMMAND dflash2_select_sample_test)
+    set_tests_properties(dflash2_select_sample_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     # STRATA_MMQ_DIRECT: slot_guard / slot_room / slot_tail on the uniform and the sized cache, and the default
     # (no guard) sized layout unchanged
     add_executable(expert_cache_slot_guard_test tests/core/expert_cache_slot_guard_test.cpp)

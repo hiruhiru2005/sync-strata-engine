@@ -5,6 +5,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/per_device_flag.hpp"
+#include "strata/core/spec_prob.hpp"       // QuantLab (12/08): kSpecCtrDraft and the q row's layout (kSpecQEntries, kSpecQStride)
 #include "s26_tsum.cuh"
 
 #if !defined(__HIPCC__)
@@ -1512,11 +1513,40 @@ __global__ void q4_tile_kernel(const uint8_t* __restrict__ blocks, uint8_t* __re
     }
 }
 
+// ---- QuantLab (12/08) the drafter's own Philox draw (select_kernel's sampled pick): sampler.cu's philox4x32_round / philox_uniform, copied
+// instruction for instruction (that file keeps them in its own unit), so a draw here is the same function of (seed, counter) as there
+__device__ __forceinline__ void df2_philox_round(uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3, uint32_t k0, uint32_t k1) {
+    const uint32_t hi0 = __umulhi(0x9E3779B9u, c0);
+    const uint32_t hi1 = __umulhi(0xBB67AE85u, c2);
+    const uint32_t lo0 = 0x9E3779B9u * c0;
+    const uint32_t lo1 = 0xBB67AE85u * c2;
+    const uint32_t n0 = hi1 ^ c1 ^ k0;
+    const uint32_t n1 = lo1;
+    const uint32_t n2 = hi0 ^ c3 ^ k1;
+    const uint32_t n3 = lo0;
+    c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+}
+
+__device__ __forceinline__ float df2_philox_uniform(uint64_t seed, uint64_t counter) {
+    uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
+    uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
+    for (int i = 0; i < 10; ++i) df2_philox_round(c0, c1, c2, c3, (uint32_t) i, 0u);
+    return (float) (c0 >> 8) * (1.0f / 16777216.0f);   // 24 bits: uniform in [0, 1), never 1
+}
+
+// the round words' 2-word device address at `at` (low word first), null for 0 or no words
+__device__ __forceinline__ const float* df2_meta_ptr(const int32_t* meta, int at) {
+    if (meta == nullptr) return nullptr;
+    const uint64_t a = (uint64_t) (uint32_t) meta[at] | ((uint64_t) (uint32_t) meta[at + 1] << 32);
+    return reinterpret_cast<const float*>(a);
+}
+
 // ---- top-16
 constexpr int TK_CHUNK_MAX = 4096;
 __device__ __forceinline__ bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
 
-__global__ void topk_part_kernel(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) {
+__global__ void topk_part_kernel(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx,
+                                 const int32_t* __restrict__ idx_map, const int32_t* __restrict__ meta) {
     __shared__ float vals[TK_CHUNK_MAX];
     __shared__ float wv[8];
     __shared__ int wi[8];
@@ -1524,7 +1554,23 @@ __global__ void topk_part_kernel(const float* __restrict__ logits, int n, float*
     const int row = blockIdx.x, blk = blockIdx.y, tid = threadIdx.x;
     const int cs = (n + kDf2TopBlocks - 1) / kDf2TopBlocks;
     const int c0 = blk * cs, c1 = min(c0 + cs, n);
-    for (int i = tid; i < cs; i += 256) vals[i] = (c0 + i < c1) ? logits[(size_t) row * n + c0 + i] : -INFINITY;
+    // QuantLab (12/08) the script guard on the drafter's head: this round's bias array (meta[kDf2MetaBias], over the target's token ids) added as each
+    // logit is read, so the 16 are what the target's head would rank under the same bias; no array: the logits as they were, with no add at all
+    const float* bias = df2_meta_ptr(meta, kDf2MetaBias);
+    const int nb = bias != nullptr ? meta[kDf2MetaBiasN] : 0;
+    if (bias == nullptr || nb <= 0) {
+        for (int i = tid; i < cs; i += 256) vals[i] = (c0 + i < c1) ? logits[(size_t) row * n + c0 + i] : -INFINITY;
+    } else {
+        for (int i = tid; i < cs; i += 256) {
+            const int c = c0 + i;
+            float v = -INFINITY;
+            if (c < c1) {
+                const int id = idx_map != nullptr ? idx_map[c] : c;
+                v = logits[(size_t) row * n + c] + (id >= 0 && id < nb ? bias[id] : 0.0f);
+            }
+            vals[i] = v;
+        }
+    }
     __syncthreads();
     for (int k = 0; k < kDf2TopK; ++k) {
         float bv = -INFINITY;
@@ -1600,11 +1646,14 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
 template <bool Q4>
 __global__ void select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
-                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
+                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob,
+                              const int32_t* __restrict__ meta, int32_t* __restrict__ qrows) {
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ int prev;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    // QuantLab (12/08) STRATA_SPEC_PROB for DFlash2: this round DRAWS its picks (meta[kDf2MetaFlags] bit 0; kernels/dflash2.hpp df2_select)
+    const bool draw = meta != nullptr && qrows != nullptr && (meta[kDf2MetaFlags] & 1) != 0;
     if (tid == 0) prev = *anchor_tok;
     __syncthreads();
     for (int i = 0; i < rows; ++i) {
@@ -1631,7 +1680,7 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
             if (lane == 0) sc[j] = unary[i * kDf2TopK + j] + acc;
         }
         __syncthreads();
-        if (tid == 0) {
+        if (tid == 0 && !draw) {
             int bj = 0;
             float bv = sc[0];
             for (int j = 1; j < kDf2TopK; ++j)
@@ -1640,6 +1689,79 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
             for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
             out_tok[i] = tok[i * kDf2TopK + bj];
             out_prob[i] = 1.0f / z;
+            prev = out_tok[i];
+        } else if (tid == 0) {
+            // QuantLab (12/08) the row's distribution q over the 16 and one draw from it (rejection sampling's proposal, core/spec_prob.hpp):
+            // the scores sorted by value (ties to the lower slot, as the argmax above), then the request's chain exactly as sampler.cu's
+            // sampled_probs_warp does it - top_k, top_p's cut over the top_k list at temperature 1 in double, min_p's threshold in logit
+            // space, temperature - so q is the target's own chain over the drafter's 16 (only the penalties are not here: any q is exact,
+            // a closer one is kept more often).  q_i depends on this row's predecessor, the previous row's DRAW: a chain proposal, which
+            // the verifier's per-row min(1, p/q) judges exactly as it judges the MTP's.
+            int ord[kDf2TopK];
+            for (int j = 0; j < kDf2TopK; ++j) ord[j] = j;
+            for (int a = 1; a < kDf2TopK; ++a) {               // insertion sort, value-descending, stable
+                const int x = ord[a];
+                int b = a - 1;
+                while (b >= 0 && sc[ord[b]] < sc[x]) { ord[b + 1] = ord[b]; --b; }
+                ord[b + 1] = x;
+            }
+            const float temp = __int_as_float(meta[kDf2MetaTemp]);
+            const float top_p = __int_as_float(meta[kDf2MetaTopP]);
+            const float min_p = __int_as_float(meta[kDf2MetaMinP]);
+            int k = meta[kDf2MetaTopK];
+            if (k <= 0 || k > kDf2TopK) k = kDf2TopK;          // the sampler's 0 / wide top_k keeps its widest list: here the 16
+            const int min_keep = meta[kDf2MetaMinKeep];
+            double ex[kDf2TopK];
+            int n_keep = k;
+            const float mx = sc[ord[0]];
+            if (top_p < 1.0f) {
+                double sum = 0.0;
+                for (int m = 0; m < k; ++m) { ex[m] = exp((double) sc[ord[m]] - (double) mx); sum += ex[m]; }
+                for (int m = 0; m < k; ++m) ex[m] = ex[m] / sum;
+                int cut = k;
+                double cum = 0.0;
+                for (int m = 0; m < k; ++m) {
+                    cum += ex[m];
+                    if (cum >= (double) top_p) { cut = m + 1; break; }
+                }
+                if (cut < min_keep) cut = min_keep < k ? min_keep : k;
+                n_keep = cut;
+            }
+            if (min_p > 0.0f) {
+                const float thresh = sc[ord[0]] + logf(min_p);
+                for (int m = 0; m < n_keep; ++m)
+                    if (sc[ord[m]] < thresh) { n_keep = m; break; }
+            }
+            if (n_keep < 1) n_keep = 1;
+            if (!isfinite(sc[ord[0]])) n_keep = 1;                  // no finite score (a request's bans on all 16): q = the top slot alone
+            const float inv_t = temp > 0.0f ? 1.0f / temp : 0.0f;   // (the host sets bit 0 only for a temperature > 0)
+            float smx = sc[ord[0]] * inv_t;
+            for (int m = 1; m < n_keep; ++m) smx = fmaxf(smx, sc[ord[m]] * inv_t);
+            double z = 0.0;
+            if (n_keep == 1) { ex[0] = 1.0; z = 1.0; }
+            else
+                for (int m = 0; m < n_keep; ++m) { ex[m] = exp((double) (sc[ord[m]] * inv_t) - (double) smx); z += ex[m]; }
+            for (int m = 0; m < n_keep; ++m) ex[m] = ex[m] / z;
+            // the drafter's own stream: counter = the position of the verify row that judges draft i (the anchor's, meta[17], + i) | kSpecCtrDraft,
+            // disjoint from the verifier's three (the plain pick, accept, residual: spec_prob.hpp)
+            const uint64_t seed = (uint64_t) (uint32_t) meta[kDf2MetaSeed] | ((uint64_t) (uint32_t) meta[kDf2MetaSeed + 1] << 32);
+            const float u = df2_philox_uniform(seed, (uint64_t) ((int64_t) meta[17] + i) | strata::core::kSpecCtrDraft);
+            int pi = 0;                                         // (u past the sum's rounding: the last slot with mass, never a zero-mass one -
+            for (int m = 0; m < n_keep; ++m)                    //  a banned candidate the verifier would read as q = 0)
+                if (ex[m] > 0.0) pi = m;
+            double cum = 0.0;
+            for (int m = 0; m < n_keep; ++m) {
+                cum += ex[m];
+                if ((double) u < cum && ex[m] > 0.0) { pi = m; break; }
+            }
+            out_tok[i] = tok[i * kDf2TopK + ord[pi]];
+            out_prob[i] = (float) ex[0];                        // the top gate: q's largest probability, known before the draw
+            int32_t* q = qrows + (size_t) i * strata::core::kSpecQStride;
+            for (int m = 0; m < strata::core::kSpecQEntries; ++m) {   // (zero-mass slots - banned ones - are a suffix of the sorted list: left out)
+                const bool in = m < n_keep && ex[m] > 0.0;
+                q[m] = in ? tok[i * kDf2TopK + ord[m]] : -1;
+                reinterpret_cast<float*>(q)[strata::core::kSpecQEntries + m] = in ? (float) ex[m] : 0.0f;
+            }
             prev = out_tok[i];
         }
         __syncthreads();
@@ -2002,21 +2124,25 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
     check("q8_tile");
 }
 
-void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
+void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream,
+              const int32_t* meta) {
     if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
     float* cval = reinterpret_cast<float*>(scratch);
     int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
-    topk_part_kernel<<<dim3(rows, kDf2TopBlocks), 256, 0, (cudaStream_t) stream>>>(logits, n, cval, cidx);
+    topk_part_kernel<<<dim3(rows, kDf2TopBlocks), 256, 0, (cudaStream_t) stream>>>(logits, n, cval, cidx, idx_map, meta);
     check("topk_part");
     topk_merge_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(cval, cidx, idx_map, val, tok);
     check("topk_merge");
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, const int32_t* meta, int32_t* qrows) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
-    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
-    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
+    if ((meta == nullptr) != (qrows == nullptr)) throw std::invalid_argument("df2_select: the round words and the q rows go together");
+    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob,
+                                                                         meta, qrows);
+    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob,
+                                                                     meta, qrows);
     check("select");
 }
 

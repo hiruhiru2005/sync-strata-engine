@@ -21,6 +21,25 @@ constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up
 constexpr int kDf2TopK = 16;
 constexpr int kDf2TopBlocks = 64;      ///< partial top-k blocks per row (a block holds at most 4096 logits)
 
+/// QuantLab (12/08) the drafter's round words past the 32 its graph has always read (core/dflash2.cpp h_meta_ / d_meta_, now kDf2MetaWords words; the
+/// graph copies them all at its start, so a round changes them without a capture):
+///   kDf2MetaFlags   bit 0: the selector DRAWS its picks from its distribution over the 16 candidates (STRATA_SPEC_PROB for DFlash2: the request's
+///                   chain - top_k, top_p at temperature 1, min_p, temperature -, the drafter's own Philox stream) and writes each row's q list;
+///                   0: the argmax walk as before, bit for bit
+///   kDf2MetaTemp / kDf2MetaTopP / kDf2MetaMinP: float bits; kDf2MetaTopK / kDf2MetaMinKeep: ints; kDf2MetaSeed: the request's seed (2 words, low first)
+///   kDf2MetaBias    2 words (low first): the device address of an array of the TARGET's n_vocab floats added to the head's logits before the top-16
+///                   (the script guard's array for this round's first row, core/logit_bias.hpp), 0 = none - no add at all, the logits as before
+constexpr int kDf2MetaFlags = 32;
+constexpr int kDf2MetaTemp = 33;
+constexpr int kDf2MetaTopK = 34;
+constexpr int kDf2MetaTopP = 35;
+constexpr int kDf2MetaMinP = 36;
+constexpr int kDf2MetaMinKeep = 37;
+constexpr int kDf2MetaSeed = 38;
+constexpr int kDf2MetaBias = 40;
+constexpr int kDf2MetaBiasN = 42;   ///< the bias array's length: a token id outside [0, n) gets no add
+constexpr int kDf2MetaWords = 64;
+
 /// out[b][c] = sum_{o < 2, b - o >= 0} (base[o][c] + dyn[b * dyn_stride + o * groups + c / group]) * x[(b - o) * H + c]  (+ resid[b][c] when
 /// resid != null; out may equal resid).  x is [rows][H]; base is [2][H]; `dyn` points at this convolution's [2][groups] slice of row 0.
 void df2_conv(const float* x, const float* dyn, int dyn_stride, const float* base, const float* resid, float* out, int rows, int H,
@@ -97,15 +116,25 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
-void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+/// `meta` (optional, the drafter's round words): a non-zero address at kDf2MetaBias is an array over the token ids (idx_map's, or the columns
+/// without it) added to every logit as it is read, so the 16 are the biased logits' and `val` holds them biased; null or 0: no add.
+void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream,
+              const int32_t* meta = nullptr);
 
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
 /// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes
 /// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
 /// `cb_q4`: the codebooks are ggml Q4_0 rows in block order (rank / 32 blocks of 18 bytes a row: fp16 d, 16 bytes, value i in the low nibble of byte i,
 /// value i + 16 in the high nibble; NOT tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot; default: bf16 rows.
+/// QuantLab (12/08) `meta` / `qrows` (both or neither): with bit 0 of meta[kDf2MetaFlags] set the pick of row i is DRAWN from the selector's
+/// distribution q_i over the 16 (the scores through the request's chain: top_k, top_p at temperature 1, min_p in logit space, then temperature, as
+/// sampler.cu's sampled_probs_warp; q_i depends on the row's predecessor, the previous row's draw), with the drafter's Philox stream at counter
+/// (meta[17] + i) | kSpecCtrDraft (core/spec_prob.hpp: the drafter's own draw, keyed by the verify row that judges draft i - at the anchor's position + i);
+/// out_prob[i] is q_i's largest probability (the top gate) and q_i goes to qrows + i * kSpecQStride (token ids, -1 after the last, then the
+/// probabilities as float bits).  Bit 0 clear, or null: the argmax walk, bit for bit as before.
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false,
+                const int32_t* meta = nullptr, int32_t* qrows = nullptr);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows

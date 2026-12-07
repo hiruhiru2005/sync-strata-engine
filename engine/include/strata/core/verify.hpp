@@ -238,6 +238,17 @@ public:
         bias_alt2_rows_ = rows;
         if (next_) next_->set_bias_alt2_rows(rows);
     }
+    /// QuantLab (12/08, the script guard on the DFlash2 drafter: Dflash2Drafter::set_round_bias) the head's three bias arrays as the window's rows
+    /// read them - set_logit_bias's (the guarded one, or the request's own bias), set_logit_bias_alt's (a released row), set_logit_bias_alt2's (a
+    /// lowered row) - on the device that samples them (the last stage: bias_device()), each null where none is set.  Read only.
+    const float* logit_bias_dev() const { return next_ ? next_->logit_bias_dev() : (logit_bias_host_.empty() ? nullptr : logit_bias_device_); }
+    const float* logit_bias_alt_dev() const {
+        return next_ ? next_->logit_bias_alt_dev() : (logit_bias_alt_host_.empty() ? nullptr : logit_bias_alt_device_);
+    }
+    const float* logit_bias_alt2_dev() const {
+        return next_ ? next_->logit_bias_alt2_dev() : (logit_bias_alt2_host_.empty() ? nullptr : logit_bias_alt2_device_);
+    }
+    int bias_device() const { return next_ ? next_->bias_device() : device_; }
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused

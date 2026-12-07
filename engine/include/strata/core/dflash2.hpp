@@ -29,6 +29,10 @@
 #include <string>
 #include <vector>
 
+namespace strata::kernels {
+struct SamplerParams;   // kernels/sampler.hpp (QuantLab 12/08: Dflash2Drafter::set_draft_sampling)
+}
+
 namespace strata::core {
 
 class NativeHead;
@@ -149,6 +153,27 @@ public:
     /// draft() returns token 0 with probability 0 for the rest.  Before prepare() / the first draft(); a later change drops the captured graphs.
     void set_max_drafts(int n);
 
+    /// QuantLab (12/08) STRATA_SPEC_PROB for DFlash2 (core/spec_prob.hpp, kernels/dflash2.hpp df2_select): the request's sampling, set when a request
+    /// starts.  A sampled request at temperature >= STRATA_SPEC_MIN_TEMP, with STRATA_SPEC_PROB=1 (and STRATA_DF2_SPEC_PROB not 0), DRAWS its drafts
+    /// from the selector's distribution and leaves each draft's q list in spec_q(), and its draft probabilities are q's largest (the top gate); every
+    /// other request keeps the argmax walk, bit for bit.
+    void set_draft_sampling(const strata::kernels::SamplerParams& sp);
+    bool prob() const { return prob_; }
+    /// The q lists of the last finished round's drafts: kDrafts rows of core::kSpecQStride int32 in host memory (ids, -1 after the last, then the
+    /// probabilities as float bits) - what Verifier::set_spec_q takes.  Valid after draft_finish while prob().
+    const int32_t* spec_q() const { return h_q_; }
+    /// QuantLab (12/08) THE SCRIPT GUARD ON THE DRAFTER: the device address of the bias array (n_vocab floats over the target's token ids, the
+    /// verifier's own array for the window's first row: core/logit_bias.hpp) the NEXT round adds to its head's logits before the top-16, or null for
+    /// none.  One round: draft_launch takes it and clears it.  Ignored where guard_on() is false (STRATA_DF2_GUARD=0) or on another device.
+    void set_round_bias(const float* dev_bias, int device, int n) {
+        round_bias_ = device == device_ && n > 0 ? dev_bias : nullptr;
+        round_bias_n_ = round_bias_ != nullptr ? n : 0;
+    }
+    static bool guard_on() {
+        static const bool on = [] { const char* e = std::getenv("STRATA_DF2_GUARD"); return !(e != nullptr && e[0] == '0'); }();
+        return on;
+    }
+
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
@@ -218,6 +243,15 @@ private:
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
+    // QuantLab (12/08) STRATA_SPEC_PROB / the script guard on the drafter (set_draft_sampling, set_round_bias)
+    int32_t* h_q_ = nullptr;        ///< mapped: kDrafts q rows of kSpecQStride int32, written by the select kernel when a round draws (m_q_: device alias)
+    int32_t* m_q_ = nullptr;
+    bool prob_ = false;
+    float sp_temp_ = 0.0f, sp_top_p_ = 1.0f, sp_min_p_ = 0.0f;
+    int sp_top_k_ = 0, sp_min_keep_ = 1;
+    uint64_t sp_seed_ = 0;
+    const float* round_bias_ = nullptr;
+    int round_bias_n_ = 0;          ///< its length (the target's n_vocab)
     float* hp_out_ = nullptr;
     float *kring_[kMaxLayers] = {}, *vring_[kMaxLayers] = {};
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128
