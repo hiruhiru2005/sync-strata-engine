@@ -191,10 +191,18 @@ int main(int argc, char** argv) {
     }
     {   // ---- 5 evicted
         std::printf("5 evicted (stash budget 0)\n");
+#if defined(_WIN32)
+        _putenv_s("STRATA_DF2_LOG_MIB", "0");
+#else
         setenv("STRATA_DF2_LOG_MIB", "0", 1);
+#endif
         Dflash2Drafter d;
         if (!fresh(d)) return 2;
+#if defined(_WIN32)
+        _putenv_s("STRATA_DF2_LOG_MIB", "");
+#else
         unsetenv("STRATA_DF2_LOG_MIB");
+#endif
         if (!feed(d, dev, 1, 0, P, err)) return 2;
         const std::vector<int32_t> idsB = ids_of(2, 3000);
         bool cold = false;
