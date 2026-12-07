@@ -591,7 +591,8 @@ static void df2_tap_dump(const float* dev, int64_t rows, int64_t pos0, int64_t f
 // between </think> and the answer's first non-blank
 // token.  A stop token there ends the reply with no answer, and serve's reasoning_close_retry cannot help: its parser
 // has already left the thinking at </think>.  Such a stop token is replaced by its row's most likely other token
-// (whatever the temperature) and the window is cut after it, as a rejected draft cuts it; at most 4 times a reply.
+// (whatever the temperature; under the bias the row was sampled with - the script guard, the request's logit_bias -
+// since 12/07) and the window is cut after it, as a rejected draft cuts it; at most 4 times a reply.
 // Every other window is untouched, so a reply without that stop token is the same, byte for byte.
 // The tokens come from the model's own vocabulary, read once from the GGUF the engine was given (--native's first shard):
 // </think> by its text, the blank tokens (whitespace only, in the GPT-2 byte alphabet or SentencePiece's), and the stop
@@ -754,6 +755,10 @@ static int think_gap_fix(ThinkGap& g, const strata::core::Verifier& v, int32_t* 
                 g.v = nullptr;
                 return a;
             }
+            // QuantLab (12/07) the row as it was SAMPLED: its bias (the script guard's array, a released row's own, the word
+            // guard's) and the UTF-8 pieces it lowered.  The raw row gave a guarded reply the guard's lowered argmax: a stop
+            // token drawn first under "strata_script_guard": 100 became 你好 (the smoke's 16 seeds, 3 to 6 a run, 12/07)
+            v.add_row_bias(i, row.data());
             for (const int64_t e : g.v->stops)
                 if (e >= 0 && e < (int64_t) row.size()) row[(size_t) e] = -INFINITY;
             const int32_t r = (int32_t) (std::max_element(row.begin(), row.end()) - row.begin());

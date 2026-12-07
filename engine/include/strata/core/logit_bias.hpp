@@ -429,6 +429,34 @@ inline uint32_t guard_piece_slot_row(const GuardPieces& P, const int* rows, cons
     return pend;
 }
 
+/// QuantLab (12/07) the bias row t of a solo window was SAMPLED with, added on the host to `row` (its `vocab` logits as the head
+/// left them): the array the sampler's row_bias (kernels/cuda/sampler.cu) gives the row - `alt` when bit t of `alt_rows` is set
+/// (a released row: the request's own bias, empty = none), else `alt2` when bit t of `alt2_rows` is set and it is not empty (the
+/// word guard's lowered row), else `base` (set_logit_bias's: the guarded array, or the request's own) - then the UTF-8 pieces the
+/// row lowered: `piece_idx` (flat, row * vocab + id; set_piece_rows) by `piece_bias`, each token once, as logits_lower_at does.
+/// A token picked on the host from that row (STRATA_QL_THINK_NO_EOS's replacement) then obeys what the draw obeyed: before,
+/// the replacement read the raw row, so a guarded reply whose first draw was a stop token got the raw argmax - 你好 under
+/// "strata_script_guard": 100 (12/07, the guard smoke's 16 seeds, 3 to 6 a run).  An array of another size adds nothing.
+inline void add_sampled_row_bias(float* row, int64_t vocab, int t, const std::vector<float>& base, const std::vector<float>& alt,
+                                 uint32_t alt_rows, const std::vector<float>& alt2, uint32_t alt2_rows, const int32_t* piece_idx,
+                                 size_t n_piece, float piece_bias) {
+    if (row == nullptr || vocab <= 0 || t < 0 || t >= 32) return;
+    const uint32_t bit = 1u << t;
+    const std::vector<float>& b = (alt_rows & bit) != 0                    ? alt
+                                  : ((alt2_rows & bit) != 0 && !alt2.empty()) ? alt2
+                                                                             : base;
+    if (b.size() == (size_t) vocab)
+        for (int64_t v = 0; v < vocab; ++v) row[v] += b[(size_t) v];
+    if (piece_idx == nullptr || n_piece == 0) return;
+    std::vector<int64_t> ids;
+    const int64_t lo = (int64_t) t * vocab, hi = lo + vocab;
+    for (size_t i = 0; i < n_piece; ++i)
+        if (piece_idx[i] >= lo && piece_idx[i] < hi) ids.push_back(piece_idx[i] - lo);
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    for (const int64_t id : ids) row[id] -= piece_bias;
+}
+
 /// `--token-pieces FILE` (script_guard.py, token_pieces): "SGP1", the vocabulary's size, the number of entries, then per entry
 /// (id, lead, tail) - uint32, little-endian, each id once - then one class byte per code point of U+0000..U+FFFF.  False with
 /// the reason when it cannot be read, is for another vocabulary, or does not hold that shape.

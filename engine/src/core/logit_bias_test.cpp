@@ -467,5 +467,54 @@ int main() {
             }
         }
     }
-    std::puts("logit_bias_test: passed, including 103215 bans and the script guard (and the word guard, its kept words too; and the UTF-8 pieces)");
+    // ---- QuantLab (12/07) add_sampled_row_bias: the bias a row was sampled with, on the host (STRATA_QL_THINK_NO_EOS's replacement) ----
+    {
+        using strata::core::add_sampled_row_bias;
+        // a row of 6 logits: token 2 is the raw argmax (the guard lowers it), 5 is a stop token, 3 the best other the guard keeps
+        const std::vector<float> raw = {1.0f, 2.0f, 9.0f, 4.0f, 3.0f, 8.0f};
+        const std::vector<float> guarded = {0, 0, -100.0f, 0, 0, 0}, own = {0, -1.0f, 0, 0, 0, 0}, word = {0, 0, -100.0f, -50.0f, 0, 0};
+        const std::vector<float> none;
+        auto pick = [&](std::vector<float> r) {   // think_gap_fix: the stop token out, then the most likely other
+            r[5] = -INFINITY;
+            return (int) (std::max_element(r.begin(), r.end()) - r.begin());
+        };
+        std::vector<float> r = raw;
+        check(pick(r) == 2);   // the raw row: the guarded token (the bug of 12/07)
+        add_sampled_row_bias(r.data(), 6, 0, guarded, own, 0u, none, 0u, nullptr, 0, 0.0f);
+        check(pick(r) == 3 && r[2] == 9.0f - 100.0f && r[1] == 2.0f);   // the guarded array, not the released one
+        r = raw;
+        add_sampled_row_bias(r.data(), 6, 1, guarded, own, 0x2u, none, 0u, nullptr, 0, 0.0f);   // row 1 released: the request's own bias
+        check(pick(r) == 2 && r[1] == 1.0f && r[2] == 9.0f);
+        r = raw;
+        add_sampled_row_bias(r.data(), 6, 1, guarded, none, 0x2u, none, 0u, nullptr, 0, 0.0f);   // released with no own bias: nothing
+        check(r == raw);
+        r = raw;
+        add_sampled_row_bias(r.data(), 6, 2, guarded, own, 0x1u, word, 0x4u, nullptr, 0, 0.0f);   // the word guard's row: alt2
+        check(pick(r) == 4 && r[3] == -46.0f);
+        r = raw;
+        add_sampled_row_bias(r.data(), 6, 2, guarded, own, 0x4u, word, 0x4u, nullptr, 0, 0.0f);   // released wins over alt2 (row_bias)
+        check(r[1] == 1.0f && r[2] == 9.0f && r[3] == 4.0f);
+        r = raw;
+        add_sampled_row_bias(r.data(), 6, 2, guarded, own, 0u, none, 0x4u, nullptr, 0, 0.0f);   // alt2 rows without an alt2 array: the base
+        check(r[2] == 9.0f - 100.0f && r[3] == 4.0f);
+        r = raw;
+        add_sampled_row_bias(r.data(), 6, 0, none, none, 0u, none, 0u, nullptr, 0, 0.0f);   // a request without any bias: the raw row, unchanged
+        check(r == raw && pick(r) == 2);
+        r = raw;
+        add_sampled_row_bias(r.data(), 6, 0, std::vector<float>(5, -1.0f), none, 0u, none, 0u, nullptr, 0, 0.0f);   // another size: nothing
+        check(r == raw);
+        // the pieces of row 1 of a window (flat: row * vocab + id), each id once: 3 twice and 4 once; row 0's entry (id 2) is not row 1's
+        const int32_t pidx[] = {1 * 6 + 3, 0 * 6 + 2, 1 * 6 + 3, 1 * 6 + 4};
+        r = raw;
+        add_sampled_row_bias(r.data(), 6, 1, none, none, 0u, none, 0u, pidx, 4, 100.0f);
+        check(r[3] == 4.0f - 100.0f && r[4] == 3.0f - 100.0f && r[2] == 9.0f && pick(r) == 2);
+        r = raw;
+        add_sampled_row_bias(r.data(), 6, 1, guarded, none, 0u, none, 0u, pidx, 4, 100.0f);   // the array, then the pieces
+        check(pick(r) == 1 && r[2] == -91.0f && r[3] == -96.0f);
+        r = raw;
+        add_sampled_row_bias(r.data(), 6, 32, guarded, none, 0u, none, 0u, nullptr, 0, 0.0f);   // past the 32 rows a window holds: nothing
+        check(r == raw);
+    }
+    std::puts("logit_bias_test: passed, including 103215 bans and the script guard (and the word guard, its kept words too; the UTF-8 pieces; "
+              "the sampled row's bias on the host)");
 }

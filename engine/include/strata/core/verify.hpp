@@ -167,6 +167,12 @@ public:
     }
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    /// QuantLab (12/07) adds to `host` (copy_logits' row t) what run() sampled that row with: its bias array (set_logit_bias's;
+    /// set_logit_bias_alt's for a released row; set_logit_bias_alt2's for a lowered one) and the UTF-8 pieces it lowered
+    /// (set_piece_rows, for this window) - core/logit_bias.hpp add_sampled_row_bias.  A token picked on the host from that row
+    /// (STRATA_QL_THINK_NO_EOS) then keeps the script guard and the request's own logit_bias as the draw did.  Nothing for a
+    /// row without them; not the penalties or the temperature.  Valid after run(), on the stage copy_logits reads.
+    void add_row_bias(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph

@@ -7552,6 +7552,17 @@ bool Verifier::copy_logits(int t, float* host) const {
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
+// QuantLab (12/07) see verify.hpp: run()'s row_bias choice for row t (sp.bias_alt2_rows is bias_alt2_rows_ only while an alt2 array
+// is set) and the pieces run() lowered for this very window (piece_pos0_ / piece_T_ against the staged window's)
+void Verifier::add_row_bias(int t, float* host) const {
+    if (next_ != nullptr) { next_->add_row_bias(t, host); return; }   // (copy_logits' stage: the last one holds the arrays)
+    if (host == nullptr || n_vocab_ <= 0) return;
+    const bool pieces = !piece_idx_.empty() && piece_pos0_ == last_pos0_ && piece_T_ == last_t_;
+    strata::core::add_sampled_row_bias(host, n_vocab_, t, logit_bias_host_, logit_bias_alt_host_, bias_alt_rows_, logit_bias_alt2_host_,
+                                       bias_alt2_rows_, pieces ? piece_idx_.data() : nullptr, pieces ? piece_idx_.size() : 0,
+                                       piece_bias_);
+}
+
 
 // ================================ PIPELINED WINDOWS (see verify.hpp) ================================
 //
