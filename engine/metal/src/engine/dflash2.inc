@@ -1043,6 +1043,10 @@ std::string g_df2_pack_path;
 
 Dflash2Drafter::~Dflash2Drafter() {}
 
+// QuantLab (12/08, engine 2's Audit 6): the shared class's STRATA_SPEC_PROB entry (src/core/dflash2.cpp draws the drafts in its select kernel).  The
+// Metal window has no draw: its drafts stay the argmax walk and prob() stays false, so serve keeps the exact-match rule for them.
+void Dflash2Drafter::set_draft_sampling(const strata::kernels::SamplerParams&) { prob_ = false; }
+
 bool Dflash2Drafter::load(const std::string& pack_path, int device, std::string& err) {
     device_ = device;
     std::vector<int> taps;

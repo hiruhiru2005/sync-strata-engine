@@ -1697,6 +1697,10 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
             // space, temperature - so q is the target's own chain over the drafter's 16 (only the penalties are not here: any q is exact,
             // a closer one is kept more often).  q_i depends on this row's predecessor, the previous row's DRAW: a chain proposal, which
             // the verifier's per-row min(1, p/q) judges exactly as it judges the MTP's.
+            // (engine 2's Audit 6: a non-finite score - a NaN from the head, a +inf - is taken as -inf before the sort, so it has no mass and
+            // the comparisons below stay ordered; only this thread reads sc until the next row writes it again)
+            for (int j = 0; j < kDf2TopK; ++j)
+                if (!isfinite(sc[j])) sc[j] = -INFINITY;
             int ord[kDf2TopK];
             for (int j = 0; j < kDf2TopK; ++j) ord[j] = j;
             for (int a = 1; a < kDf2TopK; ++a) {               // insertion sort, value-descending, stable

@@ -177,6 +177,37 @@ int main() {
         std::printf("3.%d %d draws over %d candidates: every frequency within its bound (worst %.2f of the bound)\n", setting, N, n0, worst);
     }
 
+    // 3b. (engine 2's Audit 6) a non-finite score in a drawing round: row 0's slot 5 has a NaN unary - the row's q is finite, sums to 1 and
+    //     leaves that candidate out (a non-finite score is taken as -inf: no mass)
+    {
+        std::vector<float> un2 = unary;
+        un2[5] = std::nanf("");
+        cudaMemcpy(d_un, un2.data(), un2.size() * sizeof(float), cudaMemcpyHostToDevice);
+        meta[17] = 777;
+        cudaMemcpy(d_meta, meta.data(), meta.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        std::vector<int32_t> o;
+        std::vector<float> pp;
+        select(d_meta, d_q, 1, o, pp);
+        const std::vector<int32_t> qn = host_copy(d_q, (size_t) strata::core::kSpecQStride);
+        const float* qpn = reinterpret_cast<const float*>(qn.data() + strata::core::kSpecQEntries);
+        double s = 0.0;
+        bool finite = true, nan_out = true;
+        int n = 0;
+        while (n < strata::core::kSpecQEntries && qn[(size_t) n] >= 0) {
+            finite = finite && std::isfinite(qpn[n]);
+            nan_out = nan_out && qn[(size_t) n] != tok[5];
+            s += qpn[n];
+            ++n;
+        }
+        CHECK(n >= 1);
+        CHECK(finite);
+        CHECK(nan_out);
+        CHECK(std::fabs(s - 1.0) < 1e-5);
+        CHECK(o[0] != tok[5] && std::isfinite(pp[0]));
+        cudaMemcpy(d_un, unary.data(), unary.size() * sizeof(float), cudaMemcpyHostToDevice);   // (back for the rest)
+        std::printf("3b a NaN score: q of %d finite entries without it, sum %.6f\n", n, s);
+    }
+
     // 4. the top-16 with a bias array over the token ids (idx_map: column c -> id 3 * c)
     const int n = 3000, rows = 2;
     std::vector<float> logits((size_t) rows * n);

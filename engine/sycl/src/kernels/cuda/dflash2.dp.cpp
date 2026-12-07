@@ -952,7 +952,11 @@ constexpr int TK_CHUNK_MAX = 4096;
 inline bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
 }
 
-void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
+void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream,
+              const int32_t* meta) {
+    // QuantLab (12/08, engine 2's Audit 6): the shared header's signature (kernels/dflash2.hpp: the round words' bias array for the script guard on
+    // the drafter); this port's drafter (sycl/src/core/dflash2.cpp) passes none, and the bias add is not ported - one passed is refused, not ignored
+    if (meta != nullptr) throw std::invalid_argument("df2_topk: the drafter's round words (the guard's bias) are not on SYCL");
     if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
     float* cval = reinterpret_cast<float*>(scratch);
     int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
@@ -1032,7 +1036,10 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 
 // ---- the selector's walk: one group of 256 work-items
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, const int32_t* meta, int32_t* qrows) {
+    // QuantLab (12/08, engine 2's Audit 6): the shared header's signature (STRATA_SPEC_PROB's draw and q rows); not ported - this port's drafter
+    // passes neither, and one passed is refused (q rows left unwritten would be judged as a proposal's distribution)
+    if (meta != nullptr || qrows != nullptr) throw std::invalid_argument("df2_select: the drafter's draw (STRATA_SPEC_PROB) is not on SYCL");
     if (cb_q4) throw std::invalid_argument("df2_select: Q4_0 selector codebooks are not on SYCL (the loader keeps the bf16 pack)");
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     sycl::queue* q = strata::q_of(stream);
