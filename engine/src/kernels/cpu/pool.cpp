@@ -1,5 +1,6 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/cpu/pool_affinity_pick.hpp"   // QuantLab (12/08): hybrid_worker_order, phalf_e_workers
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -435,11 +436,8 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
                 }
         }
 
-        for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
-        for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
-        if (affinity != PoolAffinity::PCores) {
-            for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
-        }
+        // (QuantLab 12/08: PHalfE - the P-cores, then the E-cores, no SMT sibling; pool_affinity_pick.hpp, as on Linux below)
+        topo.worker_cores = hybrid_worker_order(p_primaries, p_siblings, e_cores, affinity);
         return topo;
     }
 #else
@@ -606,11 +604,7 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         topo.host_sibling = sibling_of(topo.host_core);
     }
 
-    for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
-    for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
-    if (affinity != PoolAffinity::PCores) {
-        for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
-    }
+    topo.worker_cores = hybrid_worker_order(p_primaries, p_siblings, e_cores, affinity);   // (QuantLab 12/08: and PHalfE)
     return topo;
 #endif
     return topo;
@@ -869,6 +863,10 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         if (explicit_cores_) {
             *limit = "your --pool-cores list";
             return (int) topo_.worker_cores.size();
+        }
+        if (topo_.is_hybrid && affinity_ == PoolAffinity::PHalfE) {   // QuantLab (12/08): the P-cores and half of the E-cores
+            *limit = "the performance cores and half of the efficiency cores (p+half-e)";
+            return (std::max)(1, (std::min)(phalf_e_workers(topo_.p_cores, topo_.e_cores), (int) topo_.worker_cores.size()));
         }
         if (topo_.is_hybrid && affinity_ != PoolAffinity::All) return (std::max)(1, topo_.p_cores - 1);
         if (span) {
