@@ -8,8 +8,14 @@ the national character sets that can write it, and that is all.
             a class when that class's classic codec can write it; kana is ja only, hangul ko only, bopomofo hant only.
             Latin, digits, punctuation, emoji - and an ideograph in none of the four sets - say nothing.
   tokens    one byte per token id (token_classes): the classes that can write every character of the token that says
-            anything, 0xFF when none does.  A token that is not UTF-8 by itself (a piece of a character) is 0xFF.  The
-            engine reads the table once (--token-classes FILE) and says guard=1 in its INFO line.
+            anything, 0xFF when none does.  A token that is not UTF-8 by itself holds a piece of a character: its whole
+            characters count as above, the continuation bytes it begins with (the end of the character before it) say
+            nothing, and the unfinished character it ends with counts as the classes of what it can still become
+            (piece_class, 12/07).  The engine reads the table once (--token-classes FILE) and says guard=1 in its INFO line.
+  pieces    (12/07) a character the guard lowers can be written in pieces: 你 (E4 BD A0) as [E4 BD] + [A0], and the
+            piece [A0] says nothing by itself.  A second table (token_pieces: every token's UTF-8 shape and the class of
+            every code point of U+0000..U+FFFF; --token-pieces FILE, INFO gpieces=1) lets the engine lower, in a row that
+            follows an unfinished character, the tokens that would finish it as a character the guard lowers.
   requests  the user's and the system's text decide (request_guard): the class that can write the most of their
             characters is the one the reply is kept in ("need"), when exactly one class can; characters of that text
             the class cannot write name the classes that are left alone ("spare": a text handed over to be translated).
@@ -40,6 +46,7 @@ guard guards can have it.
 import hashlib
 import os
 import re
+import struct
 import tempfile
 import threading
 from collections import Counter, OrderedDict, namedtuple
@@ -122,20 +129,141 @@ def text_class(text: str) -> int:
     return acc
 
 
+# ---- the UTF-8 pieces (12/07) ----
+
+def _seq_len(b: int) -> int:
+    """The length of the UTF-8 sequence that byte `b` begins; 0 when it begins none (a continuation byte, C0, C1, F5..FF)."""
+    return 2 if 0xC2 <= b <= 0xDF else 3 if 0xE0 <= b <= 0xEF else 4 if 0xF0 <= b <= 0xF4 else 0
+
+
+def _is_cont(b: int) -> bool:
+    return 0x80 <= b <= 0xBF
+
+
+def piece_split(b: bytes) -> tuple:
+    """A token's bytes as (lead, mid, tail): the continuation bytes it begins with, the bytes between, and the unfinished
+    character it ends with - a byte that begins a sequence and fewer continuation bytes than the sequence needs (b"" when
+    it ends in none)."""
+    k = 0
+    while k < len(b) and _is_cont(b[k]):
+        k += 1
+    t = 0
+    while t < 3 and len(b) - t - 1 >= k and _is_cont(b[len(b) - t - 1]):
+        t += 1
+    j = len(b) - t - 1
+    tail = b""
+    if j >= k and t + 1 < _seq_len(b[j]):
+        tail = b[j:]
+    return b[:k], b[k:len(b) - len(tail)], tail
+
+
+def piece_shape(b: bytes) -> tuple:
+    """(lead, tail) as the engine reads them (engine/include/strata/core/logit_bias.hpp, kPieceCount / kPieceRest): lead =
+    how many continuation bytes the token begins with (4 for four or more) | 8 when other bytes follow them | the first
+    three of them in bits 8..31; tail = the unfinished character's length | its bytes in bits 8..31.  (0, 0): neither."""
+    lead_b, _, tail_b = piece_split(b)
+    lead = 0
+    if lead_b:
+        lead = min(len(lead_b), 4) | (8 if len(lead_b) < len(b) else 0)
+        for k, x in enumerate(lead_b[:3]):
+            lead |= x << (8 * (k + 1))
+    tail = 0
+    if tail_b:
+        tail = len(tail_b)
+        for k, x in enumerate(tail_b):
+            tail |= x << (8 * (k + 1))
+    return lead, tail
+
+
+_end_memo: dict = {}
+
+
+def end_class(tail: bytes) -> int:
+    """The classes of the characters an unfinished character can still become, OR-ed: a class can write the token that
+    ends in it only when one of them is that class's.  NONE when one of them says nothing (the token may lead to a
+    character every guard keeps), and when no character can finish it (an overlong start, a surrogate: never lowered)."""
+    got = _end_memo.get(tail)
+    if got is not None:
+        return got
+    n = _seq_len(tail[0]) if tail else 0
+    if not n or len(tail) >= n:
+        return NONE
+    need = n - len(tail)
+    raw = tail[0] & (0x7F >> n)
+    for x in tail[1:]:
+        raw = raw << 6 | (x & 0x3F)
+    lo = raw << (6 * need)
+    hi = lo + (1 << (6 * need)) - 1
+    lo, hi = max(lo, (0, 0, 0x80, 0x800, 0x10000)[n]), min(hi, (0, 0, 0x7FF, 0xFFFF, 0x10FFFF)[n])
+    acc, finished = 0, False
+    for cp in range(lo, hi + 1):
+        if 0xD800 <= cp <= 0xDFFF:
+            continue
+        finished = True
+        acc |= char_class(chr(cp))
+        if acc == NONE:
+            break
+    r = acc if finished else NONE
+    _end_memo[tail] = r
+    return r
+
+
+def piece_class(b: bytes) -> int:
+    """The class byte of a token that is not UTF-8 alone: the classes that can write every whole character of it and that
+    the unfinished character it ends with can still become (end_class).  The continuation bytes it begins with finish the
+    character before it and say nothing here.  NONE when the bytes between are not UTF-8."""
+    _, mid, tail = piece_split(b)
+    try:
+        text = mid.decode("utf-8")
+    except UnicodeDecodeError:
+        return NONE
+    c = text_class(text)
+    return c & end_class(tail) if tail else c
+
+
 def token_classes(tok, n: int | None = None) -> bytes:
     """The table the engine reads: one byte per token id.  `tok` is the server's tokenizer (token_bytes(i); `tokens`
-    for the count).  A token whose bytes are not UTF-8 alone, or that the tokenizer cannot give, is NONE."""
+    for the count).  A token whose bytes are not UTF-8 alone has piece_class's byte (12/07); one the tokenizer cannot
+    give is NONE."""
     if n is None:
         n = len(tok.tokens)
     out = bytearray([NONE]) * n
     for i in range(n):
         try:
-            text = tok.token_bytes(i).decode("utf-8")
-        except Exception:                        # noqa: BLE001 - a piece of a character, or an id without bytes
+            b = tok.token_bytes(i)
+        except Exception:                        # noqa: BLE001 - an id without bytes
+            continue
+        try:
+            text = b.decode("utf-8")
+        except UnicodeDecodeError:               # a piece of a character
+            out[i] = piece_class(bytes(b))
+            continue
+        except Exception:                        # noqa: BLE001 - not bytes
             continue
         if not text.isascii():
             out[i] = text_class(text)
     return bytes(out)
+
+
+def token_pieces(tok, n: int | None = None) -> bytes:
+    """The engine's --token-pieces table: b"SGP1", the vocabulary's size and the number of entries, then per token that
+    begins with continuation bytes or ends in an unfinished character (id, lead, tail) as piece_shape gives them, then the
+    class byte of every code point of U+0000..U+FFFF (char_class; a surrogate says nothing).  uint32, little-endian."""
+    if n is None:
+        n = len(tok.tokens)
+    entries = []
+    for i in range(n):
+        try:
+            b = bytes(tok.token_bytes(i))
+        except Exception:                        # noqa: BLE001 - an id without bytes
+            continue
+        if b.isascii():
+            continue
+        lead, tail = piece_shape(b)
+        if lead or tail:
+            entries.append(struct.pack("<III", i, lead, tail))
+    cls = bytes(char_class(chr(cp)) for cp in range(0x10000))
+    return b"SGP1" + struct.pack("<II", n, len(entries)) + b"".join(entries) + cls
 
 
 def table_counts(table: bytes) -> dict:
@@ -173,6 +301,35 @@ def write_token_classes(tok, directory=None):
         return None
     folder = Path(directory) if directory is not None else Path(tempfile.gettempdir())
     path = folder / ("strata-token-classes-" + hashlib.sha256(table).hexdigest()[:16] + ".bin")
+    try:
+        if path.is_file() and path.read_bytes() == table:
+            return path
+    except OSError:
+        pass
+    tmp = folder / (path.name + f".{os.getpid()}.tmp")
+    tmp.write_bytes(table)
+    os.replace(tmp, path)
+    return path
+
+
+_pieces_memo = None   # (tokenizer, its token count, its pieces table): built once, as _table_memo
+
+
+def write_token_pieces(tok, directory=None):
+    """Write the pieces table (token_pieces) where the engine can read it and return its path, or None when no token of
+    this vocabulary holds a piece of a character (nothing to do).  The name carries the table's hash."""
+    global _pieces_memo
+    memo = _pieces_memo
+    n = len(tok.tokens)
+    if memo is not None and memo[0] is tok and memo[1] == n:
+        table = memo[2]
+    else:
+        table = token_pieces(tok, n)
+        _pieces_memo = (tok, n, table)
+    if struct.unpack_from("<I", table, 8)[0] == 0:
+        return None
+    folder = Path(directory) if directory is not None else Path(tempfile.gettempdir())
+    path = folder / ("strata-token-pieces-" + hashlib.sha256(table).hexdigest()[:16] + ".bin")
     try:
         if path.is_file() and path.read_bytes() == table:
             return path
@@ -337,12 +494,24 @@ def keep_ids(messages, memo=None) -> tuple:
 
 
 def engine_args(classes_path, tok, st: "Settings", engine_has) -> list:
-    """The engine's arguments for the guard: ["--token-classes", FILE] and, when the config asks for the word guard and
-    the engine knows the option (`engine_has(b"--token-marks")`), ["--token-marks", FILE2].  [] without the classes'
-    table.  A marks table that cannot be written is said and left out: a start never fails because of the guard."""
+    """The engine's arguments for the guard: ["--token-classes", FILE]; ["--token-pieces", FILE3] when the engine knows
+    the option (`engine_has(b"--token-pieces")`, 12/07) and the vocabulary has pieces of characters; and, when the config
+    asks for the word guard and the engine knows the option (`engine_has(b"--token-marks")`), ["--token-marks", FILE2].
+    [] without the classes' table.  A pieces or marks table that cannot be written is said and left out: a start never
+    fails because of the guard."""
     if classes_path is None:
         return []
     args = ["--token-classes", str(classes_path)]
+    try:
+        if engine_has(b"--token-pieces"):
+            pieces = write_token_pieces(tok)
+            if pieces is not None:
+                args += ["--token-pieces", str(pieces)]
+        else:
+            print("[strata] script guard: this engine does not know --token-pieces (a character written in pieces is not "
+                  "lowered); starting without it", flush=True)
+    except Exception as e:                       # noqa: BLE001
+        print(f"[strata] script guard: its pieces table could not be written ({type(e).__name__}: {e}); starting without it", flush=True)
     if st.words > 0:
         try:
             if engine_has(b"--token-marks"):

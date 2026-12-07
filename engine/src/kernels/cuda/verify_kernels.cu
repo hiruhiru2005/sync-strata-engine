@@ -1303,6 +1303,35 @@ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* fla
 }
 
 namespace {
+// QuantLab (12/07) the script guard's UTF-8 pieces: one thread an entry
+__global__ void logits_lower_at_kernel(float* __restrict__ logits, const int32_t* __restrict__ idx, int n, float bias,
+                                       float* __restrict__ saved) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    const float v = logits[idx[i]];
+    saved[i] = v;
+    logits[idx[i]] = v - bias;
+}
+__global__ void logits_restore_at_kernel(float* __restrict__ logits, const int32_t* __restrict__ idx, int n,
+                                         const float* __restrict__ saved) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) logits[idx[i]] = saved[i];
+}
+}  // namespace
+
+void logits_lower_at(float* logits, const int32_t* idx, int n, float bias, float* saved, void* stream) {
+    if (n <= 0) return;
+    logits_lower_at_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(logits, idx, n, bias, saved);
+    check("logits_lower_at");
+}
+
+void logits_restore_at(float* logits, const int32_t* idx, int n, const float* saved, void* stream) {
+    if (n <= 0) return;
+    logits_restore_at_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(logits, idx, n, saved);
+    check("logits_restore_at");
+}
+
+namespace {
 __global__ void or_u32_rows_kernel(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, int n) {
     const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n) dst[i] |= src[i];

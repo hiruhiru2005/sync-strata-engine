@@ -293,4 +293,213 @@ inline uint32_t word_guard_rows(const uint8_t* marks, int vocab, const int32_t* 
     }
     return rows;
 }
+
+// ---- QuantLab (12/07) THE SCRIPT GUARD'S UTF-8 PIECES.
+//
+// A character the guard lowers can still be written in pieces.  "你" (E4 BD A0) is the token 你, which the class table lowers,
+// and also the tokens [E4 BD] + [A0], which say nothing on their own (0xFF): a Sync-XS reply under the strongest guard wrote
+// it so (12/07, run-g5).  A table alone cannot close that - E4 BD also begins 何 and 使, which a Japanese reply writes - so the
+// rows do.  `--token-pieces FILE` (the server writes it beside the classes: terminal/serve/script_guard.py, token_pieces)
+// gives the UTF-8 shape of every token that holds a piece of a character - the continuation bytes it starts with, and the
+// unfinished character it ends with - and the class of every code point of U+0000..U+FFFF.  A row that follows an
+// unfinished character (the tokens before it end in one) lowers, by the guard's bias, each token that would finish it as a
+// character the guard lowers (guard_token's rule on that character's class), or would extend it into a start that no
+// character the guard keeps can be finished from.  Every other token of that row, and every row that follows no unfinished
+// character, reads what it read before.  The server's class table does the other half: a token that ENDS in such a dead
+// start has the class of what it can still become, so the row before already lowers it (script_guard.py, token_classes).
+//
+// Only the 3-byte characters (U+0800..U+FFFF) have classes the guard lowers: a 2-byte one (U+0080..U+07FF) says nothing, and
+// a 4-byte one says nothing or is kept by every class (script_guard.py, char_class).  Their pieces are left alone.
+inline constexpr uint32_t kPieceCount = 7u;   ///< lead: the continuation bytes the token starts with (1..3; 4 = four or more)
+inline constexpr uint32_t kPieceRest = 8u;    ///< lead: other bytes follow them
+// lead bits 8..31: the first three of those bytes (the first in 8..15).  tail, and an unfinished character: bits 0..1 its
+// length (1..3), bits 8..31 its bytes (the lead byte in 8..15).  0 = none.
+
+struct GuardPieces {
+    std::vector<uint32_t> lead;   ///< per token id (0: it starts with no continuation byte)
+    std::vector<uint32_t> tail;   ///< per token id: the unfinished character it ends with (0: none)
+    std::vector<int32_t> cont;    ///< the ids whose lead is not 0: the only tokens a row after an unfinished character lowers
+    std::vector<uint8_t> cls;     ///< the class of every code point of U+0000..U+FFFF (0xFF: it says nothing)
+    std::vector<uint8_t> or2;     ///< per first two bytes of a 3-byte character (16 * 64): OR of the classes it can become (0: none)
+    bool on() const { return !lead.empty() && cls.size() == 65536 && or2.size() == 1024; }
+};
+
+inline int utf8_seq_len(uint32_t b) { return b >= 0xC2 && b <= 0xDF ? 2 : (b >= 0xE0 && b <= 0xEF ? 3 : (b >= 0xF0 && b <= 0xF4 ? 4 : 0)); }
+
+/// The code point of the 3-byte character b0 b1 b2, or -1 when the bytes are not one (an overlong form, a surrogate).
+inline int32_t utf8_cp3(uint32_t b0, uint32_t b1, uint32_t b2) {
+    if (b0 < 0xE0 || b0 > 0xEF || (b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return -1;
+    if ((b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 > 0x9F)) return -1;
+    return (int32_t) (((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu));
+}
+
+/// A class byte the guard lowers: guard_token's rule (0xFF, a character that says nothing, is never lowered).
+inline bool guard_class(uint8_t c, const ScriptGuard& g) { return (c & g.need) == 0 && (c & g.spare) == 0; }
+
+/// The unfinished character after token `tok`, when `pend` was the one before it (0: none).
+inline uint32_t piece_next(const GuardPieces& P, uint32_t pend, int32_t tok) {
+    if (tok < 0 || (size_t) tok >= P.lead.size()) return 0;       // a pad, an id past the table: nothing is left unfinished
+    const uint32_t ld = P.lead[(size_t) tok], tl = P.tail[(size_t) tok];
+    if (ld == 0) return tl;                                         // it begins with a character of its own
+    const bool rest = (ld & kPieceRest) != 0;
+    if (pend == 0) return rest ? tl : 0;                            // stray continuation bytes: nothing to finish
+    const int have = (int) (pend & 3u), need = utf8_seq_len((pend >> 8) & 0xFFu) - have;
+    const int n = (int) (ld & kPieceCount);
+    if (n >= need || rest) return rest ? tl : 0;                    // finished (bytes past it are stray), or broken by a new start
+    uint32_t out = pend & ~3u;                                      // still unfinished: its bytes go on
+    for (int k = 0; k < n; ++k) out |= ((ld >> (8 * (k + 1))) & 0xFFu) << (8 * (have + 1 + k));
+    return out | (uint32_t) (have + n);
+}
+
+/// The unfinished character after toks[0..n), 0 when they end in none.  The last few tokens decide it: a token that begins with
+/// a byte of its own starts afresh, and four tokens of continuation bytes alone finish (or break) any character.
+inline uint32_t piece_pending(const GuardPieces& P, const int32_t* toks, int64_t n) {
+    if (toks == nullptr || n <= 0 || P.lead.empty()) return 0;
+    int64_t j = n - 1;
+    for (; j >= 0 && n - j <= 4; --j) {
+        const int32_t t = toks[j];
+        const uint32_t ld = t >= 0 && (size_t) t < P.lead.size() ? P.lead[(size_t) t] : 0;
+        if (ld == 0 || (ld & kPieceRest) != 0) break;
+    }
+    if (j < 0 || n - j > 4) return 0;
+    uint32_t pend = 0;
+    for (int64_t k = j; k < n; ++k) pend = piece_next(P, pend, toks[k]);
+    return pend;
+}
+
+/// The tokens a row lowers after the unfinished character `pend`: each of P.cont that finishes it as a character the guard
+/// lowers, or extends a 3-byte character's first byte into a start no kept character follows.  A token the class table lowers
+/// already (`cls`, guard_token) is not lowered twice.  `out` is cleared first.
+inline void piece_lowered(const GuardPieces& P, const uint8_t* cls, int vocab, const ScriptGuard& g, uint32_t pend,
+                          std::vector<int32_t>& out) {
+    out.clear();
+    if (pend == 0 || !g.on() || !P.on()) return;
+    const uint32_t b0 = (pend >> 8) & 0xFFu, b1 = (pend >> 16) & 0xFFu;
+    const int have = (int) (pend & 3u);
+    if (utf8_seq_len(b0) != 3 || have < 1 || have > 2) return;
+    for (const int32_t id : P.cont) {
+        if (cls != nullptr && guard_token(cls, id, vocab, g)) continue;
+        const uint32_t ld = P.lead[(size_t) id];
+        const uint32_t c1 = (ld >> 8) & 0xFFu, c2 = (ld >> 16) & 0xFFu;
+        int32_t cp = -1;
+        if (have == 2) cp = utf8_cp3(b0, b1, c1);                                  // b0 b1 + c1
+        else if ((int) (ld & kPieceCount) >= 2) cp = utf8_cp3(b0, c1, c2);         // b0 + c1 c2
+        else if ((ld & kPieceRest) == 0) {                                         // b0 + c1, still unfinished: a dead start?
+            const uint8_t o = P.or2[(size_t) (((b0 & 0x0Fu) << 6) | (c1 & 0x3Fu))];
+            if (o != 0 && guard_class(o, g)) out.push_back(id);
+            continue;
+        }
+        if (cp >= 0 && guard_class(P.cls[(size_t) cp], g)) out.push_back(id);
+    }
+}
+
+/// A solo verify window's rows that follow an unfinished character, with what each lowers: flat indices (row0 + t) * vocab + id
+/// into the window's logits, appended to `out`.  Row t follows tail[0..n_tail) (the reply) then win[0..t] - guard_release_rows'
+/// row - and is left alone when bit t of `released` is set (it reads the request's own bias).  Returns how many it appended.
+inline size_t guard_piece_rows(const GuardPieces& P, const uint8_t* cls, int vocab, const ScriptGuard& g, const int32_t* tail,
+                               int64_t n_tail, const int32_t* win, int T, uint32_t released, int row0, std::vector<int32_t>& out) {
+    if (!P.on() || !g.on() || win == nullptr || T <= 0) return 0;
+    const size_t before = out.size();
+    uint32_t pend = piece_pending(P, tail, n_tail);
+    std::vector<int32_t> ids;
+    for (int t = 0; t < T && t < 32; ++t) {
+        pend = piece_next(P, pend, win[t]);
+        if (pend == 0 || ((released >> t) & 1u) != 0) continue;
+        piece_lowered(P, cls, vocab, g, pend, ids);
+        for (const int32_t id : ids) out.push_back((int32_t) ((int64_t) (row0 + t) * vocab + id));
+    }
+    return out.size() - before;
+}
+
+/// The same rule for row t of a BATCH window (row u feeds `tokens[u]` into slot `rows[u]`): the unfinished character after the
+/// slot's reply tail and this window's tokens of the same slot up to and including row t, past the slot's first `skip` rows
+/// (prompt tokens before its reply: such a row follows nothing unfinished).  0: none.  piece_lowered gives what the row lowers.
+inline uint32_t guard_piece_slot_row(const GuardPieces& P, const int* rows, const int32_t* tokens, int t, const int32_t* tail,
+                                     int64_t n_tail, int skip = 0) {
+    if (!P.on() || rows == nullptr || tokens == nullptr || t < 0) return 0;
+    int mine = 0;
+    for (int u = 0; u <= t; ++u) mine += rows[u] == rows[t];
+    if (mine <= skip) return 0;
+    uint32_t pend = skip > 0 ? 0 : piece_pending(P, tail, n_tail);
+    int k = 0;
+    for (int u = 0; u <= t; ++u) {
+        if (rows[u] != rows[t] || ++k <= skip) continue;
+        pend = piece_next(P, pend, tokens[u]);
+    }
+    return pend;
+}
+
+/// `--token-pieces FILE` (script_guard.py, token_pieces): "SGP1", the vocabulary's size, the number of entries, then per entry
+/// (id, lead, tail) - uint32, little-endian, each id once - then one class byte per code point of U+0000..U+FFFF.  False with
+/// the reason when it cannot be read, is for another vocabulary, or does not hold that shape.
+inline bool load_token_pieces(const std::string& path, int vocab, GuardPieces& out, std::string& error) {
+    out = GuardPieces{};
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) { error = "cannot open " + path; return false; }
+    std::vector<uint8_t> buf;
+    uint8_t chunk[1 << 16];
+    for (size_t got = 0; (got = std::fread(chunk, 1, sizeof chunk, f)) > 0 && buf.size() < (64u << 20);) buf.insert(buf.end(), chunk, chunk + got);
+    std::fclose(f);
+    auto u32 = [&buf](size_t at) {
+        return (uint32_t) buf[at] | ((uint32_t) buf[at + 1] << 8) | ((uint32_t) buf[at + 2] << 16) | ((uint32_t) buf[at + 3] << 24);
+    };
+    if (buf.size() < 12 || buf[0] != 'S' || buf[1] != 'G' || buf[2] != 'P' || buf[3] != '1') {
+        error = path + " is not a token pieces table (SGP1)";
+        return false;
+    }
+    const uint32_t nv = u32(4), ne = u32(8);
+    if (vocab <= 0 || nv != (uint32_t) vocab) {
+        error = path + " is for " + std::to_string(nv) + " tokens, not " + std::to_string(vocab);
+        return false;
+    }
+    if (ne > nv || buf.size() != 12 + (size_t) ne * 12 + 65536) {
+        error = path + " does not hold " + std::to_string(ne) + " entries and the 65536 classes";
+        return false;
+    }
+    auto cont_byte = [](uint32_t b) { return b >= 0x80 && b <= 0xBF; };
+    GuardPieces P;
+    P.lead.assign((size_t) vocab, 0);
+    P.tail.assign((size_t) vocab, 0);
+    std::vector<uint8_t> seen((size_t) vocab, 0);
+    for (uint32_t e = 0; e < ne; ++e) {
+        const size_t at = 12 + (size_t) e * 12;
+        const uint32_t id = u32(at), ld = u32(at + 4), tl = u32(at + 8);
+        bool ok = id < (uint32_t) vocab && !seen[id] && (ld != 0 || tl != 0);
+        if (ok && ld != 0) {
+            const int n = (int) (ld & kPieceCount);
+            ok = n >= 1 && n <= 4 && (ld & 0xF0u) == 0;
+            for (int k = 0; ok && k < 3; ++k) {
+                const uint32_t b = (ld >> (8 * (k + 1))) & 0xFFu;
+                ok = k < n ? cont_byte(b) : b == 0;
+            }
+        }
+        if (ok && tl != 0) {
+            const int len = (int) (tl & 3u);
+            ok = len >= 1 && (tl & 0xFCu) == 0 && utf8_seq_len((tl >> 8) & 0xFFu) > len;
+            for (int k = 1; ok && k < 3; ++k) {
+                const uint32_t b = (tl >> (8 * (k + 1))) & 0xFFu;
+                ok = k < len ? cont_byte(b) : b == 0;
+            }
+        }
+        if (!ok) {
+            error = path + ": entry " + std::to_string(e) + " is not a token's pieces";
+            return false;
+        }
+        seen[id] = 1;
+        P.lead[id] = ld;
+        P.tail[id] = tl;
+        if (ld != 0) P.cont.push_back((int32_t) id);
+    }
+    P.cls.assign(buf.end() - 65536, buf.end());
+    P.or2.assign(1024, 0);
+    for (uint32_t b0 = 0xE0; b0 <= 0xEF; ++b0)
+        for (uint32_t b1 = 0x80; b1 <= 0xBF; ++b1) {
+            uint8_t o = 0;
+            for (uint32_t b2 = 0x80; b2 <= 0xBF; ++b2)
+                if (const int32_t cp = utf8_cp3(b0, b1, b2); cp >= 0) o |= P.cls[(size_t) cp];
+            P.or2[(size_t) (((b0 & 0x0Fu) << 6) | (b1 & 0x3Fu))] = o;
+        }
+    out = std::move(P);
+    return true;
+}
 } // namespace strata::core

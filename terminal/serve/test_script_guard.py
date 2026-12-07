@@ -4,6 +4,7 @@ the server's wiring.  The table is also built from real vocabularies when STRATA
 Flash-Next (Sync) tokenizers on the PC that has them; without the variable that case is skipped."""
 import json
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -158,6 +159,148 @@ class Table(unittest.TestCase):
                 self.assertTrue(any(table[i] != G.NONE and not table[i] & HANS for i in tok.encode(KONNICHIWA)))
                 with tempfile.TemporaryDirectory() as d:
                     self.assertEqual(G.write_token_classes(tok, d).stat().st_size, len(tokens))
+
+
+GA = "가"                     # EA B0 80: every character EA B0 can still become is hangul
+
+
+def pieces_entries(table):
+    """A pieces table's (id, lead, tail) entries and its class bytes."""
+    n, ne = struct.unpack_from("<II", table, 4)
+    return [struct.unpack_from("<III", table, 12 + 12 * e) for e in range(ne)], table[12 + 12 * ne:]
+
+
+class Pieces(unittest.TestCase):
+    """(12/07) a character written in pieces: 你 as [E4 BD] + [A0], each saying nothing by itself"""
+
+    def test_split_and_shape(self):
+        b = bytes
+        self.assertEqual(G.piece_split(b([0xE4, 0xBD])), (b"", b"", b([0xE4, 0xBD])))
+        self.assertEqual(G.piece_split(b([0xA0])), (b([0xA0]), b"", b""))
+        self.assertEqual(G.piece_split(b([0xA0, 0xE5])), (b([0xA0]), b"", b([0xE5])))
+        self.assertEqual(G.piece_split(b"a" + b([0xE4])), (b"", b"a", b([0xE4])))
+        self.assertEqual(G.piece_split(NI.encode()), (b"", NI.encode(), b""))
+        self.assertEqual(G.piece_split("\U0001f600".encode()), (b"", "\U0001f600".encode(), b""))
+        self.assertEqual(G.piece_split("\U0001f600".encode()[:3]), (b"", b"", "\U0001f600".encode()[:3]))
+        self.assertEqual(G.piece_split(b([0x80] * 5)), (b([0x80] * 5), b"", b""))
+        self.assertEqual(G.piece_split(b([0xC0])), (b"", b([0xC0]), b""))                 # begins nothing: not UTF-8 at all
+        self.assertEqual(G.piece_split(NI.encode() + b([0x80])), (b"", NI.encode() + b([0x80]), b""))   # a stray byte after 你
+        # the engine's shapes (logit_bias.hpp: kPieceCount 7, kPieceRest 8)
+        self.assertEqual(G.piece_shape(b([0xE4, 0xBD])), (0, 2 | 0xE4 << 8 | 0xBD << 16))
+        self.assertEqual(G.piece_shape(b([0xA0])), (1 | 0xA0 << 8, 0))
+        self.assertEqual(G.piece_shape(b([0xA0, 0xE5])), (1 | 8 | 0xA0 << 8, 1 | 0xE5 << 8))
+        self.assertEqual(G.piece_shape(b([0xBD, 0xA0])), (2 | 0xBD << 8 | 0xA0 << 16, 0))
+        self.assertEqual(G.piece_shape(b([0x80, 0x81, 0x82, 0x83])), (4 | 0x80 << 8 | 0x81 << 16 | 0x82 << 24, 0))
+        self.assertEqual(G.piece_shape("\U0001f600".encode()[:3]), (0, 3 | 0xF0 << 8 | 0x9F << 16 | 0x98 << 24))
+        for whole in [b"hello", NI.encode(), b([0xC0]), b""]:
+            self.assertEqual(G.piece_shape(whole), (0, 0), whole)
+
+    def test_end_class(self):
+        b = bytes
+        self.assertEqual(G.end_class(GA.encode()[:2]), KO)              # EA B0: hangul alone follows (a dead start for ja)
+        self.assertEqual(G.end_class(b([0xE3, 0x81])), JA)               # U+3040..U+307F: hiragana alone
+        self.assertEqual(G.end_class(b([0xE3, 0x82])), G.NONE)           # U+3080..U+30BF holds the double hyphen, which says nothing
+        self.assertEqual(G.end_class(b([0xE4, 0xBD])), G.NONE)           # 你 何 使 - and ideographs in none of the four sets
+        for start in [[0xE4], [0xEA], [0xC3], [0xF0], [0xF0, 0xA0], [0xE0, 0x80], [0xED, 0xA0], [0xF4, 0x90]]:
+            self.assertEqual(G.end_class(b(start)), G.NONE, start)       # (an overlong start, a surrogate, past U+10FFFF: nothing finishes them)
+
+    def test_table(self):
+        b = bytes
+        ga = GA.encode()
+        tok = FakeTokenizer([ga[:2], b"a" + ga[:2], b([0xE3, 0x81]), b([0xE4, 0xBD]), b([0xA0]), b([0xBD, 0xA0]) + NI.encode(),
+                             b([0xE0, 0x80]), b([0xC0]), b([0xA0]) + GUO_S.encode() + ga[:2]])
+        # the dead starts take the class of what they can become; a token's whole characters count after the bytes it begins
+        # with; a start every guard keeps something of, and a byte that is no UTF-8, say nothing; 国 then a hangul start: no class
+        self.assertEqual(list(G.token_classes(tok)), [KO, KO, JA, G.NONE, G.NONE, HANS | HANT, G.NONE, G.NONE, 0])
+
+    def test_pieces_table(self):
+        ga = GA.encode()
+        tok = FakeTokenizer([b"hello", NI.encode()[:2], NI.encode()[2:], ga[:2], bytes([0xA0, 0xE5]), NI.encode()])
+        table = G.token_pieces(tok)
+        self.assertEqual(table[:4], b"SGP1")
+        self.assertEqual(struct.unpack_from("<II", table, 4), (6, 4))
+        self.assertEqual(len(table), 12 + 12 * 4 + 65536)
+        entries, cls = pieces_entries(table)
+        self.assertEqual(entries, [(1, 0, 2 | 0xE4 << 8 | 0xBD << 16), (2, 1 | 0xA0 << 8, 0), (3, 0, 2 | 0xEA << 8 | 0xB0 << 16),
+                                   (4, 1 | 8 | 0xA0 << 8, 1 | 0xE5 << 8)])
+        for ch in [NI, GUO_S, ZHE_S, HAN_KO, GA, HIRAGANA_NO, "a", "ー", BOPOMOFO, "é", "剝"]:
+            self.assertEqual(cls[ord(ch)], G.char_class(ch), ascii(ch))
+        self.assertEqual(cls[0xD800], G.NONE)
+
+    def test_file(self):
+        tok = FakeTokenizer([b"hello", NI.encode()[:2], NI.encode()[2:]])
+        saved = G._pieces_memo
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                path = G.write_token_pieces(tok, d)
+                self.assertTrue(path.name.startswith("strata-token-pieces-"))
+                self.assertEqual(path.read_bytes(), G.token_pieces(tok))
+                stamp = path.stat().st_mtime_ns
+                self.assertEqual(G.write_token_pieces(tok, d), path)    # the same table again: nothing is written
+                self.assertEqual(path.stat().st_mtime_ns, stamp)
+                self.assertEqual([p.name for p in Path(d).iterdir()], [path.name])
+                self.assertIsNone(G.write_token_pieces(FakeTokenizer([b"a", NI.encode()]), d))   # no piece in this vocabulary
+        finally:
+            G._pieces_memo = saved
+
+    def test_engine_args(self):
+        tok = fake_vocab()                                               # (这 cut in two: it has pieces)
+        with tempfile.TemporaryDirectory() as d:
+            classes = Path(d, "classes.bin")
+            saved, saved_memo, saved_marks = tempfile.tempdir, G._pieces_memo, G._marks_memo
+            tempfile.tempdir = d
+            try:
+                st = G.Settings("auto", 3.0, 32, 3)
+                args = G.engine_args(classes, tok, st, lambda text: text == b"--token-pieces")
+                self.assertEqual(args[:3], ["--token-classes", str(classes), "--token-pieces"])
+                self.assertEqual(Path(args[3]).read_bytes(), G.token_pieces(tok))
+                self.assertEqual(G.engine_args(classes, tok, st, lambda text: False), ["--token-classes", str(classes)])   # an older engine
+                self.assertEqual(G.engine_args(classes, FakeTokenizer([b"a", NI.encode()]), st, lambda text: True),
+                                 ["--token-classes", str(classes)])     # no piece in this vocabulary: nothing to do
+                st3 = G.Settings("auto", 3.0, 32, 3, 3.0)                # with the word guard: both tables
+                both = G.engine_args(classes, word_vocab_with_pieces(), st3, lambda text: True)
+                self.assertEqual([a for a in both if a.startswith("--")], ["--token-classes", "--token-pieces", "--token-marks"])
+            finally:
+                tempfile.tempdir, G._pieces_memo, G._marks_memo = saved, saved_memo, saved_marks
+
+    @unittest.skipUnless(os.environ.get("STRATA_TEST_TOKENIZER_DIRS"), "STRATA_TEST_TOKENIZER_DIRS names no tokenizer folder")
+    def test_real_vocabularies(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+        import strata_tokenizer as ST
+        for folder in os.environ["STRATA_TEST_TOKENIZER_DIRS"].split(os.pathsep):
+            with self.subTest(folder=folder):
+                vocab = json.loads(Path(folder, "vocab.json").read_text(encoding="utf-8"))
+                tokens = [None] * len(vocab)
+                for text, i in vocab.items():
+                    tokens[i] = text
+                cfg = json.loads(Path(folder, "tokenizer.json").read_text(encoding="utf-8"))
+                tok = ST.Tokenizer(tokens, Path(folder, "merges.txt").read_text(encoding="utf-8").split("\n"),
+                                   json.loads(Path(folder, "token_type.json").read_text()), cfg.get("pre") or "qwen35", cfg.get("special_ids") or None)
+                table = G.token_pieces(tok)
+                self.assertEqual(struct.unpack_from("<I", table, 4)[0], len(tokens))
+                entries, cls = pieces_entries(table)
+                self.assertGreater(len(entries), 100)
+                for i, lead, tail in entries:                            # each entry is the token's own shape
+                    self.assertEqual((lead, tail), G.piece_shape(bytes(tok.token_bytes(i))), i)
+                self.assertEqual(cls[ord(NI)], HANS | HANT)
+                classes = G.token_classes(tok)
+                dead = [i for i, lead, tail in entries if tail and G.end_class(G.piece_split(bytes(tok.token_bytes(i)))[2]) == KO]
+                self.assertGreater(len(dead), 100)                       # the starts only hangul can follow: lowered under ja
+                self.assertTrue(all(classes[i] != G.NONE and not classes[i] & JA for i in dead))
+
+
+def word_vocab_with_pieces():
+    """Word tokens and CJK ends (the word guard's table has something to do) and 你 cut in two (the pieces table too)."""
+    class WithPieces(FakeWordTokenizer):
+        def __init__(self, pieces):
+            FakeTokenizer.__init__(self, pieces)
+            self.ids = {}
+            for i, p in enumerate(self.tokens):
+                try:
+                    self.ids[p.decode("utf-8")] = i
+                except UnicodeDecodeError:                               # a piece: no text of its own to encode
+                    pass
+    return WithPieces([b"git", b" git", b"foo", HIRAGANA_NO.encode(), "と".encode(), b" ", b"(", b"\n", NI.encode()[:2], NI.encode()[2:]])
 
 
 def user(text):

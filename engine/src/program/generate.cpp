@@ -1988,6 +1988,11 @@ struct Options {
     /// QuantLab (12/07) --token-marks FILE: one byte per token id, what a request's wguard= key reads beside its guard=
     /// key (the word guard, core/logit_bias.hpp).  Empty, or without --token-classes: no word guard, and INFO has no wguard=1.
     std::string token_marks;
+    /// QuantLab (12/07) --token-pieces FILE: the UTF-8 shape of the tokens that hold a piece of a character, and the class of
+    /// every code point of U+0000..U+FFFF (the script guard's UTF-8 pieces, core/logit_bias.hpp): a guarded row that follows an
+    /// unfinished character lowers the tokens that would finish it outside the classes asked for.  Empty, or without
+    /// --token-classes: those rows read what they read before, and INFO has no gpieces=1.
+    std::string token_pieces;
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
     std::string draft, draft_model;
@@ -2167,6 +2172,9 @@ void usage() {
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
                  "  --token-classes FILE  --serve: the script guard's token classes, one byte per token id (the server\n"
                  "                       writes it); a request's guard= key reads it.  STRATA_SCRIPT_GUARD=0: no guard\n"
+                 "  --token-pieces FILE   --serve, with --token-classes: the tokens that hold a piece of a character (the\n"
+                 "                       server writes it); a guarded row after an unfinished character lowers what would\n"
+                 "                       finish it outside the classes asked for\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = the MTP layer is not loaded at all, DFlash2 is the only drafter and a DFlash2 that cannot start is an error;\n"
@@ -5108,6 +5116,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
         else if (a == "--token-classes") o.token_classes = next("--token-classes");   // QuantLab (12/06): the script guard
         else if (a == "--token-marks") o.token_marks = next("--token-marks");   // QuantLab (12/07): the word guard
+        else if (a == "--token-pieces") o.token_pieces = next("--token-pieces");   // QuantLab (12/07): the script guard's UTF-8 pieces
         else if (a == "--draft") {
             o.draft = next("--draft");
             if (o.draft == "auto") { o.draft = "dflash2"; o.draft_auto = true; }
@@ -18895,6 +18904,27 @@ int main(int argc, char** argv) {
             }
         }
         const bool word_cap = !guard_marks.empty();
+        // QuantLab (12/07) THE SCRIPT GUARD'S UTF-8 PIECES (core/logit_bias.hpp, GuardPieces): a character the guard lowers can be written
+        // in pieces - 你 as [E4 BD] + [A0], pieces that say nothing alone (0xFF).  --token-pieces (the server writes it beside the
+        // classes) gives every token's UTF-8 shape, and a guarded row that follows an unfinished character lowers the tokens that
+        // would finish it as a character the guard lowers: the solo window's rows from set_piece_rows (before every window), the
+        // batch slots' in the verifier (set_guard_pieces).  INFO says gpieces=1.  A file that cannot be read, or a device that
+        // gives no room for one window's entries (a few KiB), is said once and the guard goes on without the pieces.
+        strata::core::GuardPieces guard_pieces;
+        if (guard_cap && !o.token_pieces.empty()) {
+            std::string gerr;
+            if (!strata::core::load_token_pieces(o.token_pieces, (int) n_vocab, guard_pieces, gerr) || !ver.set_guard_pieces(&guard_pieces, gerr)) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata serve: --token-pieces: %s: the script guard goes on without its UTF-8 pieces\n", gerr.c_str());
+                guard_pieces = strata::core::GuardPieces{};
+            } else {
+                std::fprintf(stderr, "strata serve: the script guard's UTF-8 pieces: %zu tokens begin with a piece of a character; a guarded "
+                                     "row after an unfinished character lowers the ones that would finish it outside the classes asked for\n",
+                             guard_pieces.cont.size());
+            }
+        }
+        const bool pieces_cap = guard_pieces.on();
+        std::vector<int32_t> piece_idx;   // a solo window's lowered entries (guard_piece_rows), kept between windows for its room
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
             size_t free_b = 0, total_b = 0;
@@ -18944,8 +18974,9 @@ int main(int argc, char** argv) {
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                        " batch_groups=" + std::to_string(o.batch_groups) +
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
-                        // QuantLab (12/06): a request's guard= key is read (the script guard); 12/07: and its wguard= key
-                        guard_cap ? (word_cap ? " guard=1 wguard=1" : " guard=1") : "");
+                        // QuantLab (12/06): a request's guard= key is read (the script guard); 12/07: and its wguard= key, and the
+                        // guard lowers the UTF-8 pieces too (gpieces=1)
+                        guard_cap ? (std::string(" guard=1") + (word_cap ? " wguard=1" : "") + (pieces_cap ? " gpieces=1" : "")).c_str() : "");
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
                 M.engine("version", STRATA_VERSION);
@@ -22720,8 +22751,9 @@ int main(int argc, char** argv) {
                         sl.pen_n = slot_pen ? std::min(rd_sp.penalty_last_n, kPenaltyWindowCap) : 0;
                         sl.reply0 = (int64_t) strata::kernels::penalty_window_from((size_t) (n - 1), rd_pen_prompt);
                         if (req_pen_from >= 0 && !rd_pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);
-                        // QuantLab (12/06) the script guard's window: the reply alone, from the last prompt token
-                        sl.guard_n = req_guard_on && req_guard.release > 0 ? req_guard.window : 0;
+                        // QuantLab (12/06) the script guard's window: the reply alone, from the last prompt token.  (12/07: at least its last
+                        // 4 tokens with the UTF-8 pieces - what an unfinished character needs - whatever the release asks)
+                        sl.guard_n = req_guard_on ? std::max(req_guard.release > 0 ? req_guard.window : 0, pieces_cap ? 4 : 0) : 0;
                         sl.guard0 = req_pen_from >= 0 ? std::min<int64_t>(n - 1, req_pen_from) : n - 1;
                     }
                     // the turn boundary the read checkpoints (the last <|im_start|> past where it starts, as the prompt
@@ -25151,6 +25183,7 @@ int main(int argc, char** argv) {
             if (!req_word_on && !ver.set_logit_bias_alt2(no_bias, err)) err.clear();
             ver.set_bias_alt_rows(0);
             ver.set_bias_alt2_rows(0);
+            ver.set_piece_rows(-1, 0, {}, 0.0f);   // QuantLab (12/07) the guard's UTF-8 pieces: none until a window of this request sets them
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
@@ -26880,9 +26913,17 @@ int main(int argc, char** argv) {
                 if (req_guard_on) {
                     const size_t gfrom = std::min(guard_gen0, consumed.size());
                     const int gskip = (int) std::min<size_t>(guard_gen0 - gfrom, (size_t) (T - 1));   // a merged first window's prompt rows
-                    ver.set_bias_alt_rows(strata::core::guard_release_rows(guard_cls.data(), (int) n_vocab, req_guard, consumed.data() + gfrom,
-                                                                          (int64_t) (consumed.size() - gfrom), window.data() + gskip, T - gskip)
-                                          << gskip);
+                    const uint32_t grel = strata::core::guard_release_rows(guard_cls.data(), (int) n_vocab, req_guard, consumed.data() + gfrom,
+                                                                           (int64_t) (consumed.size() - gfrom), window.data() + gskip, T - gskip);
+                    ver.set_bias_alt_rows(grel << gskip);
+                    // QuantLab (12/07) the guard's UTF-8 pieces: the rows (not released) that follow an unfinished character - over the
+                    // same tails - with what each lowers (guard_piece_rows); the verifier lowers them for this window alone
+                    if (pieces_cap) {
+                        piece_idx.clear();
+                        strata::core::guard_piece_rows(guard_pieces, guard_cls.data(), (int) n_vocab, req_guard, consumed.data() + gfrom,
+                                                       (int64_t) (consumed.size() - gfrom), window.data() + gskip, T - gskip, grel, gskip, piece_idx);
+                        ver.set_piece_rows(p, T, piece_idx, req_guard.bias);
+                    }
                     // QuantLab (12/07) the word guard: this window's lowered rows (they read req_gwbias unless released) -
                     // the rows whose fed token ends CJK text, or is punctuation alone right after such a token (word_guard_rows)
                     if (req_word_on)
@@ -27951,8 +27992,9 @@ int main(int argc, char** argv) {
                         sl.pen_n = slot_pen ? std::min(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;
                         sl.reply0 = (int64_t) strata::kernels::penalty_window_from(live.size() > 0 ? live.size() - 1 : 0, pen_prompt);
                         if (req_pen_from >= 0 && !pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);   // a continued request (prompt + what it generated): the reply began earlier
-                        // QuantLab (12/06) the script guard's window: the reply alone, from the last prompt token
-                        sl.guard_n = req_guard_on && req_guard.release > 0 ? req_guard.window : 0;
+                        // QuantLab (12/06) the script guard's window: the reply alone, from the last prompt token (12/07: at least 4 tokens
+                        // with the UTF-8 pieces, as above)
+                        sl.guard_n = req_guard_on ? std::max(req_guard.release > 0 ? req_guard.window : 0, pieces_cap ? 4 : 0) : 0;
                         sl.guard0 = live.size() > 0 ? (int64_t) live.size() - 1 : 0;
                         if (req_pen_from >= 0) sl.guard0 = std::min<int64_t>(sl.guard0, req_pen_from);
                     }

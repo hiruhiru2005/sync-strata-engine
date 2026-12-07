@@ -1074,6 +1074,8 @@ Verifier::~Verifier() {
     for (float* b : slot_alt_dev_) if (b) cudaFree(b);
     for (float* b : bias_spare_) if (b) cudaFree(b);   // QuantLab (12/07): reserve_logit_bias
     if (slot_hist_d_) cudaFree(slot_hist_d_);
+    if (piece_idx_dev_) cudaFree(piece_idx_dev_);     // QuantLab (12/07): the script guard's UTF-8 pieces
+    if (piece_save_dev_) cudaFree(piece_save_dev_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (pf_cs_) { cudaStreamSynchronize(pf_cs_); cudaStreamDestroy(pf_cs_); }   // QuantLab (11/13) STRATA_QL_PREFETCH
@@ -1326,6 +1328,67 @@ void Verifier::bias_give(float* p) {
     if (p == nullptr) return;
     if (bias_keep_) bias_spare_.push_back(p);
     else cudaFree(p);
+}
+
+// QuantLab (12/07) the script guard's UTF-8 pieces: the table, and the room one lowering takes (verify.hpp, set_guard_pieces)
+bool Verifier::set_guard_pieces(const strata::core::GuardPieces* pieces, std::string& err) {
+    if (next_ && !next_->set_guard_pieces(pieces, err)) return false;
+    if (le_ >= 0 && le_ < g_->n_layers) return true;   // (as set_logit_bias: the last stage samples)
+    const OnDevice on_device(device_);
+    if (piece_idx_dev_ != nullptr) cudaFree(piece_idx_dev_);
+    if (piece_save_dev_ != nullptr) cudaFree(piece_save_dev_);
+    piece_idx_dev_ = nullptr;
+    piece_save_dev_ = nullptr;
+    piece_cap_ = 0;
+    gpieces_ = nullptr;
+    if (pieces == nullptr || !pieces->on() || pieces->cont.empty()) return true;
+    // a solo window lowers at most its rows times the tokens that begin with a piece (each row lowers each at most once), a batch row those
+    // (the most rows any window can have: max_t_ is this init's, and kVerifyMaxT * 163 entries are some 20 KiB)
+    const size_t cap = (size_t) std::max({max_t_, strata::kernels::kVerifyMaxT, 1}) * pieces->cont.size();
+    int32_t* di = nullptr;
+    float* ds = nullptr;
+    const bool ok_i = cudaMalloc((void**) &di, cap * sizeof(int32_t)) == cudaSuccess;
+    const bool ok_s = ok_i && cudaMalloc((void**) &ds, cap * sizeof(float)) == cudaSuccess;
+    if (!ok_s) {
+        (void) cudaGetLastError();
+        if (ok_i) cudaFree(di);
+        err = "the device gave no room for the script guard's UTF-8 pieces";
+        return false;
+    }
+    piece_idx_dev_ = di;
+    piece_save_dev_ = ds;
+    piece_cap_ = cap;
+    gpieces_ = pieces;
+    return true;
+}
+
+int Verifier::piece_lower(float* logits, const int32_t* ids, size_t n, float bias) {
+#if defined(STRATA_GPU_METAL)
+    (void) logits; (void) ids; (void) n; (void) bias;
+    return 0;   // (no script guard on Metal: --token-classes is not read there)
+#else
+    if (n == 0 || piece_idx_dev_ == nullptr) return 0;
+    if (n > piece_cap_) {   // (cannot be: a window holds at most max_t rows)
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "strata: the script guard's UTF-8 pieces: %zu entries, room for %zu: lowered none\n", n, piece_cap_);
+        said = true;
+        return 0;
+    }
+    if (cudaMemcpyAsync(piece_idx_dev_, ids, n * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    strata::kernels::logits_lower_at(logits, piece_idx_dev_, (int) n, bias, piece_save_dev_, cs_);
+    return (int) n;
+#endif
+}
+
+void Verifier::piece_restore(float* logits, int n) {
+#if defined(STRATA_GPU_METAL)
+    (void) logits; (void) n;
+#else
+    if (n > 0) strata::kernels::logits_restore_at(logits, piece_idx_dev_, n, piece_save_dev_, cs_);
+#endif
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
@@ -5230,6 +5293,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         sp.counter = (uint64_t) pos0;
         sp.bias_alt_rows = bias_alt_rows_;   // QuantLab (12/06) the script guard: this window's released rows (0 = none)
         sp.bias_alt2_rows = sp.logit_bias_alt2 != nullptr ? bias_alt2_rows_ : 0;   // QuantLab (12/07) the word guard: its lowered rows
+        // QuantLab (12/07) the script guard's UTF-8 pieces: this window's rows after an unfinished character lower what would finish it
+        // outside the classes asked for (set_piece_rows), and have their logits back once the head has sampled (piece_restore below)
+        const int n_piece = !piece_idx_.empty() && piece_pos0_ == pos0 && piece_T_ == T
+                                ? piece_lower(head_logits_, piece_idx_.data(), piece_idx_.size(), piece_bias_) : 0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
         if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
@@ -5256,12 +5323,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         spec_q_ = nullptr;
         spec_nq_ = 0;
         if (measure && !judged) {
+            piece_restore(head_logits_, n_piece);
             (void) cudaStreamSynchronize(cs_);
             err = "verify: proposal sampler unavailable or allocation/copy/launch failed";
             return false;
         }
         if (judged) ++spec_windows;
         else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        piece_restore(head_logits_, n_piece);   // QuantLab (12/07): the logits as they were (the logprobs, STRATA_LOGITS_DUMP)
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
@@ -7180,12 +7249,20 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
                             std::string& err) {
     constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
     sp = slot_sp_[(size_t) last_rows_[t]];
+    piece_row_ids_.clear();   // QuantLab (12/07) the script guard's UTF-8 pieces: what this row lowers (sample_rows)
     // QuantLab (12/06) the script guard: a released row reads the slot's own bias (maybe none) in place of the guarded array - guard_release_rows'
     // rule for a solo window, over the slot's reply tail and its rows of this window (core/logit_bias.hpp)
-    if (const size_t gs = (size_t) last_rows_[t]; gs < slot_guard_.size() && slot_guard_[gs].on() && sp.logit_bias != nullptr &&
-        strata::core::guard_release_slot_row(slot_gcls_, (int) n_vocab_, slot_guard_[gs], last_rows_, last_tokens_, t, slot_gtail_[gs].data(),
-                                             (int64_t) slot_gtail_[gs].size(), slot_gskip_[gs]))
-        sp.logit_bias = slot_alt_dev_[gs];
+    if (const size_t gs = (size_t) last_rows_[t]; gs < slot_guard_.size() && slot_guard_[gs].on() && sp.logit_bias != nullptr) {
+        if (strata::core::guard_release_slot_row(slot_gcls_, (int) n_vocab_, slot_guard_[gs], last_rows_, last_tokens_, t, slot_gtail_[gs].data(),
+                                                 (int64_t) slot_gtail_[gs].size(), slot_gskip_[gs]))
+            sp.logit_bias = slot_alt_dev_[gs];
+        else if (gpieces_ != nullptr) {   // QuantLab (12/07) a guarded row after an unfinished character: guard_piece_rows' rule for a solo window
+            const uint32_t pend = strata::core::guard_piece_slot_row(*gpieces_, last_rows_, last_tokens_, t, slot_gtail_[gs].data(),
+                                                                     (int64_t) slot_gtail_[gs].size(), slot_gskip_[gs]);
+            if (pend != 0) strata::core::piece_lowered(*gpieces_, slot_gcls_, (int) n_vocab_, slot_guard_[gs], pend, piece_row_ids_);
+            piece_row_bias_ = slot_guard_[gs].bias;
+        }
+    }
     const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
     const bool bias = sp.logit_bias != nullptr;
     hist = nullptr;
@@ -7234,7 +7311,10 @@ bool Verifier::sample_rows(int S, std::string& err) {
         if (r < 0) return false;
         if (r == 0) continue;
         ensure_full_logits(S, false);
-        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
+        float* const row = head_logits_ + (size_t) t * (size_t) n_vocab_;
+        const int n_piece = piece_lower(row, piece_row_ids_.data(), piece_row_ids_.size(), piece_row_bias_);   // QuantLab (12/07): slot_row_draw's
+        strata::kernels::sample_tokens(row, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
+        piece_restore(row, n_piece);
         any = true;
     }
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }

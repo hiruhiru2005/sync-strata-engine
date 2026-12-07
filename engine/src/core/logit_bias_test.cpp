@@ -297,5 +297,175 @@ int main() {
             }
         }
     }
-    std::puts("logit_bias_test: passed, including 103215 bans and the script guard (and the word guard, its kept words too)");
+    // ---- QuantLab (12/07) the script guard's UTF-8 pieces ----
+    {
+        // A table of 12 tokens: 0 "a", 1 [E4 BD], 2 [A0], 3 [95], 4 [E4], 5 [BD], 6 [BD A0], 7 [A0 E5], 8 [EA B0], 9 [80], 10 [B0],
+        // 11 [EA].  你 = E4 BD A0 (hans|hant), 何 = E4 BD 95 (every class), U+AC00..U+AC3F (EA B0 xx) hangul (ko); the rest says nothing.
+        auto lead = [](std::initializer_list<uint32_t> b, bool rest) {
+            uint32_t v = (uint32_t) b.size() | (rest ? strata::core::kPieceRest : 0u);
+            int k = 1;
+            for (const uint32_t x : b) v |= x << (8 * k++);
+            return v;
+        };
+        auto tail = [](std::initializer_list<uint32_t> b) {
+            uint32_t v = (uint32_t) b.size();
+            int k = 1;
+            for (const uint32_t x : b) v |= x << (8 * k++);
+            return v;
+        };
+        struct E { uint32_t id, lead, tail; };
+        const std::vector<E> entries = {
+            {1, 0, tail({0xE4, 0xBD})}, {2, lead({0xA0}, false), 0}, {3, lead({0x95}, false), 0}, {4, 0, tail({0xE4})},
+            {5, lead({0xBD}, false), 0}, {6, lead({0xBD, 0xA0}, false), 0}, {7, lead({0xA0}, true), tail({0xE5})},
+            {8, 0, tail({0xEA, 0xB0})}, {9, lead({0x80}, false), 0}, {10, lead({0xB0}, false), 0}, {11, 0, tail({0xEA})}};
+        std::vector<uint8_t> cps(65536, 0xFF);
+        cps[0x4F60] = 0x06;
+        cps[0x4F55] = 0x0F;
+        for (int c = 0xAC00; c <= 0xAC3F; ++c) cps[(size_t) c] = 0x08;
+        auto write_table = [&](const std::string& path, uint32_t vocab, const std::vector<E>& es, size_t cut, const char* magic) {
+            std::vector<uint8_t> b(magic, magic + 4);
+            auto put = [&b](uint32_t v) { for (int k = 0; k < 4; ++k) b.push_back((uint8_t) (v >> (8 * k))); };
+            put(vocab);
+            put((uint32_t) es.size());
+            for (const E& e : es) { put(e.id); put(e.lead); put(e.tail); }
+            b.insert(b.end(), cps.begin(), cps.end() - (std::ptrdiff_t) cut);
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            check(f != nullptr && std::fwrite(b.data(), 1, b.size(), f) == b.size());
+            std::fclose(f);
+        };
+        const std::string dir = std::filesystem::temp_directory_path().string();
+        const std::string good = dir + "/strata-logit-bias-test-pieces.bin", bad = dir + "/strata-logit-bias-test-pieces-bad.bin";
+        write_table(good, 12, entries, 0, "SGP1");
+        strata::core::GuardPieces P;
+        check(strata::core::load_token_pieces(good, 12, P, err));
+        check(P.on() && P.cont.size() == 7 && P.lead[2] == lead({0xA0}, false) && P.tail[1] == tail({0xE4, 0xBD}));
+        check(P.or2[((0xEA & 0x0F) << 6) | (0xB0 & 0x3F)] == 0x08 && P.or2[((0xE4 & 0x0F) << 6) | (0xBD & 0x3F)] == 0xFF);
+        // what a file must be
+        strata::core::GuardPieces Q;
+        check(!strata::core::load_token_pieces(good, 13, Q, err) && !Q.on());                 // another vocabulary
+        write_table(bad, 12, entries, 1, "SGP1");
+        check(!strata::core::load_token_pieces(bad, 12, Q, err));                             // a class short
+        write_table(bad, 12, entries, 0, "SGP2");
+        check(!strata::core::load_token_pieces(bad, 12, Q, err));                             // another format
+        std::vector<E> twice = entries;
+        twice.push_back({2, lead({0xA0}, false), 0});
+        write_table(bad, 12, twice, 0, "SGP1");
+        check(!strata::core::load_token_pieces(bad, 12, Q, err));                             // an id twice
+        // id 3's entry made wrong: not a continuation byte, not a lead byte, a whole character, an id past the table, nothing, a stray bit
+        for (const E& wrong : {E{3, lead({0x41}, false), 0}, E{3, 0, tail({0x41})}, E{3, 0, tail({0xE4, 0xBD, 0xA0})}, E{12, 0, tail({0xE4})},
+                               E{3, 0, 0}, E{3, 0x10u | lead({0x95}, false), 0}}) {
+            std::vector<E> es = entries;
+            es[2] = wrong;
+            write_table(bad, 12, es, 0, "SGP1");
+            check(!strata::core::load_token_pieces(bad, 12, Q, err));
+        }
+        std::remove(bad.c_str());
+        std::remove(good.c_str());
+        check(!strata::core::load_token_pieces(bad, 12, Q, err));                             // no file
+        // the unfinished character
+        const uint32_t E4BD = tail({0xE4, 0xBD}), E4 = tail({0xE4}), E5 = tail({0xE5}), EAB0 = tail({0xEA, 0xB0}), EA = tail({0xEA});
+        check(strata::core::piece_next(P, 0, 1) == E4BD && strata::core::piece_next(P, E4BD, 2) == 0 && strata::core::piece_next(P, E4BD, 7) == E5);
+        check(strata::core::piece_next(P, E4, 5) == E4BD && strata::core::piece_next(P, E4, 6) == 0 && strata::core::piece_next(P, E4, 7) == E5);
+        check(strata::core::piece_next(P, 0, 2) == 0 && strata::core::piece_next(P, E4BD, 0) == 0 && strata::core::piece_next(P, E4BD, 4) == E4);
+        check(strata::core::piece_next(P, E4BD, -1) == 0 && strata::core::piece_next(P, E4BD, 12) == 0);
+        const int32_t s1[] = {0, 1}, s2[] = {0, 1, 2}, s3[] = {4, 5}, s4[] = {2}, s5[] = {1, 7}, s6[] = {11, 10}, s7[] = {4, 5, 5, 5, 5};
+        check(strata::core::piece_pending(P, s1, 2) == E4BD && strata::core::piece_pending(P, s2, 3) == 0 && strata::core::piece_pending(P, s3, 2) == E4BD);
+        check(strata::core::piece_pending(P, s4, 1) == 0 && strata::core::piece_pending(P, s5, 2) == E5 && strata::core::piece_pending(P, s6, 2) == EAB0);
+        check(strata::core::piece_pending(P, s7, 5) == 0 && strata::core::piece_pending(P, s7, 3) == 0 && strata::core::piece_pending(P, nullptr, 0) == 0);
+        // what a row lowers: keep the reply in ja (class 1)
+        strata::core::ScriptGuard ja;
+        check(strata::core::parse_script_guard("1:0:3:32:3", ja, err));
+        std::vector<int32_t> low;
+        strata::core::piece_lowered(P, nullptr, 12, ja, E4BD, low);
+        check((low == std::vector<int32_t>{2, 7}));          // A0 finishes 你 (also with E5 after it); 95 finishes 何, BD and 80 say nothing
+        strata::core::piece_lowered(P, nullptr, 12, ja, E4, low);
+        check((low == std::vector<int32_t>{6}));             // BD A0 finishes 你; BD alone can still become 何
+        strata::core::piece_lowered(P, nullptr, 12, ja, EA, low);
+        check((low == std::vector<int32_t>{10}));            // B0 leads only to hangul: a dead start
+        strata::core::piece_lowered(P, nullptr, 12, ja, EAB0, low);
+        check((low == std::vector<int32_t>{2, 3, 5, 6, 7, 9, 10}));   // every finish of EA B0 is hangul (U+AC00..U+AC3F)
+        strata::core::piece_lowered(P, nullptr, 12, ja, E5, low);
+        check(low.empty());                                  // nothing of E5 xx has a class here
+        strata::core::ScriptGuard ko, spared, off;
+        check(strata::core::parse_script_guard("8:0:3:32:3", ko, err) && strata::core::parse_script_guard("1:2:3:32:3", spared, err));
+        strata::core::piece_lowered(P, nullptr, 12, ko, EAB0, low);
+        check((low == std::vector<int32_t>{}));              // hangul kept
+        strata::core::piece_lowered(P, nullptr, 12, ko, E4BD, low);
+        check((low == std::vector<int32_t>{2, 7}));          // 你 is not ko
+        strata::core::piece_lowered(P, nullptr, 12, spared, E4BD, low);
+        check(low.empty());                                  // hans spared: 你 kept
+        strata::core::piece_lowered(P, nullptr, 12, off, E4BD, low);
+        check(low.empty());                                  // no guard
+        uint8_t tcls[12];
+        std::fill(tcls, tcls + 12, 0xFF);
+        tcls[7] = 0x02;                                      // the class table lowers token 7 already: not twice
+        strata::core::piece_lowered(P, tcls, 12, ja, E4BD, low);
+        check((low == std::vector<int32_t>{2}));
+        // a solo window: row t follows the tail then win[0..t]
+        const int32_t tl0[] = {0}, win[] = {1, 2, 4, 6, 11, 10};
+        std::vector<int32_t> idx;
+        check(strata::core::guard_piece_rows(P, nullptr, 12, ja, tl0, 1, win, 5, 0, 0, idx) == 4);
+        check((idx == std::vector<int32_t>{0 * 12 + 2, 0 * 12 + 7, 2 * 12 + 6, 4 * 12 + 10}));   // row 0 after E4 BD, row 2 after E4, row 4 after EA
+        idx.clear();
+        check(strata::core::guard_piece_rows(P, nullptr, 12, ja, tl0, 1, win, 5, 0x4u, 3, idx) == 3);   // row 2 released; rows from 3
+        check((idx == std::vector<int32_t>{3 * 12 + 2, 3 * 12 + 7, 7 * 12 + 10}));
+        idx.clear();
+        check(strata::core::guard_piece_rows(P, nullptr, 12, ja, tl0, 1, win, 6, 0, 0, idx) == 11);     // row 5 after EA B0: all 7
+        check(idx.size() == 11 && idx[4] == 5 * 12 + 2 && idx[10] == 5 * 12 + 10);
+        idx.clear();
+        const int32_t tl1[] = {0, 4};                        // the tail ends unfinished: row 0 (after BD) follows E4 BD
+        const int32_t win1[] = {5};
+        check(strata::core::guard_piece_rows(P, nullptr, 12, ja, tl1, 2, win1, 1, 0, 0, idx) == 2 && (idx == std::vector<int32_t>{2, 7}));
+        idx.clear();
+        check(strata::core::guard_piece_rows(P, nullptr, 12, off, tl0, 1, win, 6, 0, 0, idx) == 0 && idx.empty());
+        // drafting cannot change a row: the window at once = token by token
+        std::vector<int32_t> at_once, one_by_one;
+        strata::core::guard_piece_rows(P, nullptr, 12, ja, tl0, 1, win, 6, 0, 0, at_once);
+        std::vector<int32_t> hist(tl0, tl0 + 1);
+        for (int t = 0; t < 6; ++t) {
+            strata::core::guard_piece_rows(P, nullptr, 12, ja, hist.data(), (int64_t) hist.size(), win + t, 1, 0, t, one_by_one);
+            hist.push_back(win[t]);
+        }
+        check(at_once == one_by_one);
+        // a batch window: rows 0, 2 feed slot 0; rows 1, 3 feed slot 1
+        const int rows[] = {0, 1, 0, 1};
+        const int32_t toks[] = {1, 4, 2, 5};
+        check(strata::core::guard_piece_slot_row(P, rows, toks, 0, nullptr, 0) == E4BD);
+        check(strata::core::guard_piece_slot_row(P, rows, toks, 1, nullptr, 0) == E4);
+        check(strata::core::guard_piece_slot_row(P, rows, toks, 2, nullptr, 0) == 0);
+        check(strata::core::guard_piece_slot_row(P, rows, toks, 3, nullptr, 0) == E4BD);
+        check(strata::core::guard_piece_slot_row(P, rows, toks, 1, nullptr, 0, 1) == 0);    // slot 1's first row feeds its prompt
+        check(strata::core::guard_piece_slot_row(P, rows, toks, 3, nullptr, 0, 1) == 0);    // its reply begins with BD: stray
+        const int32_t stail[] = {4};
+        check(strata::core::guard_piece_slot_row(P, rows, toks, 2, stail, 1) == 0 && strata::core::guard_piece_slot_row(P, rows, toks, 0, stail, 1) == E4BD);
+        // A table the server wrote from a real tokenizer (script_guard.py, token_pieces): STRATA_TEST_TOKEN_PIECES names the files
+        // (';' between them), each with its vocabulary's size after a '@' (path@248320).  The route [E4 BD] + [A0] to 你 is lowered
+        // under a ja guard and the one to 何 ([E4 BD] + [95]) is not.
+        if (const char* e = std::getenv("STRATA_TEST_TOKEN_PIECES"); e != nullptr && *e != '\0') {
+            std::string all = e;
+            for (size_t at = 0; at <= all.size();) {
+                const size_t end = std::min(all.find(';', at), all.size());
+                const std::string item = all.substr(at, end - at);
+                at = end + 1;
+                if (item.empty()) continue;
+                const size_t sep = item.rfind('@');
+                check(sep != std::string::npos);
+                const std::string path = item.substr(0, sep);
+                const int vocab = std::atoi(item.c_str() + sep + 1);
+                strata::core::GuardPieces R;
+                check(strata::core::load_token_pieces(path, vocab, R, err));
+                int32_t a0 = -1, x95 = -1;
+                for (const int32_t id : R.cont) {
+                    if (R.lead[(size_t) id] == lead({0xA0}, false)) a0 = id;
+                    if (R.lead[(size_t) id] == lead({0x95}, false)) x95 = id;
+                }
+                check(a0 >= 0 && x95 >= 0 && R.cls[0x4F60] != 0xFF && (R.cls[0x4F60] & 1) == 0 && (R.cls[0x4F55] & 1) != 0);
+                strata::core::piece_lowered(R, nullptr, vocab, ja, E4BD, low);
+                check(std::find(low.begin(), low.end(), a0) != low.end() && std::find(low.begin(), low.end(), x95) == low.end());
+                std::printf("logit_bias_test: %s: %d tokens, %zu start with a piece; after E4 BD a ja guard lowers %zu of them\n", path.c_str(),
+                            vocab, R.cont.size(), low.size());
+            }
+        }
+    }
+    std::puts("logit_bias_test: passed, including 103215 bans and the script guard (and the word guard, its kept words too; and the UTF-8 pieces)");
 }

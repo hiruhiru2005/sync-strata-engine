@@ -269,6 +269,11 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 /// be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.
 inline constexpr int kNonfiniteBlocks = 16;
 void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
+/// QuantLab (12/07) the script guard's UTF-8 pieces (core/logit_bias.hpp): logits[idx[i]] -= bias for i < n, the value before
+/// kept in saved[i]; logits_restore_at writes saved[i] back - bit for bit what was there.  `idx` (device) holds no entry twice.
+/// CUDA and HIP; not graph-captured (the head's sampling outside the graph).
+void logits_lower_at(float* logits, const int32_t* idx, int n, float bias, float* saved, void* stream);
+void logits_restore_at(float* logits, const int32_t* idx, int n, const float* saved, void* stream);
 /// True where row_top_prob_split runs as its own kernel (CUDA; AMD keeps the one-block row_top_prob, so it calls
 /// that).  STRATA_MULTI_BLOCK_ARGMAX=0: off.
 bool multi_block_head_ops();

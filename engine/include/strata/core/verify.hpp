@@ -412,6 +412,26 @@ public:
         }
         if (next_) next_->set_slot_guard_tail(slot, tail, n, skip);
     }
+    /// QuantLab (12/07) THE SCRIPT GUARD'S UTF-8 PIECES (core/logit_bias.hpp, GuardPieces): the table a guarded row reads when it
+    /// follows an unfinished character - it lowers, by its guard's bias, the tokens that would finish it as a character the guard
+    /// lowers - and the device room the lowered entries of one window take (the most rows a window holds times the table's
+    /// piece tokens: an int32 and a float each, some 20 KiB), taken NOW, so that a request allocates nothing.  The batch slots' rows read the table here
+    /// (slot_row_draw); a solo window's entries come from set_piece_rows.  Null clears it.  false: the device gave no room -
+    /// the guard goes on without the pieces.  After init (and init_slots); the caller keeps `pieces` alive while it is set.
+    /// Reaches the last stage.
+    bool set_guard_pieces(const strata::core::GuardPieces* pieces, std::string& err);
+    /// The solo window at `pos0` of `T` rows lowers, by `bias`, its head's logits at `idx` (flat: row * n_vocab + token id;
+    /// guard_piece_rows) before it samples, and puts them back after: what the sampler reads is lowered, and what the logprobs
+    /// and STRATA_LOGITS_DUMP read after it is what was there.  Another window (another pos0 or T) lowers nothing, the same
+    /// window run again (STRATA_QL_WINDOW_REDO) the same.  Empty = none; the engine clears it when a request starts and sets
+    /// it before every window of a guarded request.  Reaches the last stage.
+    void set_piece_rows(int64_t pos0, int T, const std::vector<int32_t>& idx, float bias) {
+        piece_idx_.assign(idx.begin(), idx.end());
+        piece_pos0_ = pos0;
+        piece_T_ = T;
+        piece_bias_ = bias;
+        if (next_) next_->set_piece_rows(pos0, T, idx, bias);
+    }
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
@@ -613,6 +633,21 @@ private:
     void bias_give(float* p);                            ///< back to the spares when they are kept, else freed
     std::vector<std::vector<int32_t>> slot_gtail_;       ///< per slot: its reply tail for the guard's window
     std::vector<int> slot_gskip_;                        ///< per slot: its first rows of the next window that feed prompt tokens
+    // QuantLab (12/07) the script guard's UTF-8 pieces (set_guard_pieces / set_piece_rows)
+    const strata::core::GuardPieces* gpieces_ = nullptr; ///< the table (the engine's; null: none)
+    std::vector<int32_t> piece_idx_;                     ///< set_piece_rows: the solo window's lowered entries (flat)
+    int64_t piece_pos0_ = -1;                            ///< ... the window they are for
+    int piece_T_ = 0;
+    float piece_bias_ = 0.0f;
+    std::vector<int32_t> piece_row_ids_;                 ///< slot_row_draw: the token ids its batch row lowers (empty: none)
+    float piece_row_bias_ = 0.0f;
+    int32_t* piece_idx_dev_ = nullptr;                   ///< the device room: the entries one lowering takes...
+    float* piece_save_dev_ = nullptr;                    ///< ... and their logits before
+    size_t piece_cap_ = 0;                               ///< entries the room holds
+    /// Lowers `n` entries (`ids`, flat from `logits`) by `bias` on cs_, the logits before kept; returns n, or 0 when it
+    /// lowered nothing (no room, or the copy failed).  piece_restore puts them back.  CUDA / HIP.
+    int piece_lower(float* logits, const int32_t* ids, size_t n, float bias);
+    void piece_restore(float* logits, int n);
     int32_t* slot_hist_d_ = nullptr;                     ///< the penalty-history rows of the current batch window (device)
     size_t slot_hist_cap_ = 0;
     bool sample_rows(int S, std::string& err);
