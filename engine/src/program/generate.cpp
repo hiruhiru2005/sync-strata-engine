@@ -19416,10 +19416,11 @@ int main(int argc, char** argv) {
             std::string fl;
             for (int i = 0; i < o.mtp_rule.n; ++i) fl += (i ? "," : "") + std::to_string(o.mtp_rule.min_p[i]).substr(0, 4);
             std::fprintf(stderr, "strata serve: QuantLab MTP window formula: floors %s, product floor %.3f%s; start-up probe %s (warm %d, %d a size, "
-                                 "T 1 and %d, k_cal %.3f, theta in [%.2f, %.2f]); calibration log %s\n",
+                                 "T 1 and %d, k_cal %.3f%s, theta in [%.2f, %.2f]); calibration log %s\n",
                          fl.empty() ? "none" : fl.c_str(), o.mtp_rule.conf, spec_cost ? " (STRATA_SPEC_COST=1 rules instead)" : "",
-                         spec_probe.on ? "on" : "off", spec_probe.warm, spec_probe.per_size, spec_probe.S, spec_probe.k_cal, spec_probe.lo,
-                         spec_probe.hi, spec_calib_on ? "on" : "off");
+                         spec_probe.on ? "on" : "off", spec_probe.warm, spec_probe.per_size, spec_probe.S, spec_probe.k_cal,
+                         spec_probe.kcal_ignored ? " - STRATA_SPEC_AUTO_KCAL is not a positive number and is ignored" : "",
+                         spec_probe.lo, spec_probe.hi, spec_calib_on ? "on" : "off");
         }
         policy.set_sizes(lookup_size_mask(o));
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
@@ -26815,8 +26816,13 @@ int main(int argc, char** argv) {
                 bool probe_forced = false;
                 if (!win_forced && spec_probe.forcing() && use_mtp && !req_df2 && draft_on && !first_window && !merged && !from_sfx &&
                     chain_n == 0 && !gated_proposal && !mtp.prob() && !df2_prob_req) {
-                    const int sx = std::min(spec_probe.force_T(), std::min<int>(S_mtp, (int) drafts.size() + 1));
-                    if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; probe_forced = true; }
+                    // (audit 10) the widest window this request can run: S comes down to it before the first T = S time; a size the
+                    // window cannot run is not forced (cut, it would be thrown away) but counted, and the probe gives up after 2 N of them
+                    const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
+                    spec_probe.fit(cap);
+                    const int sx = spec_probe.force_T();
+                    if (sx > 0 && sx <= cap && p + sx <= o.max_context) { T = sx; win_forced = true; probe_forced = true; }
+                    else spec_probe.skip();
                 }
                 const int T_mtp = T;
                 T += chain_n;
@@ -27561,13 +27567,16 @@ int main(int argc, char** argv) {
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+                int probe_nd = 0;   // QuantLab (12/08, audit 10): the steps this draft call made, for the start-up probe's d (asked only while it measures)
+                const bool probe_draft = spec_probe.on && !spec_probe.done && !req_df2;
                 const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
                                      (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
-                                                                               nullptr, gated_proposal ? &generation : nullptr));
+                                                                               probe_draft ? &probe_nd : nullptr, gated_proposal ? &generation : nullptr));
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
+                    if (probe_draft && probe_nd > 0) spec_probe.add_draft(probe_nd, msd(tw2, tw3));   // (audit 10) d: one more draft step's time
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                     if (ql_swap_timing_on()) {   // QuantLab (11/23) STRATA_QL_SWAP_TIMING: this window's line
                         const DecSnap d = dec_snap();
@@ -27658,15 +27667,18 @@ int main(int argc, char** argv) {
                     if (spec_probe.done && !spec_probe_said) {
                         spec_probe_said = true;
                         if (spec_probe.ok)
-                            std::fprintf(stderr, "strata serve: QuantLab spec probe: C1_ms %.3f C%d_ms %.3f dC_ms %.3f r %.4f k_cal %.3f derived_theta %.4f "
-                                                 "(%d windows of each size after %d warm; the product floor from the next request on%s)\n",
-                                         spec_probe.C1, spec_probe.S, spec_probe.CS, spec_probe.dC, spec_probe.r, spec_probe.k_cal, spec_probe.theta,
+                            std::fprintf(stderr, "strata serve: QuantLab spec probe: C1_ms %.3f C%d_ms %.3f dV_ms %.3f d_step_ms %.3f (%s, %zu draft calls) "
+                                                 "dC_ms %.3f r %.4f k_cal %.3f derived_theta %.4f (%d windows of each size after %d warm; the product "
+                                                 "floor from the next request on%s)\n",
+                                         spec_probe.C1, spec_probe.S, spec_probe.CS, spec_probe.dV, spec_probe.d_step, spec_probe.d_method,
+                                         spec_probe.d_steps.size(), spec_probe.dC, spec_probe.r, spec_probe.k_cal, spec_probe.theta,
                                          spec_probe.per_size, spec_probe.warm,
                                          o.mtp_rule.conf > 0.0 ? "; --mtp-conf / STRATA_MTP_CONF is set and wins" : "");
                         else
-                            std::fprintf(stderr, "strata serve: QuantLab spec probe: C1_ms %.3f C%d_ms %.3f dC_ms %.3f r %.4f: not used (%s); the "
-                                                 "configured rule stays\n",
-                                         spec_probe.C1, spec_probe.S, spec_probe.CS, spec_probe.dC, spec_probe.r, spec_probe.why);
+                            std::fprintf(stderr, "strata serve: QuantLab spec probe: C1_ms %.3f C%d_ms %.3f dV_ms %.3f d_step_ms %.3f dC_ms %.3f r %.4f: "
+                                                 "not used (%s); the configured rule stays\n",
+                                         spec_probe.C1, spec_probe.S, spec_probe.CS, spec_probe.dV, spec_probe.d_step, spec_probe.dC, spec_probe.r,
+                                         spec_probe.why);
                     }
                     // STRATA_SPEC_CALIB_LOG=1: the window's drafts against what the verifier accepted (a forced window is left out: its rows
                     // past the real drafts are not drafts)

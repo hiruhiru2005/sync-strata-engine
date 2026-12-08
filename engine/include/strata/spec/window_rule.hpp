@@ -56,7 +56,8 @@ struct MtpDraftRule {
 };
 
 /// --spec-min-p with a comma: "0.50,0.65,0.75" (up to kMaxSteps values in [0, 1]; an empty or unreadable part is an error: false).
-/// Without a comma the caller keeps std::atof (the old reading).
+/// Without a comma the caller keeps std::atof (the old reading).  (strtod reads the decimal point of the process's locale, as std::atof
+/// did; generate.cpp and core/ set no locale, so it is the C locale's ".".)
 inline bool parse_min_p_list(const char* s, MtpDraftRule& r) {
     MtpDraftRule out;
     const char* c = s;

@@ -8,7 +8,9 @@
 //      DFlash2 with --draft-conf > 0 or with the cost rule off) a copy of the old code returns the same window;
 //   3. the q rule.
 //   4.-9. (QuantLab 12/08, the MTP window formula) the per-step / product floors, the old single rule kept, the chain's stop and the
-//      window agreeing, the gated rule's guard, the start-up probe's formula and the calibration table (spec/spec_probe.hpp).
+//      window agreeing, the gated rule's guard, the start-up probe's formula and the calibration table (spec/spec_probe.hpp);
+//   10. (engine 2's audit 10) the probe always ends (fit, 2 N dropped in a row, 30 N + 20 windows), dC = dV + d, the bins' upper
+//      edge, STRATA_SPEC_AUTO_KCAL that is not a positive number.
 #include "strata/spec/window_rule.hpp"
 #include "strata/spec/spec_probe.hpp"
 
@@ -56,6 +58,16 @@ int chain_drafts(const MtpDraftRule& r, const float* p, int max_steps) {
     int n = 1;
     for (int j = 1; j < max_steps && rule(j - 1, p[j - 1]); ++j) ++n;
     return n;
+}
+
+// (audit 10) an environment variable for from_env ("" removes it)
+void set_env(const char* k, const char* v) {
+#if defined(_WIN32)
+    _putenv_s(k, v);
+#else
+    if (v[0] != '\0') setenv(k, v, 1);
+    else unsetenv(k);
+#endif
 }
 
 int mtp_window(const MtpDraftRule& r, const float* p, int cap) {
@@ -267,6 +279,69 @@ int main() {
         const float all[2] = {0.8f, nan};
         cal.add(all, 2, 2);
         check(cal.step_n[1][0] == 1 && cal.step_a[1][0] == 1 && cal.summary(3).find("windows 2") == 0, "a NaN in bin 0; the summary line");
+    }
+    {   // 10. (audit 10) the probe always ends; dC = dV + d; the bins' upper edge; STRATA_SPEC_AUTO_KCAL that is not a positive number
+        SpecProbe f;
+        f.on = true; f.warm = 0; f.per_size = 2; f.S = 4;
+        f.fit(3);
+        check(f.S == 3, "fit: a narrower request lowers S before the first T = S time");
+        f.add(true, 1, 8.0);
+        f.add(true, 3, 11.0);
+        f.fit(2);
+        check(f.S == 3 && f.S_locked, "after the first T = S time S stays (fit does nothing)");
+        f.add(true, 1, 8.0);
+        f.add(true, 3, 11.0);
+        check(f.done && f.ok && std::fabs(f.dV - 1.5) < 1e-9, "the probe at S = 3: dV = (11 - 8) / 2 = 1.5");
+        SpecProbe s;
+        s.on = true; s.warm = 0; s.per_size = 3; s.S = 4;
+        for (int i = 0; i < 5; ++i) s.skip();
+        check(!s.done, "5 sizes it could not run in a row: still measuring");
+        s.skip();
+        check(s.done && !s.ok && std::strlen(s.why) > 0, "6 (= 2 N) in a row: it gives up, the configured rule stays");
+        SpecProbe c;
+        c.on = true; c.warm = 0; c.per_size = 3; c.S = 4;
+        for (int i = 0; i < 6; ++i) c.add(true, 3, 10.0);
+        check(c.done && !c.ok, "forced windows clamped to another size 6 times in a row: it gives up");
+        SpecProbe g;
+        g.on = true; g.warm = 1; g.per_size = 1; g.S = 4;
+        g.add(false, 2, 10.0);
+        for (int i = 0; i < g.max_after_warm(); ++i) g.add(false, 2, 10.0);
+        check(!g.done, "unforced windows up to the bound after the warm-up: still measuring");
+        g.add(false, 2, 10.0);
+        check(g.done && !g.ok, "past 30 N + 20 windows after the warm-up: it gives up");
+        SpecProbe w;
+        w.on = true; w.warm = 0; w.per_size = 3; w.S = 4;
+        for (int i = 0; i < 6; ++i) w.add_draft(1 + i % 3, 0.5 + 0.34 * (1 + i % 3));
+        for (int i = 0; i < 3; ++i) {
+            w.add(true, 1, 8.0);
+            w.add(true, 4, 14.0);
+        }
+        check(w.done && w.ok && std::fabs(w.dV - 2.0) < 1e-9 && std::fabs(w.d_step - 0.34) < 1e-9 && std::strcmp(w.d_method, "slope") == 0,
+              "dV 2.0, d 0.34 ms a step (the slope of the draft calls' time on their steps)");
+        check(std::fabs(w.dC - 2.34) < 1e-9 && std::fabs(w.r - 2.34 / 8.0) < 1e-9 && std::fabs(w.theta - 2.34 / 8.0) < 1e-9,
+              "dC = dV + d = 2.34, r = 0.2925, theta (k_cal 1) = 0.2925");
+        double d = 0.0;
+        const char* how = "";
+        check(SpecProbe::draft_step({2, 2, 2}, {1.2, 1.0, 1.4}, d, how) && std::fabs(d - 0.6) < 1e-9, "steps that do not vary: the median a step (0.6)");
+        check(SpecProbe::draft_step({1, 1, 3, 3}, {1.0, 1.0, 0.8, 0.8}, d, how) && d == 0.0, "a slope below 0 is taken as 0");
+        check(!SpecProbe::draft_step({}, {}, d, how), "no draft call: none (dC = dV, said in the line)");
+        check(SpecCalib::bin(std::numeric_limits<double>::infinity()) == 9 && SpecCalib::bin(1e300) == 9 && SpecCalib::bin(1.0) == 9 &&
+              SpecCalib::bin(-std::numeric_limits<double>::infinity()) == 0 && SpecCalib::bin(std::nan("")) == 0 && SpecCalib::bin(0.05) == 0,
+              "bins: 1, +inf and larger in 9; -inf and NaN in 0");
+        set_env("STRATA_SPEC_AUTO_PROBE", "1");
+        set_env("STRATA_SPEC_AUTO_KCAL", "abc");
+        const SpecProbe k1 = SpecProbe::from_env(4);
+        set_env("STRATA_SPEC_AUTO_KCAL", "-2");
+        const SpecProbe k2 = SpecProbe::from_env(4);
+        set_env("STRATA_SPEC_AUTO_KCAL", "0");
+        const SpecProbe k3 = SpecProbe::from_env(4);
+        set_env("STRATA_SPEC_AUTO_KCAL", "1.3");
+        const SpecProbe k4 = SpecProbe::from_env(4);
+        set_env("STRATA_SPEC_AUTO_KCAL", "");
+        set_env("STRATA_SPEC_AUTO_PROBE", "");
+        check(k1.on && k1.kcal_ignored && k1.k_cal == 1.0 && k2.kcal_ignored && k2.k_cal == 1.0 && k3.kcal_ignored && k3.k_cal == 1.0,
+              "STRATA_SPEC_AUTO_KCAL abc / -2 / 0: ignored, the default 1.0 stays (said in the start line)");
+        check(!k4.kcal_ignored && std::fabs(k4.k_cal - 1.3) < 1e-12, "STRATA_SPEC_AUTO_KCAL 1.3: used");
     }
     std::printf("%s\n", g_fail == 0 ? "window_rule_test: ok" : "window_rule_test: FAILED");
     return g_fail == 0 ? 0 : 1;
