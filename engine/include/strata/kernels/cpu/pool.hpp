@@ -75,6 +75,10 @@ enum class PoolAffinity {
     Auto,      ///< Hybrid: prioritize physical P-cores, then SMT, then E-cores (defaults to P-core count)
     PCores,    ///< Restrict workers strictly to Performance cores and their SMT siblings
     All,       ///< The default: one worker per physical core in the OS's order, without hybrid distinction
+    /// QuantLab (12/08, --pool-affinity p-half-e and one of --pool-affinity measure's layouts): a hybrid CPU's P-cores (one worker
+    /// per physical P-core, no SMT sibling) and then half of its E-cores - every P-core but the host's and e_cores / 2 E-cores by
+    /// default (pool_affinity_pick.hpp phalf_e_workers).  Not hybrid: as All.
+    PHalfE,
 };
 
 struct CpuTopology {

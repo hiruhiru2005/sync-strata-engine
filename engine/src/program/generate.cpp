@@ -209,6 +209,7 @@ static QlPcieAuto& ql_pcie_auto() {
     return a;
 }
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/cpu/pool_affinity_pick.hpp"   // QuantLab (12/08): --pool-affinity measure's three layouts
 #include "strata/kernels/cpu/card_node.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
 #include "strata/platform/home_cpus.hpp"
@@ -3944,7 +3945,7 @@ double pcie_frac_for_gbps(double gbps, double base) {
     return gbps <= 0.0 ? base : base * std::min(1.0, gbps / 20.0);
 }
 
-// --pool-affinity measure: `all` against `p-cores` on a hybrid CPU, timed on this pack's own experts.
+// --pool-affinity measure: a hybrid CPU's pool layouts, timed on this pack's own experts.
 //
 // The pool's default layout puts a worker on every physical core, and a layer's experts are done when the slowest
 // worker is.  Measured on a Core i7-13700K (8 P + 8 E), IQ3_XXS, RTX 5090, same prompt and build: `all` (15 workers)
@@ -3952,15 +3953,25 @@ double pcie_frac_for_gbps(double gbps, double base) {
 // in an earlier run of the same day `all` took 2.4 ms, so the difference is not constant.  Hence a measurement at
 // start and not a rule.
 //
-// What is timed is the decode's own call: two missed experts of four tokens per layer (run_split_multi_native on
-// blobs from the arena), every layer in turn, with the host spinning ~150 us between two layers as it does on the
-// GPU's flags.  The two layouts take turns in kBlocks blocks and the medians are compared; `p-cores` is taken
-// unless `all` is more than 10% faster (fewer threads wait on fewer cores when the two are close).  The layout
-// changes no result, only where threads run.  It is one reading at start and is not repeated: on the same PC one
-// server start in four read `all` as the faster layout (6.6 ms against 8.6), where the others read it 2.4 to 4 times
-// slower.
+// What is timed is the decode's own call: two missed experts of four tokens per layer, every timed layer in turn,
+// with the host spinning ~150 us between two layers as it does on the GPU's flags.  The layouts take turns in
+// kBlocks blocks and the medians are compared (pool_affinity_pick.hpp pick_pool_affinity: the fastest, except that
+// a layout with fewer workers within 10% of it is taken - fewer threads wait on fewer cores when two are close).
+// The layout changes no result, only where threads run.  It is one reading at start and is not repeated: on the
+// same PC one server start in four read `all` as the faster layout (6.6 ms against 8.6), where the others read it
+// 2.4 to 4 times slower.
+//
+// QuantLab (12/08, the person's 0.2.0 item relayed by the manager 06:17): three layouts - p-cores, p+half-e (the
+// P-cores and half of the E-cores, PoolAffinity::PHalfE) and all - each timed once (a layout whose workers sit on the
+// same cores as one already timed is not timed again); Sync's and Melc's packs (QuantLab v6: a layer's experts each in
+// their own format, experts_k.txt) time every expert in its own format as the decode does (expert_source.cpp: a mixed
+// layer's job carries fmt_of), and a pack without native formats goes through run_split_multi with q8_1 activations as
+// the decode does; the sampled experts are copied out first (a source's pointer only has to live until its next
+// blob() call: expert_source.hpp); at most kMaxLayers layers, evenly spaced, are timed (about half a second on a
+// 13700K-class CPU).  `fallback`: the layout when nothing can be timed (upstream: all; the hybrid default: p-cores).
 strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSource* src, int workers, bool host_works,
-                                                         int tasks) {
+                                                         int tasks,
+                                                         strata::kernels::cpu::PoolAffinity fallback = strata::kernels::cpu::PoolAffinity::All) {
     namespace cpu = strata::kernels::cpu;
     using Clock = std::chrono::steady_clock;
     const cpu::ExpertLayout& lay = cpu::expert_layout();
@@ -3969,56 +3980,86 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
         std::fprintf(stderr, "strata generate: --pool-affinity measure: this CPU is not a hybrid one; the layout stays all\n");
         return cpu::PoolAffinity::All;
     }
-    constexpr int kExperts = 2, kTok = 4, kRounds = 10, kBlocks = 3;
-    const int64_t nl = lay.n_layers;
-    std::vector<const uint8_t*> blobs((size_t) nl * kExperts, nullptr);
-    bool have = src != nullptr && lay.native && (int64_t) lay.fmt.size() >= nl && nl > 0;
+    constexpr int kExperts = 2, kTok = 4, kRounds = 8, kBlocks = 3;
+    constexpr int64_t kMaxLayers = 12;
+    const int64_t nl_all = lay.n_layers;
+    std::vector<int64_t> layers;
+    for (int64_t i = 0; i < (std::min)(kMaxLayers, nl_all); ++i)
+        layers.push_back(nl_all <= kMaxLayers ? i : i * nl_all / kMaxLayers);
+    const int64_t nl = (int64_t) layers.size();
+    bool have = src != nullptr && nl > 0 && lay.n_expert > 0 && (!lay.native || (int64_t) lay.fmt.size() >= nl_all);
+    // the sampled experts and their own sizes, then one private copy of each (aligned as a cache line pair)
+    std::vector<int64_t> eid((size_t) nl * kExperts, 0);
+    std::vector<uint64_t> off((size_t) nl * kExperts, 0), len((size_t) nl * kExperts, 0);
+    uint64_t total = 0;
     uint32_t seed = 12345u;
-    for (int64_t l = 0; have && l < nl; ++l)
+    for (int64_t li = 0; have && li < nl; ++li)
         for (int j = 0; j < kExperts; ++j) {
             seed = seed * 1664525u + 1013904223u;
-            const uint8_t* b = src->blob(l, (int64_t) ((seed >> 8) % (uint32_t) lay.n_expert));
+            const size_t k = (size_t) li * kExperts + (size_t) j;
+            eid[k] = (int64_t) ((seed >> 8) % (uint32_t) lay.n_expert);
+            len[k] = lay.expert_bytes(layers[(size_t) li], eid[k]);
+            off[k] = total;
+            total += (len[k] + 127) & ~(uint64_t) 127;
+        }
+    std::unique_ptr<uint8_t[]> store;
+    uint8_t* base = nullptr;
+    if (have && total > 0) {
+        store.reset(new (std::nothrow) uint8_t[(size_t) total + 4096]);
+        if (store) base = reinterpret_cast<uint8_t*>(((uintptr_t) store.get() + 4095) & ~(uintptr_t) 4095);
+    }
+    if (base == nullptr) have = false;
+    for (int64_t li = 0; have && li < nl; ++li)
+        for (int j = 0; j < kExperts; ++j) {
+            const size_t k = (size_t) li * kExperts + (size_t) j;
+            const uint8_t* b = src->blob(layers[(size_t) li], eid[k]);
             if (b == nullptr) { have = false; break; }
-            blobs[(size_t) l * kExperts + (size_t) j] = b;
+            std::memcpy(base + off[k], b, (size_t) len[k]);
         }
     if (!have) {
-        std::fprintf(stderr, "strata generate: --pool-affinity measure needs a native pack with its experts in RAM; "
-                             "the layout stays all\n");
-        return cpu::PoolAffinity::All;
+        std::fprintf(stderr, "strata generate: --pool-affinity measure needs the pack's experts readable at start; the layout "
+                             "stays %s\n", cpu::pool_affinity_name(fallback));
+        return fallback;
     }
     std::vector<uint8_t> nact((size_t) nl * kTok * cpu::kNativeActBytes);
     std::vector<cpu::ActQ> qact((size_t) nl * kTok);
     std::vector<float> x((size_t) cpu::H), out((size_t) kExperts * kTok * cpu::H);
-    for (int64_t l = 0; l < nl; ++l)
+    for (int64_t li = 0; li < nl; ++li)
         for (int t = 0; t < kTok; ++t) {
+            const int64_t l = layers[(size_t) li];
             for (int i = 0; i < cpu::H; ++i) x[(size_t) i] = std::sin((float) (i + 13 * t + 7 * (int) l) * 0.031f);
-            const size_t at = (size_t) l * kTok + (size_t) t;
-            if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), cpu::H, qact[at]);
+            const size_t at = (size_t) li * kTok + (size_t) t;
+            if (!lay.native) cpu::act_quant_q8_1(x.data(), cpu::H, qact[at]);   // as expert_source.cpp quantizes for run_split_multi
+            else if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), cpu::H, qact[at]);
             else cpu::native_quant_act(lay.fmt[(size_t) l], x.data(), nact.data() + at * cpu::kNativeActBytes);
         }
-    int n_workers[2] = {0, 0};
-    auto block = [&](cpu::PoolAffinity aff, int which) -> double {
+    auto block = [&](cpu::PoolAffinity aff, int* n_out) -> double {
         cpu::ExpertPool pool(workers, /*pin=*/true, host_works, aff, tasks);
-        n_workers[which] = pool.workers();
+        if (n_out != nullptr) *n_out = pool.workers();
         const int host = cpu::planned_host_core(aff);
         cpu::ThreadAffinity prev;
         if (host >= 0) prev = cpu::pin_current_thread(host);
         cpu::ExpertJobMulti jobs[kExperts];
         double ms = 0.0;
         for (int r = -1; r < kRounds; ++r)   // round -1 is not timed: the workers start and the rows are touched
-            for (int64_t l = 0; l < nl; ++l) {
+            for (int64_t li = 0; li < nl; ++li) {
+                const int64_t l = layers[(size_t) li];
                 for (int j = 0; j < kExperts; ++j) {
-                    jobs[j].blob = blobs[(size_t) l * kExperts + (size_t) j];
+                    const size_t k = (size_t) li * kExperts + (size_t) j;
+                    jobs[j] = cpu::ExpertJobMulti{};
+                    jobs[j].blob = base + off[k];
+                    jobs[j].fmt = lay.native && lay.layer_mixed(l) ? &lay.fmt_of(l, eid[k]) : nullptr;   // QuantLab v6: its own format
                     jobs[j].nt = kTok;
                     for (int t = 0; t < kTok; ++t) {
-                        const size_t at = (size_t) l * kTok + (size_t) t;
+                        const size_t at = (size_t) li * kTok + (size_t) t;
                         jobs[j].act[t] = &qact[at];
-                        jobs[j].nact[t] = nact.data() + at * cpu::kNativeActBytes;
+                        jobs[j].nact[t] = lay.native ? nact.data() + at * cpu::kNativeActBytes : nullptr;
                         jobs[j].out[t] = out.data() + ((size_t) j * kTok + (size_t) t) * cpu::H;
                     }
                 }
                 const Clock::time_point t0 = Clock::now();
-                pool.run_split_multi_native(lay.fmt[(size_t) l], jobs, kExperts);
+                if (lay.native) pool.run_split_multi_native(lay.fmt[(size_t) l], jobs, kExperts);
+                else pool.run_split_multi(jobs, kExperts);
                 const Clock::time_point t1 = Clock::now();
                 if (r >= 0) ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
                 while (std::chrono::duration<double, std::micro>(Clock::now() - t1).count() < 150.0) {}
@@ -4026,19 +4067,49 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
         if (host >= 0) cpu::restore_thread_affinity(prev);
         return ms / kRounds;
     };
-    double all_ms[kBlocks], p_ms[kBlocks];
-    for (int b = 0; b < kBlocks; ++b) {
-        all_ms[b] = block(cpu::PoolAffinity::All, 0);
-        p_ms[b] = block(cpu::PoolAffinity::PCores, 1);
+    // the layouts, fewest workers first; one whose workers sit on the same cores as an earlier one is not timed again
+    const cpu::PoolAffinity order[3] = {cpu::PoolAffinity::PCores, cpu::PoolAffinity::PHalfE, cpu::PoolAffinity::All};
+    std::vector<cpu::AffinityTiming> timed;
+    std::vector<std::vector<int>> cores;
+    std::string same;
+    for (const cpu::PoolAffinity aff : order) {
+        cpu::ExpertPool probe(workers, /*pin=*/true, host_works, aff, tasks);
+        std::vector<int> c(probe.worker_cores().begin(),
+                           probe.worker_cores().begin() + (std::min)((size_t) probe.workers(), probe.worker_cores().size()));
+        bool dup = false;
+        for (size_t i = 0; i < cores.size(); ++i)
+            if (cores[i] == c) {
+                dup = true;
+                same += std::string(same.empty() ? "" : ", ") + cpu::pool_affinity_name(aff) + " = " + cpu::pool_affinity_name(timed[i].layout);
+                break;
+            }
+        if (dup) continue;
+        cpu::AffinityTiming at;
+        at.layout = aff;
+        at.workers = probe.workers();
+        timed.push_back(at);
+        cores.push_back(std::move(c));
     }
-    std::sort(all_ms, all_ms + kBlocks);
-    std::sort(p_ms, p_ms + kBlocks);
-    const double a = all_ms[kBlocks / 2], p = p_ms[kBlocks / 2];
-    const bool take_p = p <= a * 1.10;
-    std::fprintf(stderr, "strata generate: --pool-affinity measure: %d experts x %d tokens per layer over %lld layers: "
-                         "all (%d workers) %.2f ms, p-cores (%d workers) %.2f ms (medians of %d) -> %s\n",
-                 kExperts, kTok, (long long) nl, n_workers[0], a, n_workers[1], p, kBlocks, take_p ? "p-cores" : "all");
-    return take_p ? cpu::PoolAffinity::PCores : cpu::PoolAffinity::All;
+    std::vector<std::vector<double>> ms(timed.size());
+    for (int b = 0; b < kBlocks; ++b)
+        for (size_t i = 0; i < timed.size(); ++i) ms[i].push_back(block(timed[i].layout, &timed[i].workers));
+    std::string line;
+    for (size_t i = 0; i < timed.size(); ++i) {
+        std::sort(ms[i].begin(), ms[i].end());
+        timed[i].ms = ms[i][(size_t) kBlocks / 2];
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "%s%s (%d workers) %.2f ms", i == 0 ? "" : ", ", cpu::pool_affinity_name(timed[i].layout),
+                      timed[i].workers, timed[i].ms);
+        line += buf;
+    }
+    const int pick = cpu::pick_pool_affinity(timed);
+    const cpu::PoolAffinity chosen = pick >= 0 ? timed[(size_t) pick].layout : fallback;
+    std::fprintf(stderr, "strata generate: --pool-affinity measure: %d experts x %d tokens per layer over %lld of %lld layers%s: "
+                         "%s (medians of %d)%s%s -> %s\n",
+                 kExperts, kTok, (long long) nl, (long long) nl_all,
+                 !lay.native ? " (run_split_multi)" : lay.any_mixed() ? " (per-expert formats)" : "", line.c_str(), kBlocks,
+                 same.empty() ? "" : "; the same cores: ", same.c_str(), cpu::pool_affinity_name(chosen));
+    return chosen;
 }
 
 // HIP: the thread that warms hipBLAS's libraries while the expert arena loads (see warm_gemm_libraries); joined at exit.
@@ -4954,9 +5025,12 @@ int main(int argc, char** argv) {
             if (v == "auto") o.pool_affinity = strata::kernels::cpu::PoolAffinity::Auto;
             else if (v == "p-cores" || v == "pcores") o.pool_affinity = strata::kernels::cpu::PoolAffinity::PCores;
             else if (v == "all") o.pool_affinity = strata::kernels::cpu::PoolAffinity::All;
+            else if (v == "p-half-e" || v == "p+half-e" || v == "phalf-e")   // QuantLab (12/08): the P-cores and half of the E-cores
+                o.pool_affinity = strata::kernels::cpu::PoolAffinity::PHalfE;
             else if (v == "measure") o.pool_measure = true;
             else {
-                std::fprintf(stderr, "strata generate: unknown --pool-affinity value '%s' (expected auto, p-cores, all or measure)\n", v.c_str());
+                std::fprintf(stderr, "strata generate: unknown --pool-affinity value '%s' (expected auto, p-cores, p-half-e, all or measure)\n",
+                             v.c_str());
                 return 2;
             }
         }
@@ -10223,16 +10297,27 @@ int main(int argc, char** argv) {
     // worker: a Core i5-14400F (6 P + 4 E) decoded Sync-S at 28.7 tok/s on its P-cores and 26.3 on all of them (the
     // CPU experts 0.096 against 0.107 ms each); upstream's measure_pool_affinity note has a Core i7-13700K at 188-191
     // against 148 tok/s.  --pool-affinity all keeps every core.
+    // QuantLab (12/08, the person's 0.2.0 item relayed by the manager 06:17): and the P-cores are now a measured choice - such a CPU
+    // times p-cores, p+half-e and all on the pack's own experts at start (measure_pool_affinity, about half a second) and takes the
+    // fastest (a layout with fewer workers within 10% of it wins); when nothing can be timed it stays on the P-cores as before.
+    // STRATA_POOL_MEASURE=0: the P-cores without measuring (the layout before 12/08).  Not a hybrid CPU: nothing is timed (0 ms).
+    bool hybrid_measure = false;
     if (!o.pool_affinity_given && !o.pool_measure) {
         const strata::kernels::cpu::CpuTopology pt = strata::kernels::cpu::detect_cpu_topology(true);
         if (pt.is_hybrid && pt.p_cores >= 4) {
             o.pool_affinity = strata::kernels::cpu::PoolAffinity::PCores;
-            std::fprintf(stderr, "strata generate: QuantLab: a hybrid CPU (%d P-cores, %d E-cores): the CPU pool on the "
-                                 "P-cores (--pool-affinity all keeps every core)\n", pt.p_cores, pt.e_cores);
+            static const bool measure_on = [] { const char* e = std::getenv("STRATA_POOL_MEASURE"); return !(e != nullptr && e[0] == '0'); }();
+            hybrid_measure = measure_on;
+            std::fprintf(stderr, "strata generate: QuantLab: a hybrid CPU (%d P-cores, %d E-cores): the CPU pool on %s "
+                                 "(--pool-affinity all keeps every core)\n", pt.p_cores, pt.e_cores,
+                         measure_on ? "the fastest of p-cores, p+half-e and all, timed now (STRATA_POOL_MEASURE=0: the P-cores)"
+                                    : "the P-cores (STRATA_POOL_MEASURE=0)");
         }
     }
-    if (o.pool_measure)
-        o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks);
+    if (o.pool_measure || hybrid_measure)
+        o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks,
+                                                o.pool_measure ? strata::kernels::cpu::PoolAffinity::All
+                                                               : strata::kernels::cpu::PoolAffinity::PCores);
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,
                                         o.pool_affinity, o.pool_tasks);
     std::fprintf(stderr, "strata generate: CPU pool tasks/phase: %d%s, participating threads: %d\n",
@@ -10247,8 +10332,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: NUMA split on, but this model's experts come from the arena path: memory is "
                              "not placed per node (known limitation)\n");
     if (pool.is_hybrid() && pool.affinity() != strata::kernels::cpu::PoolAffinity::All) {
-        const char* aff_str = pool.affinity() == strata::kernels::cpu::PoolAffinity::PCores ? "p-cores" :
-                              pool.affinity() == strata::kernels::cpu::PoolAffinity::All ? "all" : "auto";
+        const char* aff_str = strata::kernels::cpu::pool_affinity_name(pool.affinity());   // (QuantLab 12/08: and p+half-e)
         std::fprintf(stderr, "strata generate: hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s\n",
                      pool.p_cores(), pool.p_threads(), pool.e_cores(), pool.workers(), aff_str);
     }
