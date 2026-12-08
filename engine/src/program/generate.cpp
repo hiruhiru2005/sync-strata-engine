@@ -283,6 +283,7 @@ static QlPcieAuto& ql_pcie_auto() {
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/spec_probe.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
@@ -1870,6 +1871,10 @@ struct Options {
     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
     /// this probability under the draft layer; 0 = always --spec-1 drafts.
     double spec_min_p = 0.0;
+    /// QuantLab (12/08, the MTP window formula): --spec-min-p a,b,c (a floor for each step of the window; spec_min_p keeps the first)
+    /// and --mtp-conf P / STRATA_MTP_CONF (a floor for the product of the window's probabilities).  Inactive (one value, no P): the
+    /// old single rule, on the old code.
+    strata::spec::MtpDraftRule mtp_rule;
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
@@ -5120,7 +5125,22 @@ int main(int argc, char** argv) {
         else if (a == "--adapt-decay") { o.adapt_decay = strata::program::adapt_decay_checked(std::atof(next("--adapt-decay"))); o.adapt_decay_given = true; }   // #1284: outside 0..1 -> 0.7, said
         else if (a == "--adapt-min-gain") o.adapt_min_gain = (float) std::atof(next("--adapt-min-gain"));
         else if (a == "--adapt-async") { o.adapt_async = std::atoi(next("--adapt-async")) != 0 ? 1 : 0; o.adapt_async_given = o.adapt_async; }
-        else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
+        else if (a == "--spec-min-p") {
+            const char* v = next("--spec-min-p");
+            if (std::strchr(v, ',') != nullptr) {   // QuantLab (12/08): a floor for each step of the window, "0.50,0.65,0.75"
+                if (!strata::spec::parse_min_p_list(v, o.mtp_rule)) {
+                    std::fprintf(stderr, "strata generate: --spec-min-p takes a value, or up to %d comma-separated values in [0, 1]\n",
+                                 strata::spec::MtpDraftRule::kMaxSteps);
+                    return 2;
+                }
+                o.spec_min_p = o.mtp_rule.min_p[0];
+            } else {
+                o.spec_min_p = std::atof(v);   // (the old reading)
+                o.mtp_rule.n = 1;
+                o.mtp_rule.min_p[0] = (float) o.spec_min_p;
+            }
+        }
+        else if (a == "--mtp-conf") o.mtp_rule.conf = std::clamp(std::atof(next("--mtp-conf")), 0.0, 1.0);   // QuantLab (12/08): the product floor
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
@@ -5357,6 +5377,10 @@ int main(int argc, char** argv) {
         }
         }
     }
+    // QuantLab (12/08): STRATA_MTP_CONF=P, for a program that cannot pass --mtp-conf (the flag wins)
+    if (o.mtp_rule.conf <= 0.0)
+        if (const char* v = std::getenv("STRATA_MTP_CONF"); v != nullptr && v[0] != '\0')
+            o.mtp_rule.conf = std::clamp(std::atof(v), 0.0, 1.0);
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
         // STRATA_RESIDENT_HEADROOM_GIB is set (that value wins).
@@ -19451,6 +19475,37 @@ int main(int argc, char** argv) {
                 chain_rows = chain_st.best_rows;
                 return k;
             });
+        // QuantLab (12/08, the MTP window formula): this request's MTP rule - --spec-min-p a,b,c / --mtp-conf P, or the start-up
+        // probe's product floor (STRATA_SPEC_AUTO_PROBE=1) - stops the MTP chain at the first draft it does not keep (the drafts after
+        // it are not computed) and sizes the window by the same test (choose_window).  A request with its own spec_min_p, or an
+        // inactive rule, gets the old single test here.  Installed only when the formula can be on: otherwise the drafter's own
+        // --spec-min-p test runs as before.  (Metal's drafter takes one value: there the window rule applies and the chain stops at
+        // the request's --spec-min-p.)
+        strata::spec::MtpDraftRule mtp_rule_cur = o.mtp_rule;   // set at each request's start
+        double mtp_rule_chain = 1.0;
+        strata::spec::SpecProbe spec_probe = strata::spec::SpecProbe::from_env(S_mtp_wide);
+        bool spec_probe_said = false;
+        static const bool spec_calib_on = [] { const char* v = std::getenv("STRATA_SPEC_CALIB_LOG"); return v != nullptr && v[0] == '1'; }();
+        strata::spec::SpecCalib spec_calib;
+        if (!spec_cost && use_mtp && (o.mtp_rule.active() || spec_probe.on))
+            mtp.set_chain_rule([&](int idx, float pj) {
+                if (!mtp_rule_cur.active()) {   // the old test: the drafter's --spec-min-p (0: every step)
+                    const float m = mtp_rule_cur.n > 0 ? mtp_rule_cur.min_p[0] : 0.0f;
+                    return m <= 0.0f || pj >= m;
+                }
+                if (idx == 0) mtp_rule_chain = 1.0;
+                return mtp_rule_cur.keep(idx, pj, mtp_rule_chain);
+            });
+        if (use_mtp && (o.mtp_rule.active() || spec_probe.on || spec_calib_on)) {
+            std::string fl;
+            for (int i = 0; i < o.mtp_rule.n; ++i) fl += (i ? "," : "") + std::to_string(o.mtp_rule.min_p[i]).substr(0, 4);
+            std::fprintf(stderr, "strata serve: QuantLab MTP window formula: floors %s, product floor %.3f%s; start-up probe %s (warm %d, %d a size, "
+                                 "T 1 and %d, k_cal %.3f%s, theta in [%.2f, %.2f]); calibration log %s\n",
+                         fl.empty() ? "none" : fl.c_str(), o.mtp_rule.conf, spec_cost ? " (STRATA_SPEC_COST=1 rules instead)" : "",
+                         spec_probe.on ? "on" : "off", spec_probe.warm, spec_probe.per_size, spec_probe.S, spec_probe.k_cal,
+                         spec_probe.kcal_ignored ? " - STRATA_SPEC_AUTO_KCAL is not a positive number and is ignored" : "",
+                         spec_probe.lo, spec_probe.hi, spec_calib_on ? "on" : "off");
+        }
         policy.set_sizes(lookup_size_mask(o));
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
         if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
@@ -20684,6 +20739,10 @@ int main(int argc, char** argv) {
             const float* prob = slot_mtp[(size_t) b]->chain_prob();
             sl.n_drafts = 1;
             sl.draft[0] = tok[0];
+            if (o.mtp_rule.active()) {   // QuantLab (12/08): the formula's floors (the start-up rule; a batch slot has no probe or per-request rule)
+                const int keep = o.mtp_rule.kept(prob, std::max(0, pm_drafts - 1));
+                for (; sl.n_drafts < 1 + keep; ++sl.n_drafts) sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
+            } else
             while (sl.n_drafts < pm_drafts && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
                 sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
                 ++sl.n_drafts;
@@ -22410,6 +22469,16 @@ int main(int argc, char** argv) {
                 S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }
+            // QuantLab (12/08, the MTP window formula): this request's MTP rule.  A request's own spec_min_p (or --draft-mtp-min-p under
+            // --draft auto) keeps the old single test; otherwise the configured floors, with the start-up probe's product floor once it
+            // has been measured (an explicit --mtp-conf / STRATA_MTP_CONF wins over the probe).
+            if (req_min_p_set || req_spec_min_p != o.spec_min_p) {
+                mtp_rule_cur = strata::spec::MtpDraftRule::single(req_spec_min_p);
+            } else {
+                mtp_rule_cur = o.mtp_rule;
+                if (spec_probe.ok && o.mtp_rule.conf <= 0.0) mtp_rule_cur.conf = spec_probe.theta;
+            }
+            const bool req_mtp_rule = use_mtp && !req_df2 && !spec_cost && mtp_rule_cur.active();
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
                 continue;
@@ -25328,7 +25397,8 @@ int main(int argc, char** argv) {
 #endif
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
-                                      o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
+                                      o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto,
+                                      strata::spec::window_has_own_rule(spec_cost, req_df2, false, false, req_mtp_rule), S,   // (12/08: + the MTP formula)
                                       req_spec_min_p);
             {   // aux_cpus=0|1: where the non-pool, non-host threads run for this request (-1 = the start-up --aux-cpus); moves
                 // threads only.  An enabled placement is swept at every request: it catches threads created since.
@@ -25957,11 +26027,22 @@ int main(int argc, char** argv) {
                 // the serial loop's window size over the chain's outputs from index `from` (`avail` of them)
                 auto t_rule = [&](const float* pr, int from, int avail) {
                     int T = S_mtp;
-                    if (req_spec_min_p > 0.0) {
+                    if (req_mtp_rule) {   // QuantLab (12/08): the formula's floors, counted from the window's first draft
+                        T = 1 + mtp_rule_cur.kept(pr + from, std::max(0, std::min(S_mtp - 1, avail - from)));
+                    } else if (req_spec_min_p > 0.0) {
                         T = 1;
                         while (T < S_mtp && from + T - 1 < avail && pr[from + T - 1] >= (float) req_spec_min_p) ++T;
                     }
                     return std::max(1, std::min(T, 1 + avail - from));
+                };
+                // QuantLab (12/08): whether outputs [from, from + n) hold a draft the window's rule ends at (the window counted from `from`)
+                auto rule_cut = [&](const float* pr, int from, int n) {
+                    if (n <= 0) return false;
+                    if (req_mtp_rule) return mtp_rule_cur.kept(pr + from, n) < n;
+                    if (req_spec_min_p > 0.0)
+                        for (int j = from; j < from + n; ++j)
+                            if (pr[j] < (float) req_spec_min_p) return true;
+                    return false;
                 };
                 // B from the chain's outputs: its row 0 is the guess at index `base`, its drafts follow
                 auto make_b = [&](const int32_t* oc, const float* op, int base, int avail, float pa) {
@@ -26206,9 +26287,7 @@ int main(int argc, char** argv) {
                             // loop's rule), so A goes to stage 0 as soon as that is known, not after all S_mtp - 1
                             const int k = k_ready;
                             bool decided = k >= S_mtp - 1;
-                            if (!decided && req_spec_min_p > 0.0)
-                                for (int j = 0; j < k; ++j)
-                                    if (mtp.chain_prob()[j] < (float) req_spec_min_p) { decided = true; break; }
+                            if (!decided) decided = rule_cut(mtp.chain_prob(), 0, k);   // (12/08: the old test, or the formula's)
                             if (decided) {
                                 A.T = t_rule(mtp.chain_prob(), 0, std::min(k, S_mtp - 1));
                                 for (int i = 1; i < A.T; ++i) {
@@ -26261,16 +26340,11 @@ int main(int argc, char** argv) {
                             bool decided = false;
                             if (!lazy) {
                                 decided = r == 1 || k >= base + S_mtp;
-                                if (!decided && k > base + 1 && req_spec_min_p > 0.0)
-                                    for (int j = base + 1; j < k; ++j)
-                                        if (op[j] < (float) req_spec_min_p) { decided = true; break; }
+                                if (!decided && k > base + 1) decided = rule_cut(op, base + 1, k - base - 1);   // (12/08: B's drafts, from its first)
                             } else if (A.sfx) {
                                 decided = true;   // a lookup window's bonus is not the chain's: nothing more to ask of it
                             } else if (k > base) {
-                                bool cut = false;   // a draft below spec_min_p ends B (the serial loop's rule)
-                                if (req_spec_min_p > 0.0)
-                                    for (int j = base + 1; j < k; ++j)
-                                        if (op[j] < (float) req_spec_min_p) { cut = true; break; }
+                                const bool cut = rule_cut(op, base + 1, k - base - 1);   // a draft the rule ends B at (the serial loop's rule; 12/08: or the formula's)
                                 decided = cut || k >= base + S_mtp || k >= chain_cap ||
                                           !gate_pass(std::max(0.0f, a_whole()) * op[base], false);
                             } else if (r == 1) {
@@ -26730,6 +26804,7 @@ int main(int argc, char** argv) {
                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                        wr.mtp_rule = req_mtp_rule ? &mtp_rule_cur : nullptr;   // QuantLab (12/08): the formula (the chain stopped by the same test)
                         T = strata::spec::choose_window(wr);
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
@@ -26818,6 +26893,20 @@ int main(int argc, char** argv) {
                     !df2_prob_req) {   // (QuantLab 12/08: nor DFlash2's drawn drafts - the rows past them would be judged against stale q lists)
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
+                }
+                // QuantLab (12/08) STRATA_SPEC_AUTO_PROBE=1: after its warm windows the start-up probe runs MTP windows at T = 1 and T = S in
+                // turn for their times - the learning stretch's kind of window (deterministic drafts, no lookup, no chain; the rows past the
+                // real drafts are valid ids the verifier rejects), so the answer is the same.  Its time goes to observe_forced (below).
+                bool probe_forced = false;
+                if (!win_forced && spec_probe.forcing() && use_mtp && !req_df2 && draft_on && !first_window && !merged && !from_sfx &&
+                    chain_n == 0 && !gated_proposal && !mtp.prob() && !df2_prob_req) {
+                    // (audit 10) the widest window this request can run: S comes down to it before the first T = S time; a size the
+                    // window cannot run is not forced (cut, it would be thrown away) but counted, and the probe gives up after 2 N of them
+                    const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
+                    spec_probe.fit(cap);
+                    const int sx = spec_probe.force_T();
+                    if (sx > 0 && sx <= cap && p + sx <= o.max_context) { T = sx; win_forced = true; probe_forced = true; }
+                    else spec_probe.skip();
                 }
                 const int T_mtp = T;
                 T += chain_n;
@@ -27562,13 +27651,16 @@ int main(int argc, char** argv) {
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+                int probe_nd = 0;   // QuantLab (12/08, audit 10): the steps this draft call made, for the start-up probe's d (asked only while it measures)
+                const bool probe_draft = spec_probe.on && !spec_probe.done && !req_df2;
                 const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
                                      (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
-                                                                               nullptr, gated_proposal ? &generation : nullptr));
+                                                                               probe_draft ? &probe_nd : nullptr, gated_proposal ? &generation : nullptr));
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
+                    if (probe_draft && probe_nd > 0) spec_probe.add_draft(probe_nd, msd(tw2, tw3));   // (audit 10) d: one more draft step's time
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                     if (ql_swap_timing_on()) {   // QuantLab (11/23) STRATA_QL_SWAP_TIMING: this window's line
                         const DecSnap d = dec_snap();
@@ -27651,6 +27743,31 @@ int main(int argc, char** argv) {
                     tr_k = 0;
                 }
                 if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
+                if ((spec_probe.on || spec_calib_on) && use_mtp && !req_df2 && timed_round && !eos && !from_sfx && chain_n == 0) {
+                    // QuantLab (12/08): the start-up probe's windows (an unforced one counts toward its warm-up; the learning stretch's are
+                    // left out), and its one line once measured
+                    if (spec_probe.on && !spec_probe.done && !(win_forced && !probe_forced))
+                        spec_probe.add(probe_forced, T_mtp, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                    if (spec_probe.done && !spec_probe_said) {
+                        spec_probe_said = true;
+                        if (spec_probe.ok)
+                            std::fprintf(stderr, "strata serve: QuantLab spec probe: C1_ms %.3f C%d_ms %.3f dV_ms %.3f d_step_ms %.3f (%s, %zu draft calls) "
+                                                 "dC_ms %.3f r %.4f k_cal %.3f derived_theta %.4f (%d windows of each size after %d warm; the product "
+                                                 "floor from the next request on%s)\n",
+                                         spec_probe.C1, spec_probe.S, spec_probe.CS, spec_probe.dV, spec_probe.d_step, spec_probe.d_method,
+                                         spec_probe.d_steps.size(), spec_probe.dC, spec_probe.r, spec_probe.k_cal, spec_probe.theta,
+                                         spec_probe.per_size, spec_probe.warm,
+                                         o.mtp_rule.conf > 0.0 ? "; --mtp-conf / STRATA_MTP_CONF is set and wins" : "");
+                        else
+                            std::fprintf(stderr, "strata serve: QuantLab spec probe: C1_ms %.3f C%d_ms %.3f dV_ms %.3f d_step_ms %.3f dC_ms %.3f r %.4f: "
+                                                 "not used (%s); the configured rule stays\n",
+                                         spec_probe.C1, spec_probe.S, spec_probe.CS, spec_probe.dV, spec_probe.d_step, spec_probe.dC, spec_probe.r,
+                                         spec_probe.why);
+                    }
+                    // STRATA_SPEC_CALIB_LOG=1: the window's drafts against what the verifier accepted (a forced window is left out: its rows
+                    // past the real drafts are not drafts)
+                    if (spec_calib_on && !win_forced && T_mtp > 1) spec_calib.add(dwin_s.data(), T_mtp - 1, std::min(a, T_mtp - 1));
+                }
                 if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
                 if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
                     policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
@@ -27797,6 +27914,9 @@ int main(int argc, char** argv) {
             strata::core::ql_pred_end(drive.d);   // QuantLab (11/13) STRATA_QL_PREDICT_STATS: the request's line and the total
             if (ql_pcie_auto().on && !req_pcie_set && split_drive.n <= 1)   // QuantLab (11/20, 0.1.3) (a): the settled share kept
                 ql_pcie_state_save(ql_pcie_auto());
+            if (spec_calib_on && use_mtp && spec_calib.windows > 0)   // QuantLab (12/08) STRATA_SPEC_CALIB_LOG=1: the table since the start
+                std::fprintf(stderr, "strata serve: QuantLab spec calib (since the start; bin:judged/accepted, bin b = [b/10, (b+1)/10); rule %s): %s\n",
+                             req_mtp_rule ? "the formula" : "the single floor", spec_calib.summary(std::max(1, S_mtp_wide - 1)).c_str());
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
@@ -28189,7 +28309,8 @@ int main(int argc, char** argv) {
                         int nd = 1;   // (STRATA_PIPED_MTP: up to its proposals per window, as --spec-min-p allows)
                         if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
                                                                         sl.p - 1, sl.draft.data(), err, nullptr,
-                                                                        piped_mtp ? (float) o.spec_min_p : 0.0f, &nd)) {
+                                                                        // (12/08: under the formula the loosest floor, so the chain never stops before the rule would)
+                                                                        piped_mtp ? (float) (o.mtp_rule.active() ? o.mtp_rule.loosest() : o.spec_min_p) : 0.0f, &nd)) {
                             std::fprintf(stderr, "strata batch: MTP admission for slot %d failed: %s\n",
                                          admit_slot, err.c_str());
                             return 1;
@@ -29427,7 +29548,9 @@ int main(int argc, char** argv) {
         const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
             gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && !multi_gpu && drive.d.remote_count == 0,
                                   o.lookup_chain, o.adapt_swaps, o.pcie_frac != 0.0 || o.pcie_frac_auto,
-                                  spec_cost || spec_uses_df2 || !t_cycle.empty() || o.spec_corrupt > 0, o.spec, o.spec_min_p);
+                                  strata::spec::window_has_own_rule(spec_cost, spec_uses_df2, !t_cycle.empty(), o.spec_corrupt > 0,
+                                                                    use_mtp && !spec_uses_df2 && !spec_cost && o.mtp_rule.active()),   // (12/08: + the MTP formula)
+                                  o.spec, o.spec_min_p);
         if (gated_proposal && !follow.empty())
             std::fprintf(stderr, "strata generate: --spec-follow replaces outputs before acceptance (teacher-forced diagnostic, not sampling-law evidence)\n");
         strata::core::MtpDrafter::DraftResult generation;
@@ -29478,6 +29601,15 @@ int main(int argc, char** argv) {
                 const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
                 chain_rows = chain_st.best_rows;
                 return k;
+            });
+        // QuantLab (12/08, the MTP window formula): --spec-min-p a,b,c / --mtp-conf P stop the chain at the first draft they do not keep
+        // (choose_window sizes the window by the same test).  (The CLI's first draft, above, ran before this, under --spec-min-p's first value.)
+        const bool cli_mtp_rule = use_mtp && !spec_uses_df2 && !spec_cost && o.mtp_rule.active();
+        double cli_rule_chain = 1.0;
+        if (cli_mtp_rule)
+            mtp.set_chain_rule([&](int idx, float pj) {
+                if (idx == 0) cli_rule_chain = 1.0;
+                return o.mtp_rule.keep(idx, pj, cli_rule_chain);
             });
         policy.set_sizes(lookup_size_mask(o));
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
@@ -29620,6 +29752,7 @@ int main(int argc, char** argv) {
                 wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                wr.mtp_rule = cli_mtp_rule ? &o.mtp_rule : nullptr;   // QuantLab (12/08): the formula
                 T = strata::spec::choose_window(wr);
             }
             if (first_window) T = 1;
@@ -29846,10 +29979,16 @@ int main(int argc, char** argv) {
         if (!follow.empty())
             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);
-        if (o.spec_min_p > 0.0 || o.draft_conf > 0.0 || spec_cost) {   // (any rule that sets the width)
+        if (o.spec_min_p > 0.0 || o.draft_conf > 0.0 || spec_cost || cli_mtp_rule) {   // (any rule that sets the width)
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
-            std::printf("  (min draft probability %.2f, draft-conf %.2f, cost rule %d)\n", o.spec_min_p, o.draft_conf, spec_cost ? 1 : 0);
+            std::printf("  (min draft probability %.2f, draft-conf %.2f, cost rule %d", o.spec_min_p, o.draft_conf, spec_cost ? 1 : 0);
+            if (cli_mtp_rule) {   // QuantLab (12/08): the formula's floors and product floor
+                std::printf(", MTP floors");
+                for (int i = 0; i < o.mtp_rule.n; ++i) std::printf("%s%.2f", i ? "," : " ", (double) o.mtp_rule.min_p[i]);
+                std::printf(" product %.3f", o.mtp_rule.conf);
+            }
+            std::printf(")\n");
         }
         if (ver.spec_windows > 0)   // STRATA_SPEC_PROB: windows judged against the MTP's q lists (only an MTP-drawn window should be)
             std::printf("%-24s %lld windows judged against q lists (source: %s)\n", "probabilistic accept", (long long) ver.spec_windows,
