@@ -1,4 +1,5 @@
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/session_file_pick.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1451,16 +1452,51 @@ std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vecto
     return {*deepest};
 }
 
-const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<ConversationCheckpoint>& chain) {
+const ConversationCheckpoint* session_deepest_checkpoint_pick(const std::vector<ConversationCheckpoint>& chain,
+                                                              bool pin_first) {
     // A pinned shared prefix (pin=N) is the resume point the next queries want, so with one in the chain the file
     // keeps the deepest PINNED checkpoint, not a deeper periodic one a long private suffix made past it.  No pin:
     // the deepest, as before.
     const ConversationCheckpoint* deepest = nullptr;
     bool any_pinned = false;
-    for (const auto& c : chain) any_pinned = any_pinned || c.pinned;
+    if (pin_first)
+        for (const auto& c : chain) any_pinned = any_pinned || c.pinned;
     for (const auto& c : chain)
         if ((!any_pinned || c.pinned) && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;
     return deepest;
+}
+
+namespace {
+// QuantLab (12/09, engine 1; engine 2's switch-restore-pin-e2-1209.md): the streamed file with its root
+// (STRATA_QL_SESSION_STREAM=1 and STRATA_QL_SESSION_ROOT=1, as Sync-Strata starts the engine) keeps the deepest
+// checkpoint beside the root even with a pin in the chain.  Until 12/09 the pin took its place, and with the session
+// proxy's pin on every request (fix 3) a restored chat whose re-sent reply came back in other tokens fell back to the
+// pin.  A new chat restored from such a file reads from the root, as before fix 3 (the pin is not in the file; in RAM
+// it stays).  STRATA_QL_SESSION_KEEP_REPLY=0: the pin first again, as the 0.2.0 engine of 9b3b2c960.  Without the root
+// (or the streamed save, or on Metal, where generate.cpp's ql_session_stream() is off) upstream's choice stands: the
+// one checkpoint of such a file had better be the shared prefix.  Read once, at the first save.  generate.cpp is not
+// touched: it keeps the root, then this choice, as before.
+bool session_file_keeps_reply() {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* root = std::getenv("STRATA_QL_SESSION_ROOT");    // (parsed as generate.cpp's ql_session_root())
+        const char* keep = std::getenv("STRATA_QL_SESSION_KEEP_REPLY");
+        const bool yes = session_stream_requested() && root != nullptr && std::atoi(root) != 0 &&
+                         (keep == nullptr || *keep == '\0' || std::atoi(keep) != 0);
+        if (yes)
+            std::fprintf(stderr, "strata serve: QuantLab session file: the deepest checkpoint stays beside the root "
+                                 "(a pin does not take its place; STRATA_QL_SESSION_KEEP_REPLY=0 turns this off)\n");
+        return yes;
+    }();
+    return on;
+#endif
+}
+} // namespace
+
+const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<ConversationCheckpoint>& chain) {
+    return session_deepest_checkpoint_pick(chain, !session_file_keeps_reply());
 }
 
 uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const SessionSaveLive& live) {

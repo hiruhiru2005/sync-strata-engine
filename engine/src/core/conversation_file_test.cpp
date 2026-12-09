@@ -2,6 +2,7 @@
 // Built with -DSTRATA_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
+#include "strata/core/session_file_pick.hpp"
 
 #include <array>
 #include <cerrno>
@@ -693,6 +694,41 @@ int main() {
             pinned_chain[0].pinned = true;
             check(session_deepest_checkpoint(pinned_chain) == &pinned_chain[0], "save: a pinned shared prefix beats a deeper checkpoint");
             check(session_deepest_checkpoint(chain) == &chain[1], "save: no pin, the deepest as before");
+        }
+        {   // QuantLab (12/09): the choice behind it (session_file_pick.hpp).  pin_first=false: the streamed file with its
+            // root (STRATA_QL_SESSION_STREAM=1 and STRATA_QL_SESSION_ROOT=1, Sync-Strata's launch) keeps the deepest even
+            // with a pin; pin_first=true: upstream's choice, as above (this test sets neither)
+            auto pinned_chain = chain;
+            pinned_chain[0].pinned = true;
+            check(session_deepest_checkpoint_pick(pinned_chain, false) == &pinned_chain[1],
+                  "save: with the root in the file, the deepest stays beside a pin");
+            check(session_deepest_checkpoint_pick(pinned_chain, true) == &pinned_chain[0],
+                  "save: pin first, the pinned one (upstream's choice)");
+            check(session_deepest_checkpoint(pinned_chain) == session_deepest_checkpoint_pick(pinned_chain, true),
+                  "save: without the switches, session_deepest_checkpoint is upstream's choice");
+            check(session_deepest_checkpoint_pick(chain, false) == &chain[1] &&
+                  session_deepest_checkpoint_pick(chain, true) == &chain[1], "save: no pin, the deepest either way");
+            pinned_chain[1].pinned = true;
+            check(session_deepest_checkpoint_pick(pinned_chain, false) == &pinned_chain[1] &&
+                  session_deepest_checkpoint_pick(pinned_chain, true) == &pinned_chain[1],
+                  "save: a pin at the deepest, that one either way");
+            // a Sync-Strata chain: the root, the head's pin, a periodic one, the start of the last reply
+            std::vector<ConversationCheckpoint> four;
+            four.push_back(checkpoint(250, 5));
+            four.push_back(checkpoint(300, 6));
+            four.back().pinned = true;
+            four.push_back(checkpoint(600, 7));
+            four.push_back(checkpoint(900, 8));
+            check(session_deepest_checkpoint_pick(four, false) == &four[3], "save: the start of the last reply stays");
+            check(session_deepest_checkpoint_pick(four, true) == &four[1], "save: pin first, the head's pin (12/09's fall back)");
+            std::vector<ConversationCheckpoint> tie;
+            tie.push_back(checkpoint(400, 9));
+            tie.push_back(checkpoint(400, 10));
+            check(session_deepest_checkpoint_pick(tie, false) == &tie[0] && session_deepest_checkpoint_pick(tie, true) == &tie[0],
+                  "save: equal lengths, the first");
+            const std::vector<ConversationCheckpoint> none;
+            check(session_deepest_checkpoint_pick(none, false) == nullptr &&
+                  session_deepest_checkpoint_pick(none, true) == nullptr, "save: an empty chain, none");
         }
         const uint64_t need = session_save_peak_bytes(&chain[1], live);
         check(need >= 2 * (uint64_t) chain[1].bytes() + 5000 + 4000 + (16u << 20) &&
