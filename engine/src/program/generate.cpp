@@ -24132,6 +24132,50 @@ int main(int argc, char** argv) {
                 bool par = false;
                 strata::core::FileExpertSource::RefillReadStats rd{};
             } ql_rf;
+            // QuantLab 0.2.1 (#3; the author's decision 12/13): a lent slot whose copy back fails no longer ends the
+            // engine.  It did ("ERR refilling a lent slot failed: ExpertCache::fill_slot_queued: invalid argument": the main
+            // PC's Linux, Melc-L, 12/13 00:33 and 00:41; not reproduced on Windows in 1,568 requests, so the cause is not known).
+            // Only when a copy fails: one line says which slot and expert, the bytes copied against the source's own blob and
+            // the slot's room, and where the bytes came from (the cause's candidates: phase0-0201-e1.md section 3); then the
+            // expert is read again from the file (read_blob_fresh: the file's own bytes, the ones the RAM copy holds) and
+            // copied blocking - the slot holds the same expert, so the answers' bits do not change (when the two sizes agree,
+            // which the line shows).  If that fails too, the expert stays out of the cache (kNotResident, as the loan left it:
+            // computed from RAM or the file like any expert not in VRAM; the slot holds nothing until the next loan) and the
+            // request goes on.  Nothing of the path without a failure changes.  True: the slot holds the expert again.
+            auto refill_failed = [&](PfPart& p, int32_t i, int32_t slot, int64_t nb, const uint8_t* b, const char* from,
+                                     std::string& e) -> bool {
+                const int64_t l = i / g.n_expert, x = i % g.n_expert;
+                const cudaError_t le = cudaGetLastError();   // this call's error, if it left one (a sticky one stays)
+                const bool own = srcp == &src;
+                const char* where = b == nullptr ? from
+                                    : own && src.resident_blob(l, x) == b ? "the RAM copy"
+                                                                           : "the file tier or a stage buffer";
+                std::fprintf(stderr, "strata serve: QuantLab: refilling lent slot %d (layer %lld, expert %lld) failed: %s; %lld bytes "
+                                     "copied, the source's blob %lld, the slot's room %llu; from %s at %p; last error %s\n",
+                             (int) slot, (long long) l, (long long) x, e.c_str(), (long long) nb,
+                             own ? (long long) src.refill_blob_bytes(l, x) : -1LL, (unsigned long long) p.cache->slot_room(slot),
+                             where, (const void*) b, cudaGetErrorString(le));
+                std::string e2;
+                // test hook (unset: never): STRATA_TEST_REFILL_FAIL_AGAIN=1 fails the file's copy too, so the expert stays out
+                static const bool test_again = [] { const char* v = std::getenv("STRATA_TEST_REFILL_FAIL_AGAIN"); return v != nullptr && v[0] == '1'; }();
+                if (own && test_again) e2 = "STRATA_TEST_REFILL_FAIL_AGAIN";
+                else if (own) {
+                    std::vector<uint8_t> fresh((size_t) src.refill_blob_bytes(l, x));
+                    if (!fresh.empty() && src.read_blob_fresh(l, x, fresh.data()) &&
+                        p.cache->fill_slot_blocking(slot, fresh.data(), e2, (int64_t) fresh.size())) {
+                        std::fprintf(stderr, "strata serve: QuantLab: lent slot %d refilled from the file instead (%zu bytes, "
+                                             "blocking): it holds the expert again\n", (int) slot, fresh.size());
+                        std::fflush(stderr);
+                        return true;
+                    }
+                    if (e2.empty()) e2 = "the file read failed";
+                }
+                std::fprintf(stderr, "strata serve: QuantLab: expert (layer %lld, expert %lld) stays out of the cache%s%s%s: it is "
+                                     "computed from RAM or the file like any expert not in VRAM, and the request goes on\n",
+                             (long long) l, (long long) x, e2.empty() ? "" : " (again: ", e2.c_str(), e2.empty() ? "" : ")");
+                std::fflush(stderr);
+                return false;
+            };
             auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
@@ -24167,7 +24211,11 @@ int main(int argc, char** argv) {
                     strata::core::BlobPart parts[3];
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
-                        if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) return false;
+                        if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) {   // QuantLab 0.2.1 (#3): see refill_failed
+                            if (refill_failed(p, i, slot, -1, nullptr, "the GGUF pieces in the mapping", e)) host_res[(size_t) i] = slot;
+                            e.clear();
+                            continue;
+                        }
                         host_res[(size_t) i] = slot;
                         continue;
                     }
@@ -24190,9 +24238,21 @@ int main(int argc, char** argv) {
                     }
                     // a read-ahead whose read failed leaves nothing staged (blob() answers nullptr for it once): read it here
                     if (b == nullptr && par) b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
-                    if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
-                                                            : p.cache->fill_slot_queued(slot, b, e, nb)))
-                        return false;
+                    // test hook (unset: never; the same form as STRATA_TEST_VERIFY_STALL): STRATA_TEST_REFILL_FAIL=N makes the N-th
+                    // lent slot's copy of this engine's life fail without copying, so that refill_failed's way is run on purpose
+                    static const int64_t test_fail_at = [] { const char* v = std::getenv("STRATA_TEST_REFILL_FAIL"); return v != nullptr ? (int64_t) std::atoll(v) : 0; }();
+                    static int64_t test_copies = 0;
+                    const bool test_fail = test_fail_at > 0 && ++test_copies == test_fail_at;
+                    if (test_fail) e = "STRATA_TEST_REFILL_FAIL";
+                    if (test_fail || b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
+                                                                         : p.cache->fill_slot_queued(slot, b, e, nb))) {
+                        // QuantLab 0.2.1 (#3): no longer the end of the engine (see refill_failed)
+                        if (b == nullptr && e.empty()) e = "the source gave no blob";
+                        if (refill_failed(p, i, slot, nb, b, "nothing (the source gave no blob)", e)) host_res[(size_t) i] = slot;
+                        e.clear();
+                        if (par) rf_consumed.fetch_add(1, std::memory_order_release);
+                        continue;
+                    }
                     if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
                     host_res[(size_t) i] = slot;
                     if (par) rf_consumed.fetch_add(1, std::memory_order_release);
