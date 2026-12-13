@@ -24145,7 +24145,7 @@ int main(int argc, char** argv) {
             auto refill_failed = [&](PfPart& p, int32_t i, int32_t slot, int64_t nb, const uint8_t* b, const char* from,
                                      std::string& e) -> bool {
                 const int64_t l = i / g.n_expert, x = i % g.n_expert;
-                const cudaError_t le = cudaGetLastError();   // this call's error, if it left one (a sticky one stays)
+                const cudaError_t le = cudaPeekAtLastError();   // read only (engine 2's low 1: a later check keeps its error)
                 const bool own = srcp == &src;
                 const char* where = b == nullptr ? from
                                     : own && src.resident_blob(l, x) == b ? "the RAM copy"
@@ -24158,7 +24158,11 @@ int main(int argc, char** argv) {
                 std::string e2;
                 // test hook (unset: never): STRATA_TEST_REFILL_FAIL_AGAIN=1 fails the file's copy too, so the expert stays out
                 static const bool test_again = [] { const char* v = std::getenv("STRATA_TEST_REFILL_FAIL_AGAIN"); return v != nullptr && v[0] == '1'; }();
+                // engine 2's mid 1 (12/13 23:11): the file's copy only when it is the size the kernels read (nb); a slot filled with
+                // another size would change the answers' bits without a word.  (nb < 0: the GGUF pieces, the blob's own layout.)
+                const bool same_size = nb < 0 || (own && (int64_t) src.refill_blob_bytes(l, x) == nb);
                 if (own && test_again) e2 = "STRATA_TEST_REFILL_FAIL_AGAIN";
+                else if (own && !same_size) e2 = "the source's blob is not the size the kernels read: not copied again";
                 else if (own) {
                     std::vector<uint8_t> fresh((size_t) src.refill_blob_bytes(l, x));
                     if (!fresh.empty() && src.read_blob_fresh(l, x, fresh.data()) &&
