@@ -561,7 +561,7 @@ RESTART_STEPS_DEFAULT = [{}, {"wait_vram": True}, {"wait_vram": True, "vram_rese
 # ... but when the try before failed for want of expert-cache slots (SEAT_SHORT_MARKS in its log, or it started with
 # fewer than RESTART_SLOW_SLOTS), more reserve only takes more slots away: those tries lower the reserve instead
 # (1,024 -> 512 -> 256, never below RESTART_RESERVE_MIN_MIB) and leave the RAM budget alone (it gives no slot) - the
-# owner's "start at the edge of what fits" (11/17, strata-desktop: case A; the launcher's loosen does the same)
+# author's decision (11/17, case A; the launcher's loosen does the same): a start goes as near the limit as it fits
 RESTART_STEPS_SEAT = [{}, {"wait_vram": True}, {"wait_vram": True, "vram_reserve_mib": "-512"},
                       {"wait_vram": True, "vram_reserve_mib": "-768"}]
 SEAT_SHORT_MARKS = re.compile(r"needs the profile-filled VRAM expert tier|needs at least \d+ slots")
